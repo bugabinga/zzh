@@ -14,12 +14,7 @@
 #include <time.h>
 #include <unistd.h>
 
-extern void reconnect(void), start_close(void), exited(int), set_size(const struct winsize *);
-extern size_t source_buf(char **), sink_buf(const char **), receive_buf(char **);
-extern size_t transmit_buf(const char **, bool);
-extern void sourced(size_t), consumed(size_t), transmitted(size_t);
-extern int received(size_t, struct winsize *), completion(void);
-extern bool ack_needed(void), peer_synced(void);
+#include "bridge.h"
 
 // Only byte-sized values cross ABIs. A zero first byte requests PTY defaults.
 struct tty_modes {
@@ -27,19 +22,7 @@ struct tty_modes {
 };
 _Static_assert(sizeof(struct tty_modes) == 9, "unexpected tty mode padding");
 
-// The bootstrap predates framed records and uses little-endian fields.
-static inline void config_order(struct winsize *w, uint32_t *len) {
-    _Static_assert(sizeof(*w) == 8, "unexpected winsize layout");
-#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    w->ws_row = __builtin_bswap16(w->ws_row);
-    w->ws_col = __builtin_bswap16(w->ws_col);
-    w->ws_xpixel = __builtin_bswap16(w->ws_xpixel);
-    w->ws_ypixel = __builtin_bswap16(w->ws_ypixel);
-    *len = __builtin_bswap32(*len);
-#else
-    (void)len;
-#endif
-}
+_Static_assert(sizeof(struct winsize) == 8, "unexpected winsize layout");
 
 static int64_t millis(void) {
     struct timespec ts;
@@ -65,10 +48,8 @@ static bool transfer(int fd, void *buf, size_t n, bool writing) {
     return true;
 }
 
-enum result { OK, LOST, INVALID, END, LOCAL_EOF, LOCAL_ERROR, ACCEPT };
 struct link {
     int rx, tx;
-    int64_t ack_at;
 };
 
 // A reader can be stalled independently of the opposite direction. A full
@@ -84,16 +65,8 @@ static enum result pump(struct link *link, int src, int dst, int listener, int t
         d = 0;
     }
     size_t r = receive_buf(&rx), t = 0;
-    if (link->tx >= 0) {
-        int64_t now = millis();
-        if (!link->ack_at && ack_needed())
-            link->ack_at = now + 15;
-        t = transmit_buf(&tx, link->ack_at && now >= link->ack_at);
-        if (!ack_needed())
-            link->ack_at = 0;
-        if (link->ack_at && link->ack_at > now && link->ack_at - now < timeout)
-            timeout = link->ack_at - now;
-    }
+    if (link->tx >= 0)
+        t = poll_transmit(&tx, millis(), &timeout);
     struct pollfd fds[] = {
         {s ? src : -1, POLLIN, 0},       {d ? dst : -1, POLLOUT, 0}, {link->rx, r ? POLLIN : 0, 0},
         {t ? link->tx : -1, POLLOUT, 0}, {listener, POLLIN, 0},

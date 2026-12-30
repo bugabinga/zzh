@@ -1,10 +1,8 @@
-// Native Windows client. Same wire.zig/bundle.zig ABI, same remote bootstrap
-// and SSH rules as src/client.c; only the local half differs. Windows has no
+// Native Windows adapter for client.zig. Windows has no
 // fork, socketpair, poll, termios or SIGWINCH, so the child is an OpenSSH
 // process wired to two overlapped named pipes, the terminal is a VT console
 // handle pair, and readiness comes from WaitForMultipleObjects.
 #define WIN32_LEAN_AND_MEAN
-#include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -14,28 +12,14 @@
 #include <windows.h>
 #include <bcrypt.h>
 
-#include "bootstrap.h"
-#include "route.h"
+#include "bridge.h"
 
 #ifndef PIPE_REJECT_REMOTE_CLIENTS
 #define PIPE_REJECT_REMOTE_CLIENTS 0x00000008
 #endif
 
-// Exported by src/wire.zig and src/bundle.zig, identical to src/io.h's view.
-struct window {
-    uint16_t rows, cols, x, y;
-};
-extern void reconnect(void), start_close(void), exited(int), set_size(const struct window *);
-extern size_t source_buf(char **), sink_buf(const char **), receive_buf(char **);
-extern size_t transmit_buf(const char **, bool);
-extern void sourced(size_t), consumed(size_t), transmitted(size_t);
-extern int received(size_t, struct window *), completion(void);
-extern bool ack_needed(void), peer_synced(void);
-
-enum result { OK, LOST, INVALID, END, LOCAL_EOF, LOCAL_ERROR };
 struct link {
     HANDLE rx, tx;
-    int64_t ack_at;
 };
 
 // One outstanding operation per direction. The rx side also carries the
@@ -49,7 +33,6 @@ typedef struct {
 
 static chan rxio, txio;
 static unsigned char rx_byte;
-static bool have_byte;
 
 static volatile LONG stop;
 static HANDLE con_in, con_out, con_err;
@@ -60,10 +43,10 @@ static bool raw;
 static HANDLE proc, thread;
 static const char prog[] = "zzh";
 static void say(const char *text) { fprintf(stderr, "%s: %s\n", prog, text); }
-static char session[33];
-static struct window size = {24, 80, 0, 0};
+static struct link channel;
+static struct winsize size = {24, 80, 0, 0};
 
-static int64_t millis(void) { return (int64_t)GetTickCount64(); }
+int64_t os_millis(void) { return (int64_t)GetTickCount64(); }
 
 static bool console_of(HANDLE h) {
     DWORD mode;
@@ -171,35 +154,6 @@ static void chan_harvest(chan *c) {
     c->pending = false;
 }
 
-static bool quote(char **out, const char *arg) {
-    size_t len = strlen(arg);
-    if (len && !strpbrk(arg, " \t\"")) {
-        char *p = *out;
-        memcpy(p, arg, len + 1);
-        *out = p + len;
-        return true;
-    }
-    char *p = *out;
-    *p++ = '"';
-    for (size_t i = 0; i < len; i++) {
-        size_t slash = 0;
-        while (i < len && arg[i] == '\\')
-            slash++, i++;
-        if (i == len) {
-            for (size_t k = 0; k < slash * 2; k++)
-                *p++ = '\\';
-            break;
-        }
-        for (size_t k = 0; k < (arg[i] == '"' ? slash * 2 + 1 : slash); k++)
-            *p++ = '\\';
-        *p++ = arg[i];
-    }
-    *p++ = '"';
-    *p = 0;
-    *out = p;
-    return true;
-}
-
 // Stock Windows OpenSSH. The path is probed so a missing optional feature
 // cannot silently launch something else from PATH.
 static char *ssh_exe(void) {
@@ -218,15 +172,14 @@ static bool inheritable(HANDLE source, HANDLE *copy) {
                            DUPLICATE_SAME_ACCESS);
 }
 
-static void hangup(struct link *link) {
+void os_hangup(void) {
     chan_cancel(&rxio);
     chan_cancel(&txio);
-    have_byte = false;
-    if (link->rx)
-        CloseHandle(link->rx);
-    if (link->tx)
-        CloseHandle(link->tx);
-    link->rx = link->tx = NULL;
+    if (channel.rx)
+        CloseHandle(channel.rx);
+    if (channel.tx)
+        CloseHandle(channel.tx);
+    channel.rx = channel.tx = NULL;
     if (proc) {
         if (WaitForSingleObject(proc, 100) == WAIT_TIMEOUT) {
             TerminateProcess(proc, 255);
@@ -238,33 +191,9 @@ static void hangup(struct link *link) {
     }
 }
 
-static bool connect_ssh(bool resume, struct link *link) {
-    char script[2048];
-    if (bootstrap(script, sizeof script, session, resume) < 0)
-        return false;
-    char *exe = ssh_exe();
-    if (!exe) {
-        fputs("zzh: Windows OpenSSH client not installed\n", stderr);
-        return false;
-    }
-    char *args[TRANSPORT_ARGS];
-    int a = transport_args(args, exe, script, resume);
-    size_t room = 1;
-    for (int i = 0; i < a; i++)
-        room += strlen(args[i]) * 2 + 3;
-    char *line = malloc(room), *cursor = line;
-    if (!line)
-        return false;
-    for (int i = 0; i < a; i++) {
-        if (i)
-            *cursor++ = ' ';
-        quote(&cursor, args[i]);
-    }
-    *cursor = 0;
-
+bool os_spawn(const char *exe, char *line, bool resume) {
     HANDLE ours_rx = NULL, ours_tx = NULL, child_in = NULL, child_out = NULL;
     if (!pipe_pair(&ours_rx, &child_out, false) || !pipe_pair(&ours_tx, &child_in, true)) {
-        free(line);
         if (ours_rx) {
             CloseHandle(ours_rx);
             CloseHandle(child_out);
@@ -287,7 +216,6 @@ static bool connect_ssh(bool resume, struct link *link) {
     if (quiet != INVALID_HANDLE_VALUE)
         CloseHandle(quiet);
     if (!duplicated) {
-        free(line);
         CloseHandle(ours_rx);
         CloseHandle(ours_tx);
         CloseHandle(child_in);
@@ -312,7 +240,7 @@ static bool connect_ssh(bool resume, struct link *link) {
             InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &bytes) &&
             UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                                       list, sizeof list, NULL, NULL))
-            ok = CreateProcessA(args[0], line, NULL, NULL, TRUE,
+            ok = CreateProcessA(exe, line, NULL, NULL, TRUE,
                                 EXTENDED_STARTUPINFO_PRESENT | CREATE_NEW_PROCESS_GROUP, NULL, NULL,
                                 &si.StartupInfo, &pi);
         if (si.lpAttributeList) {
@@ -324,7 +252,6 @@ static bool connect_ssh(bool resume, struct link *link) {
     CloseHandle(child_in);
     CloseHandle(child_out);
     CloseHandle(err);
-    free(line);
     if (!ok) {
         CloseHandle(ours_rx);
         CloseHandle(ours_tx);
@@ -334,24 +261,22 @@ static bool connect_ssh(bool resume, struct link *link) {
     thread = pi.hThread;
     chan_cancel(&rxio);
     chan_cancel(&txio);
-    have_byte = false;
-    link->rx = ours_rx;
-    link->tx = ours_tx;
-    link->ack_at = 0;
+    channel.rx = ours_rx;
+    channel.tx = ours_tx;
     return true;
 }
 
 // Blocking write of an exact byte count, used for the upload and the initial
 // state. The read side stays armed so a dying child cannot wedge us.
-static bool transfer(HANDLE h, const void *buf, size_t n) {
+bool os_write(const void *buf, size_t n) {
     const char *p = buf;
-    int64_t until = millis() + 120000;
+    int64_t until = os_millis() + 120000;
     while (n) {
         DWORD chunk = n > 1 << 20 ? 1 << 20 : (DWORD)n;
-        if (!chan_arm(&txio, h, (void *)p, chunk, true))
+        if (!chan_arm(&txio, channel.tx, (void *)p, chunk, true))
             return false;
         while (txio.pending) {
-            if (stop || millis() >= until) {
+            if (stop || os_millis() >= until) {
                 chan_cancel(&txio);
                 return false;
             }
@@ -370,32 +295,31 @@ static bool transfer(HANDLE h, const void *buf, size_t n) {
 // Queue input even during authentication and backoff. Ctrl-] cancels only
 // while offline; a healthy link never steals an application key.
 static bool key_ready(void);
-static int fill(HANDLE pipe, bool want_input, int timeout) {
-    int64_t end = millis() + timeout;
+int os_wait(unsigned char *byte, int timeout) {
+    int64_t end = os_millis() + timeout;
     for (;;) {
-        int64_t left = end - millis();
+        int64_t left = end - os_millis();
         if (stop || left <= 0)
-            return 0;
-        if (have_byte)
-            return 1;
-        if (pipe && !rxio.pending && !rxio.done) {
-            if (!chan_arm(&rxio, pipe, &rx_byte, 1, false))
-                return -1;
-        }
+            return -1;
+        if (byte && !rxio.pending && !rxio.done && !rxio.failed &&
+            !chan_arm(&rxio, channel.rx, &rx_byte, 1, false))
+            return -1;
+        if (rxio.failed)
+            return -1;
         if (rxio.done) {
-            chan_harvest(&rxio);
-            if (rxio.failed || !rxio.bytes)
+            if (!rxio.bytes)
                 return -1;
-            have_byte = true;
+            *byte = rx_byte;
+            chan_clear(&rxio);
             return 1;
         }
         char *source;
         size_t cap = source_buf(&source);
         HANDLE objs[2];
         int n = 0, stdin_index = -1;
-        if (pipe)
+        if (byte)
             objs[n++] = rxio.ev;
-        if (want_input && cap && con_in) {
+        if (raw && cap && con_in) {
             objs[n++] = con_in;
             stdin_index = n - 1;
         }
@@ -425,78 +349,30 @@ static int fill(HANDLE pipe, bool want_input, int timeout) {
             }
         } else {
             chan_harvest(&rxio);
-            if (rxio.failed || !rxio.bytes)
-                return -1;
-            have_byte = true;
-            return 1;
         }
     }
 }
 
-static int handshake(HANDLE rx, HANDLE tx, bool resume) {
-    char last[10] = {0};
-    bool sent = false;
-    int64_t until = millis() + (resume ? 12000 : 120000);
-    for (int i = 0; i < 4096 && !stop; i++) {
-        int64_t left = until - millis();
-        if (left <= 0)
-            return 0;
-        if (fill(rx, raw, (int)left) != 1)
-            return 0;
-        have_byte = false;
-        chan_clear(&rxio);
-        memmove(last, last + 1, 9);
-        last[9] = (char)rx_byte;
-        if (!resume && !memcmp(last, "ZZH1:skip\n", 10))
-            return STOCK_ONLY;
-        if (!memcmp(last, "ZZH1:gone\n", 10))
-            return -1;
-        const struct payload *upload = requested(last);
-        if (!sent && upload) {
-            if (!transfer(tx, upload->data, upload->length))
-                return 0;
-            sent = true;
-        }
-        if (resume && !memcmp(last, "ZZH1:live\n", 10))
-            return 1;
-        if (!resume && !memcmp(last, "ZZH1:init\n", 10)) {
-            char term[128] = {0}, color[64] = {0};
-            // Windows has no TERM; a VT console is xterm-256color by contract.
-            snprintf(term, sizeof(term), "%s",
-                     (getenv("TERM") && *getenv("TERM")) ? getenv("TERM") : "xterm-256color");
-            snprintf(color, sizeof(color), "%s", getenv("COLORTERM") ? getenv("COLORTERM") : "");
-            uint32_t len = (uint32_t)strlen(command);
-            const char defaults[9] = {0};
-            return transfer(tx, &size, sizeof(size)) && transfer(tx, defaults, sizeof(defaults)) &&
-                   transfer(tx, term, sizeof(term)) &&
-                   transfer(tx, color, sizeof(color)) && transfer(tx, &len, sizeof(len)) &&
-                   transfer(tx, command, len);
-        }
-    }
-    return 0;
+bool os_stopped(void) { return stop != 0; }
+void os_report(const char *msg, bool quiet) {
+    if (!quiet || !console_of(con_err))
+        say(msg);
 }
-
-static void geometry(void) {
+void os_geometry(struct winsize *out) {
     CONSOLE_SCREEN_BUFFER_INFO info;
     if (GetConsoleScreenBufferInfo(con_out, &info)) {
         int rows = info.srWindow.Bottom - info.srWindow.Top + 1;
         int cols = info.srWindow.Right - info.srWindow.Left + 1;
-        if (rows > 0 && cols > 0) {
+        if (rows > 0 && cols > 0 && (size.rows != rows || size.cols != cols)) {
             size.rows = (uint16_t)rows;
             size.cols = (uint16_t)cols;
-            size.x = size.y = 0;
+            set_size(&size);
         }
     }
-    set_size(&size);
-}
-
-static bool resized(void) {
-    CONSOLE_SCREEN_BUFFER_INFO info;
-    if (!GetConsoleScreenBufferInfo(con_out, &info))
-        return false;
-    int rows = info.srWindow.Bottom - info.srWindow.Top + 1;
-    int cols = info.srWindow.Right - info.srWindow.Left + 1;
-    return rows > 0 && cols > 0 && (size.rows != rows || size.cols != cols);
+    if (out) {
+        *out = size;
+        set_size(&size);
+    }
 }
 
 static bool enter_raw(void) {
@@ -555,26 +431,21 @@ static bool key_ready(void) {
 }
 
 // The remote owns every byte; a full journal disables only source reads.
-static enum result pump(struct link *link, bool want_input, int timeout) {
+enum result os_pump(bool want_input, int timeout) {
+    if (want_input)
+        os_geometry(NULL);
+    if (!want_input)
+        stop = 1;
     char *source, *rx;
     const char *sink, *tx;
     size_t s = source_buf(&source), d = sink_buf(&sink);
     size_t r = receive_buf(&rx), t = 0;
-    if (link->tx) {
-        int64_t now = millis();
-        if (!link->ack_at && ack_needed())
-            link->ack_at = now + 15;
-        t = transmit_buf(&tx, link->ack_at && now >= link->ack_at);
-        if (!ack_needed())
-            link->ack_at = 0;
-        if (link->ack_at && link->ack_at > now && link->ack_at - now < timeout)
-            timeout = (int)(link->ack_at - now);
-    }
+    t = poll_transmit(&tx, os_millis(), &timeout);
     if (want_input && !console_of(con_in))
         return LOCAL_EOF;
     if (!r) {
         DWORD avail = 0;
-        if (!PeekNamedPipe(link->rx, NULL, 0, NULL, &avail, NULL))
+        if (!PeekNamedPipe(channel.rx, NULL, 0, NULL, &avail, NULL))
             return LOST;
     }
     // Everything that can proceed right now happens before any wait: a sink
@@ -602,14 +473,14 @@ static enum result pump(struct link *link, bool want_input, int timeout) {
         chan_clear(&txio);
         worked = true;
     } else if (t && !txio.pending) {
-        if (!chan_arm(&txio, link->tx, (void *)tx, (DWORD)t, true))
+        if (!chan_arm(&txio, channel.tx, (void *)tx, (DWORD)t, true))
             return LOST;
         worked = true;
     }
     if (rxio.done || rxio.failed) {
         if (rxio.failed || !rxio.bytes)
             return LOST;
-        struct window w;
+        struct winsize w;
         switch (received(rxio.bytes, &w)) {
         case 0:
             break;
@@ -623,7 +494,7 @@ static enum result pump(struct link *link, bool want_input, int timeout) {
         chan_clear(&rxio);
         worked = true;
     } else if (r && !rxio.pending) {
-        if (!chan_arm(&rxio, link->rx, rx, (DWORD)r, false))
+        if (!chan_arm(&rxio, channel.rx, rx, (DWORD)r, false))
             return LOST;
         worked = true;
     }
@@ -655,91 +526,18 @@ static enum result pump(struct link *link, bool want_input, int timeout) {
     return OK;
 }
 
-static int session_loop(void) {
-    struct link channel = {NULL, NULL, 0};
-    int status = 255;
-    bool resume = false;
-    int64_t retry_until = 0, sync_until = 0;
-    int backoff = 250;
-    bool normal = false, warned = false;
-    geometry();
-    while (!stop) {
-        if (!channel.rx) {
-            if (retry_until && millis() >= retry_until)
-                break;
-            if (!connect_ssh(resume, &channel))
-                break;
-            int ok = handshake(channel.rx, channel.tx, resume);
-            if (ok != 1) {
-                hangup(&channel);
-                if (ok == STOCK_ONLY && !stop)
-                    return STOCK_ONLY;
-                if (ok < 0 || !resume)
-                    break;
-                fill(NULL, raw, backoff);
-                if (backoff < 8000)
-                    backoff *= 2;
-                continue;
-            }
-            if (!resume && !(raw = enter_raw()))
-                break;
-            sync_until = millis() + 12000;
-            resume = true;
-            reconnect();
-            geometry();
-        }
-        if (resized())
-            geometry();
-        enum result r = pump(&channel, true, 500);
-        if (!peer_synced() && millis() >= sync_until)
-            r = LOST;
-        if (peer_synced()) {
-            retry_until = 0;
-            backoff = 250;
-        }
-        int end = completion();
-        if (end >= 0) {
-            status = end;
-            normal = true;
-            break;
-        }
-        if (disconnect_requested() || r == LOCAL_ERROR || r == LOCAL_EOF) {
-            stop = 1;
-            break;
-        }
-        if (r == LOST) {
-            hangup(&channel);
-            if (!retry_until) {
-                retry_until = millis() + 1800000;
-                if (!warned && !console_of(con_err)) {
-                    say("reconnecting (Ctrl-] cancels during retry)");
-                    warned = true;
-                }
-            } else {
-                fill(NULL, raw, backoff);
-                if (backoff < 8000)
-                    backoff *= 2;
-            }
-        } else if (r != OK)
-            break;
-    }
-    if (stop && channel.rx && peer_synced()) {
-        start_close();
-        int64_t until = millis() + 1000;
-        while (completion() < 0 && millis() < until)
-            if (pump(&channel, false, 20) != OK)
-                break;
-    }
+bool os_raw(void) { return raw = enter_raw(); }
+void os_finish(bool drain) {
     leave_raw();
     // Let OpenSSH flush the exit acknowledgement before reaping it.
-    if (channel.rx && completion() >= 0) {
+    if (drain) {
         chan_cancel(&txio);
         CloseHandle(channel.tx);
         channel.tx = NULL;
         chan_cancel(&rxio);
         char discard[16384];
-        int64_t until = millis() + 1500;
-        while (millis() < until && chan_arm(&rxio, channel.rx, discard, sizeof discard, false)) {
+        int64_t until = os_millis() + 1500;
+        while (os_millis() < until && chan_arm(&rxio, channel.rx, discard, sizeof discard, false)) {
             if (rxio.pending && WaitForSingleObject(rxio.ev, 100) == WAIT_TIMEOUT) {
                 chan_cancel(&rxio);
                 continue;
@@ -751,31 +549,26 @@ static int session_loop(void) {
             chan_clear(&rxio);
         }
     }
-    hangup(&channel);
-    if (!normal && !stop)
-        say("session ended or unavailable");
-    return status;
+    os_hangup();
 }
 
-int main(int argc, char **argv) {
+bool os_tty(void) {
     con_in = GetStdHandle(STD_INPUT_HANDLE);
     con_out = GetStdHandle(STD_OUTPUT_HANDLE);
     con_err = GetStdHandle(STD_ERROR_HANDLE);
-    if (!console_of(con_in) || !console_of(con_out) || !terminal_request(argc, argv))
-        return stock_ssh(argc, argv);
-    unsigned char id[16];
-    if (BCryptGenRandom(NULL, id, sizeof(id), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+    return console_of(con_in) && console_of(con_out);
+}
+void os_restore_signals(void) { SetConsoleCtrlHandler(console_event, FALSE); }
+int os_setup(unsigned char id[16], const char **exe) {
+    if (BCryptGenRandom(NULL, id, 16, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
         return 1;
-    for (int i = 0; i < 16; i++)
-        snprintf(session + 2 * i, 3, "%02x", id[i]);
-    enable_escapes();
-    load_images();
+    *exe = ssh_exe();
+    if (!*exe) {
+        say("Windows OpenSSH client not installed");
+        return 255;
+    }
     chan_init(&rxio);
     chan_init(&txio);
     SetConsoleCtrlHandler(console_event, TRUE);
-    int result = session_loop();
-    if (result != STOCK_ONLY)
-        return result;
-    SetConsoleCtrlHandler(console_event, FALSE);
-    return stock_ssh(argc, argv);
+    return 0;
 }

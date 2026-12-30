@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import subprocess as sp
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -134,8 +135,10 @@ def exercise(d, vm):
             return match.groups()
 
         before = identity()
-        image = ssh("file ~/.cache/zzh/h-*")
-        assert "ELF 64-bit" in image and "FreeBSD" in image, image
+        image = ssh("sha256 -q ~/.cache/zzh/h-*")
+        assert image == hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest(), (
+            image
+        )
         stamp = 'stat -f "%i %m %z" ~/.cache/zzh/h-*'
         cached = ssh(stamp)
         killed = app.cut()

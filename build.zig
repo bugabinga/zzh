@@ -1,28 +1,44 @@
 const std = @import("std");
 
 const cflags = &.{ "-Wall", "-Wextra", "-Werror" };
-const RemoteOS = enum { linux, macos, freebsd, netbsd, openbsd };
 
 pub fn build(b: *std.Build) void {
     const setup = b.addSystemCommand(&.{"sh"});
     setup.addFileArg2(b.path("cosmocc.sh"), .{});
     const cc = setup.addOutputDirectoryArg2("cosmo", .{});
-    const target = b.standardTargetOptions(.{ .default_target = .{ .cpu_model = .baseline } });
-    const remote = b.option(std.Target.Cpu.Arch, "remote", "Embed only this remote CPU instead of selecting automatically");
-    const os = b.option(RemoteOS, "remote-os", "Native owner OS for -Dremote (default: linux)");
-    if (os != null and remote == null) @panic("-Dremote-os requires -Dremote=<cpu>");
-    const owner = if (remote) |arch| nativeOwner(b, arch, os orelse .linux) else portable(b, cc);
-    const main_image = compressed(b, owner);
-    const images = Images{
-        .main = main_image,
-        .amd64 = if (remote != null) main_image else compressed(b, nativeOwner(b, .x86_64, .freebsd)),
-        .arm64 = if (remote != null) main_image else compressed(b, nativeOwner(b, .aarch64, .freebsd)),
-    };
-    const source = if (target.result.os.tag == .windows) "src/win32.c" else "src/client.c";
-    const client = executable(b, target, "zzh", "src/bundle.zig", source, images);
-    client.root_module.addCSourceFile(.{ .file = b.path("src/ssh.c"), .flags = cflags });
-    if (target.result.os.tag == .windows) client.root_module.linkSystemLibrary("bcrypt", .{});
-    if (remote != null) client.root_module.addCMacro("ZZH_NATIVE_OWNER", "1");
+    var query = b.standardTargetOptionsQueryOnly(.{ .default_target = .{ .cpu_model = .baseline } });
+    // Zig's MIPS baseline is hard-float, but musleabi uses soft-float libc.
+    if ((query.cpu_arch == .mips or query.cpu_arch == .mipsel) and query.abi == .musleabi)
+        query.cpu_features_add.addFeature(@backingInt(std.Target.mips.Feature.soft_float));
+    const target = b.resolveTargetQuery(query);
+    const owner = portable(b, cc);
+    const gzip = b.addSystemCommand(&.{ "gzip", "-nc9" });
+    gzip.addFileArg2(owner, .{});
+    const core = b.createModule(.{
+        .root_source_file = b.path("src/client.zig"),
+        .target = target,
+        .optimize = .ReleaseSmall,
+        .pic = true,
+    });
+    core.addAnonymousImport("owner.gz", .{ .root_source_file = gzip.captureStdOut(.{}) });
+    const object = b.addObject(.{ .name = "client", .root_module = core, .use_llvm = true });
+    const mod = b.createModule(.{
+        .target = target,
+        .optimize = .ReleaseSmall,
+        .strip = true,
+        .link_libc = true,
+        .pic = switch (target.result.cpu.arch) {
+            .mips64, .mips64el => true,
+            else => null,
+        },
+    });
+    mod.addObject(object);
+    const windows = target.result.os.tag == .windows;
+    mod.addCSourceFile(.{ .file = b.path(if (windows) "src/win32.c" else "src/client.c"), .flags = cflags });
+    mod.addCSourceFile(.{ .file = b.path("src/ssh.c"), .flags = cflags });
+    if (windows) mod.linkSystemLibrary("bcrypt", .{});
+    const client = b.addExecutable(.{ .name = "zzh", .root_module = mod, .use_llvm = true });
+    if (target.result.os.tag == .linux and target.result.abi.isGnu()) client.pie = true;
     b.installArtifact(client);
 
     const fast = b.step("fast", "Routing, codec and deterministic replay without SSH");
@@ -33,24 +49,21 @@ pub fn build(b: *std.Build) void {
     _ = gate(b, "hangup", "Check terminal closure over private TCP SSH");
     _ = gate(b, "bench", "Compare PTY streams with ssh and ssh -C");
     _ = gate(b, "impaired", "Test loss and delay via a private KVM router");
-    if (remote == null or (remote == .x86_64 and os == .freebsd))
-        _ = gate(b, "freebsd", "Recover a FreeBSD login in KVM (636 MiB download)");
-    if (remote == null) {
-        const arm = installed(b, "live");
-        arm.addFileArg2(cc.path(b, "bin/ape-arm64.elf"), .{});
-        b.step("live-arm", "Run the portable owner under QEMU ARM64").dependOn(&arm.step);
-    }
+    const freebsd = installed(b, "freebsd");
+    freebsd.addFileArg2(owner, .{});
+    b.step("freebsd", "Recover a FreeBSD login in KVM (636 MiB download)").dependOn(&freebsd.step);
+    const arm = installed(b, "live");
+    arm.addFileArg2(cc.path(b, "bin/ape-arm64.elf"), .{});
+    b.step("live-arm", "Run the portable owner under QEMU ARM64").dependOn(&arm.step);
 
     // Zig 0.17.1's native x86 backend produces no PC table for --fuzz.
     const units = b.addTest(.{
         .use_llvm = true,
         .root_module = b.createModule(.{ .root_source_file = b.path("src/wire.zig"), .target = b.graph.host }),
     });
-    const route = b.addExecutable(.{
-        .name = "route-test",
-        .root_module = b.createModule(.{ .target = b.graph.host, .link_libc = true }),
+    const route = b.addTest(.{
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/route.zig"), .target = b.graph.host }),
     });
-    route.root_module.addCSourceFile(.{ .file = b.path("qa/route.c"), .flags = cflags });
     fast.dependOn(&b.addRunArtifact(route).step);
     fast.dependOn(&b.addRunArtifact(units).step);
     fast.dependOn(&b.addSystemCommand(&.{ "python", "-B", "qa/protocol.py" }).step);
@@ -60,9 +73,9 @@ pub fn build(b: *std.Build) void {
     b.step("mutate", "Check the protocol oracle against deliberate faults").dependOn(
         &b.addSystemCommand(&.{ "python", "-B", "qa/mutate.py" }).step,
     );
-    b.step("coverage", "Measure POSIX C coverage under real SSH with LLVM").dependOn(
-        &b.addSystemCommand(&.{ "python", "-B", "qa/coverage.py" }).step,
-    );
+    const coverage = b.addSystemCommand(&.{ "python", "-B", "qa/coverage.py" });
+    coverage.addFileArg2(object.getEmittedBin(), .{});
+    b.step("coverage", "Measure POSIX client C coverage under real SSH").dependOn(&coverage.step);
 }
 
 fn portable(b: *std.Build, cc: std.Build.LazyPath) std.Build.LazyPath {
@@ -70,8 +83,9 @@ fn portable(b: *std.Build, cc: std.Build.LazyPath) std.Build.LazyPath {
     const link = b.addSystemCommand(&.{"sh"});
     link.addFileArg2(cc.path(b, "bin/cosmocc"), .{});
     link.addFileInput(b.path("cosmocc.sh"));
-    link.addArgs(&.{ "-Os", "-Wall", "-Werror", "-mtiny" });
+    link.addArgs(&.{ "-Os", "-Wall", "-Werror", "-mtiny", "-D_COSMO_SOURCE", "-Wl,--wrap=posix_openpt" });
     link.addFileInput(b.path("src/io.h"));
+    link.addFileInput(b.path("src/bridge.h"));
     link.addFileArg2(b.path("src/owner.c"), .{});
     for ([_]std.Target.Cpu.Arch{ .x86_64, .aarch64 }) |arch| {
         const arm = arch == .aarch64;
@@ -94,55 +108,6 @@ fn portable(b: *std.Build, cc: std.Build.LazyPath) std.Build.LazyPath {
     }
     link.addArg("-o");
     return link.addOutputFileArg2("owner.com", .{});
-}
-
-const Images = struct { main: std.Build.LazyPath, amd64: std.Build.LazyPath, arm64: std.Build.LazyPath };
-
-fn compressed(b: *std.Build, owner: std.Build.LazyPath) std.Build.LazyPath {
-    const gzip = b.addSystemCommand(&.{ "gzip", "-nc9" });
-    gzip.addFileArg2(owner, .{});
-    return gzip.captureStdOut(.{});
-}
-
-fn executable(b: *std.Build, target: std.Build.ResolvedTarget, name: []const u8, zig: []const u8, c: []const u8, images: ?Images) *std.Build.Step.Compile {
-    const mod = b.createModule(.{
-        .target = target,
-        .optimize = .ReleaseSmall,
-        .strip = true,
-        .link_libc = true,
-        .pic = switch (target.result.cpu.arch) {
-            .mips64, .mips64el => true,
-            else => null,
-        },
-    });
-    const core = b.createModule(.{
-        .root_source_file = b.path(zig),
-        .target = target,
-        .optimize = .ReleaseSmall,
-        .pic = true,
-    });
-    if (images) |files| {
-        core.addAnonymousImport("owner.gz", .{ .root_source_file = files.main });
-        core.addAnonymousImport("freebsd-amd64.gz", .{ .root_source_file = files.amd64 });
-        core.addAnonymousImport("freebsd-arm64.gz", .{ .root_source_file = files.arm64 });
-    }
-    mod.addObject(b.addObject(.{ .name = name, .root_module = core, .use_llvm = true }));
-    mod.addCSourceFile(.{ .file = b.path(c), .flags = cflags });
-    const exe = b.addExecutable(.{ .name = name, .root_module = mod, .use_llvm = true });
-    if (target.result.os.tag == .linux and target.result.abi.isGnu()) exe.pie = true;
-    return exe;
-}
-
-fn nativeOwner(b: *std.Build, arch: std.Target.Cpu.Arch, os: RemoteOS) std.Build.LazyPath {
-    const target = b.resolveTargetQuery(.{ .cpu_arch = arch, .os_tag = std.meta.stringToEnum(std.Target.Os.Tag, @tagName(os)).?, .abi = if (os == .linux) switch (arch) {
-        .arm, .armeb => .musleabihf,
-        .mips, .mipsel, .powerpc => .musleabi,
-        .mips64, .mips64el => .muslabi64,
-        else => .musl,
-    } else null });
-    const exe = executable(b, target, "owner", "src/wire.zig", "src/owner.c", null);
-    if (os == .openbsd or os == .netbsd) exe.root_module.linkSystemLibrary("util", .{});
-    return exe.getEmittedBin();
 }
 
 fn gate(b: *std.Build, comptime name: []const u8, description: []const u8) *std.Build.Step {

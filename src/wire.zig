@@ -10,7 +10,33 @@ const owner = @import("root") == @This();
 const journal = if (owner) 4 << 20 else 64 << 10;
 const header = 11;
 const Kind = enum(u8) { sync = 1, bytes, ack, resize, exit, finished, stop, compressed };
-const Window = extern struct { rows: u16, cols: u16, x: u16, y: u16 };
+pub const Window = extern struct { rows: u16, cols: u16, x: u16, y: u16 };
+
+// Before the first frame both sides exchange one byte-aligned little-endian
+// header. Never cast its unaligned length field to a native integer.
+pub const Startup = extern struct {
+    dimensions: [8]u8,
+    modes: [9]u8 = @splat(0),
+    term: [128]u8 = @splat(0),
+    color: [64]u8 = @splat(0),
+    length: [4]u8,
+
+    pub fn init(window: Window, len: usize) Startup {
+        var result: Startup = .{ .dimensions = undefined, .length = undefined };
+        inline for (@typeInfo(Window).@"struct".field_names, 0..) |name, i|
+            mem.writeInt(u16, result.dimensions[i * 2 ..][0..2], @field(window, name), .little);
+        mem.writeInt(u32, &result.length, @intCast(len), .little);
+        return result;
+    }
+};
+
+export fn decode_start(header_bytes: *const Startup, window: *Window) c_int {
+    const len = mem.readInt(u32, &header_bytes.length, .little);
+    if (len > 65536 or header_bytes.term[0] == 0 or header_bytes.term[127] != 0 or header_bytes.color[63] != 0) return -1;
+    inline for (@typeInfo(Window).@"struct".field_names, 0..) |name, i|
+        @field(window, name) = mem.readInt(u16, header_bytes.dimensions[i * 2 ..][0..2], .little);
+    return @intCast(len);
+}
 
 // Persistent state. Protection against offset rollback is also protection
 // against retyping a command whose last ACK disappeared with the connection.
@@ -31,6 +57,7 @@ var sent: u64 = 0;
 var reported: u64 = 0;
 var synced = false;
 var greeting = true;
+var ack_at: i64 = 0;
 var resize = false;
 var finished = false;
 var final_sent = false;
@@ -42,7 +69,8 @@ var want: usize = header;
 var ready: []const u8 = "";
 var decoded: [block]u8 = undefined;
 
-export fn reconnect() void {
+pub export fn reconnect() void {
+    ack_at = 0;
     greeting = true;
     synced = false;
     resize = size.rows != 0;
@@ -54,13 +82,13 @@ export fn reconnect() void {
     want = header;
 }
 
-export fn start_close() void {
+pub export fn start_close() void {
     closing = true;
 }
 export fn exited(code: c_int) void {
     status = code;
 }
-export fn set_size(value: *const Window) void {
+pub export fn set_size(value: *const Window) void {
     size = value.*;
     resize = size.rows != 0;
 }
@@ -71,10 +99,10 @@ var escapes = false;
 var line_start = true;
 var tilde = false;
 var keys: [block]u8 = undefined;
-export fn enable_escapes() void {
+pub export fn enable_escapes() void {
     escapes = true;
 }
-export fn disconnect_requested() bool {
+pub export fn disconnect_requested() bool {
     return closing;
 }
 
@@ -228,17 +256,26 @@ export fn transmit_buf(p: *[*]const u8, due: bool) usize {
     p.* = pending.ptr;
     return pending.len;
 }
+// A receipt can ride on another frame. Bound the wait for an otherwise
+// idle connection without delaying the caller's own earlier deadline.
+export fn poll_transmit(p: *[*]const u8, now: i64, timeout: *c_int) usize {
+    if (ack_at == 0 and ack_needed()) ack_at = now + 15;
+    const n = transmit_buf(p, ack_at != 0 and now >= ack_at);
+    if (!ack_needed()) ack_at = 0;
+    if (ack_at > now and ack_at - now < timeout.*) timeout.* = @intCast(ack_at - now);
+    return n;
+}
 export fn transmitted(n: usize) void {
     pending = pending[n..];
     if (synced and pending.len == 0) transmitted_end = @max(transmitted_end, sent);
 }
-export fn peer_synced() bool {
+pub export fn peer_synced() bool {
     return synced;
 }
 export fn ack_needed() bool {
     return delivered != reported;
 }
-export fn completion() c_int {
+pub export fn completion() c_int {
     if (!final_sent or pending.len != 0) return -1;
     if (finished) return status;
     if (closing) return 255;
@@ -297,4 +334,47 @@ test "64-bit offsets survive ring wrap and a missing receipt at 4 GiB" {
         try expectEqual("ab"[i], tx[header]);
         transmitted(header + 1);
     }
+}
+
+test "a delayed receipt bounds sleep, but cannot outlive its attachment" {
+    defer {
+        delivered = 0;
+        reported = 0;
+        reconnect();
+    }
+    var p: [*]const u8 = undefined;
+    var timeout: c_int = 500;
+    for ([_]i64{ 100, 103 }) |now| {
+        reconnect();
+        reported = 0;
+        delivered = 1;
+        greeting = false;
+        synced = true;
+        timeout = 500;
+        try std.testing.expectEqual(0, poll_transmit(&p, now, &timeout));
+        try std.testing.expectEqual(15, timeout);
+    }
+    timeout = 2;
+    try std.testing.expectEqual(0, poll_transmit(&p, 110, &timeout));
+    try std.testing.expectEqual(2, timeout);
+    try std.testing.expectEqual(header, poll_transmit(&p, 118, &timeout));
+    try std.testing.expectEqual(@backingInt(Kind.ack), p[0]);
+}
+
+test "startup is byte aligned and little endian, with bounded command and environment" {
+    const expect = std.testing.expectEqual;
+    try expect(213, @sizeOf(Startup));
+    var start = Startup.init(.{ .rows = 24, .cols = 300, .x = 0, .y = 7 }, 65536);
+    var w: Window = undefined;
+    try expect([_]u8{ 24, 0, 44, 1, 0, 0, 7, 0 }, start.dimensions);
+    try expect([_]u8{ 0, 0, 1, 0 }, start.length);
+    try expect(-1, decode_start(&start, &w));
+    start.term[0] = 'x';
+    try expect(65536, decode_start(&start, &w));
+    try expect(300, w.cols);
+    start.length[0] = 1;
+    try expect(-1, decode_start(&start, &w));
+    start.length[0] = 0;
+    start.color[63] = 'x';
+    try expect(-1, decode_start(&start, &w));
 }

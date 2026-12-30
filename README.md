@@ -7,6 +7,7 @@ Run `zzh user@host` instead of `ssh user@host` to keep the same remote shell whe
 [Linux x86-64 client · v0.0.0 prerelease](https://github.com/bugabinga/zzh/releases/tag/v0.0.0) · [Try it](https://bugabinga.github.io/zzh/) · [Build from source](DESIGN.md#build-and-test)
 
 zzh uses your OpenSSH client and uploads a small helper on first login.
+Source builds use one [Cosmopolitan helper](DESIGN.md#platform-evidence), tested on Linux and FreeBSD amd64.
 No root, extra ports or server setup.
 Keep the terminal open and use a known host that accepts key login without a prompt.
 

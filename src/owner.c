@@ -1,66 +1,59 @@
 // The only executable uploaded. No network listener, protocol interpreter for
 // shell commands, or installed service. The user's login shell owns argv policy.
 #include "io.h"
-#if defined(__FreeBSD__)
-#include <dlfcn.h>
-#include <libutil.h>
-// Zig's FreeBSD 14 stubs link libutil.so.9. FreeBSD 15 ships .10.
-// Resolve only forkpty, using the base system library for the running OS.
-static int system_forkpty(int *master, char *name, struct winsize *w) {
-    void *lib = dlopen("/lib/libutil.so.10", RTLD_NOW | RTLD_LOCAL);
-    if (!lib)
-        lib = dlopen("/lib/libutil.so.9", RTLD_NOW | RTLD_LOCAL);
-    if (!lib)
-        return -1;
-    __typeof__(&forkpty) create = dlsym(lib, "forkpty");
-    return create ? create(master, name, NULL, w) : -1;
-}
-#elif defined(__NetBSD__) || defined(__OpenBSD__) || (defined(__APPLE__) && __has_include(<util.h>))
-#include <util.h>
-#elif defined(__APPLE__)
-// Zig's Darwin libSystem stub exports forkpty but omits Apple's util.h.
-extern pid_t forkpty(int *, char *, struct termios *, struct winsize *);
-#else
+#include <libc/dce.h>
 #include <pty.h>
-#endif
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 
+// Cosmo 5.1 passes Linux O_NOCTTY straight through posix_openpt. The
+// allocator is never a session leader, so it cannot acquire a controlling tty.
+extern int __real_posix_openpt(int);
+int __wrap_posix_openpt(int flags) { return __real_posix_openpt(flags & ~O_NOCTTY); }
+
+struct startup {
+    uint8_t dimensions[8];
+    struct tty_modes modes;
+    char term[128], color[64];
+    uint8_t length[4];
+};
+_Static_assert(sizeof(struct startup) == 213, "unexpected startup padding");
+extern int decode_start(const struct startup *, struct winsize *);
+
 #define SAY(s) (write(2, "zzh: " s "\n", sizeof("zzh: " s "\n") - 1) < 0)
 static struct sockaddr_un address;
 static int child;
-static struct link channel = {0, 1, 0};
+static struct link channel = {0, 1};
 static int attachment = -1;
 
 // Pass the new SSH pipes to the existing owner. The attendant waits on the
 // control socket so sshd keeps this channel alive. No relay in the data path.
 static int pipes(int s, bool sending, int fd[2]) {
-    union {
-        struct cmsghdr align;
-        char data[CMSG_SPACE(2 * sizeof(int))];
-    } control = {0};
+    // Cosmo passes ancillary bytes through unchanged. In 32-bit words:
+    // Linux: len 0 level type fd fd; BSD: len level type pad fd fd.
+    // Darwin omits the pad. Both APE targets are little-endian LP64.
+    const int level = IsBsd() ? 1 : 2;
+    const int data = IsXnu() ? 3 : 4;
+    const size_t len = (data + 2) * sizeof(int);
+    _Alignas(8) int control[6] = {0};
     char tag = 'Z';
     struct iovec vec = {&tag, 1};
-    struct msghdr m = {.msg_iov = &vec,
-                       .msg_iovlen = 1,
-                       .msg_control = control.data,
-                       .msg_controllen = sizeof(control.data)};
-    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    struct msghdr m = {.msg_iov = &vec, .msg_iovlen = 1,
+                       .msg_control = control, .msg_controllen = len};
     if (sending) {
-        c->cmsg_level = SOL_SOCKET;
-        c->cmsg_type = SCM_RIGHTS;
-        c->cmsg_len = CMSG_LEN(2 * sizeof(int));
-        memcpy(CMSG_DATA(c), fd, 2 * sizeof(int));
+        control[0] = len;
+        control[level] = SOL_SOCKET;
+        control[level + 1] = SCM_RIGHTS;
+        memcpy(control + data, fd, 2 * sizeof(int));
         return sendmsg(s, &m, 0) == 1 ? 0 : -1;
     }
-    if (recvmsg(s, &m, 0) != 1 || tag != 'Z' || !(c = CMSG_FIRSTHDR(&m)) ||
-        c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS ||
-        c->cmsg_len != CMSG_LEN(2 * sizeof(int)))
+    if (recvmsg(s, &m, 0) != 1 || tag != 'Z' || m.msg_controllen != len ||
+        control[0] != (int)len || control[level] != SOL_SOCKET || control[level + 1] != SCM_RIGHTS)
         return -1;
-    memcpy(fd, CMSG_DATA(c), 2 * sizeof(int));
+    memcpy(fd, control + data, 2 * sizeof(int));
     return 0;
 }
 
@@ -71,7 +64,7 @@ static void drop(void) {
         close(channel.tx);
     if (attachment >= 0)
         close(attachment);
-    channel = (struct link){-1, -1, 0};
+    channel = (struct link){-1, -1};
     attachment = -1;
     reconnect();
 }
@@ -86,7 +79,7 @@ static void attach(int listener) {
         return;
     }
     drop();
-    channel = (struct link){fds[0], fds[1], 0};
+    channel = (struct link){fds[0], fds[1]};
     attachment = peer;
     if (nonblock(fds[0]) || nonblock(fds[1]))
         drop();
@@ -163,11 +156,7 @@ static int owner(int listener, struct winsize *w, const struct tty_modes *modes,
     // O_NOCTTY, which would give it to the owner rather than the shell.
     int master;
     char name[4096];
-#ifdef __FreeBSD__
-    child = system_forkpty(&master, name, w);
-#else
     child = forkpty(&master, name, NULL, w);
-#endif
     if (child < 0) {
         (void)SAY("cannot create PTY");
         return 1;
@@ -239,9 +228,6 @@ int main(int argc, char **argv) {
     if (argc != 3 || strlen(argv[2]) != 32 || strspn(argv[2], "0123456789abcdef") != 32)
         return 64;
     address.sun_family = AF_UNIX;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
-    address.sun_len = sizeof(address);
-#endif
     strcpy(address.sun_path, argv[2]);
     int s = socket(AF_UNIX, SOCK_STREAM, 0);
     if (s < 0)
@@ -270,15 +256,11 @@ int main(int argc, char **argv) {
         return 69;
     // Command contents never pass through the bootstrap shell.
     struct winsize w;
-    struct tty_modes modes;
-    char term[128], color[64];
-    uint32_t len;
-    if (!transfer(0, &w, sizeof(w), false) || !transfer(0, &modes, sizeof(modes), false) ||
-        !transfer(0, term, sizeof(term), false) || !transfer(0, color, sizeof(color), false) ||
-        !transfer(0, &len, sizeof(len), false))
+    struct startup start;
+    if (!transfer(0, &start, sizeof(start), false))
         return 70;
-    config_order(&w, &len);
-    if (len > 65536 || !*term || term[127] || color[63])
+    int len = decode_start(&start, &w);
+    if (len < 0)
         return 70;
     char *cmd = malloc(len + 1);
     if (!cmd || !transfer(0, cmd, len, false))
@@ -289,7 +271,7 @@ int main(int argc, char **argv) {
         return 72;
     int worker = fork();
     if (!worker) {
-        int code = owner(s, &w, &modes, cmd, term, color);
+        int code = owner(s, &w, &start.modes, cmd, start.term, start.color);
         unlink(address.sun_path);
         return code;
     }

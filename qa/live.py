@@ -47,13 +47,11 @@ LogLevel ERROR
         (d / "run").write_text(f"""cd {home} || exit 1
 exec env -i HOME={home} SHELL=/bin/sh USER="$(id -un)" PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/sh -c "$SSH_ORIGINAL_COMMAND"
 """)
-        if (loader := os.getenv("ZZH_ARM_LOADER")) or os.getenv("ZZH_OWNER_QEMU"):
+        if loader := os.getenv("ZZH_ARM_LOADER"):
             # Substitute only the loader, after the normal cold upload.
-            emulator = os.getenv("ZZH_OWNER_QEMU", "aarch64")
-            assert all(c.isalnum() or c in "/.-_" for c in (loader or "") + emulator)
+            assert all(c.isalnum() or c in "/.-_" for c in loader)
             run = d / "run"
-            launch = "/bin/sh " if loader else ""
-            replace = f"sed 's|exec {launch}\"|exec /usr/bin/qemu-{emulator} {loader or ''} \"|'"
+            replace = f"sed 's|exec /bin/sh \"|exec /usr/bin/qemu-aarch64 {loader} \"|'"
             run.write_text(
                 run.read_text().replace(
                     "exec env -i",

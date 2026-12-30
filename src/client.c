@@ -1,7 +1,5 @@
 #define _GNU_SOURCE
-#include "bootstrap.h"
 #include "io.h"
-#include "route.h"
 #include <stdio.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -17,13 +15,13 @@ static void signal_event(int sig) {
 static int ssh = -1;
 static struct termios original;
 static bool raw;
-static char session[33];
+static struct link channel = {-1, -1};
 static struct winsize size = {24, 80, 0, 0};
 
-static void hangup(struct link *link) {
-    if (link->rx >= 0)
-        close(link->rx);
-    link->rx = link->tx = -1;
+void os_hangup(void) {
+    if (channel.rx >= 0)
+        close(channel.rx);
+    channel.rx = channel.tx = -1;
     if (ssh > 0) {
         if (waitpid(ssh, NULL, WNOHANG) == 0) {
             kill(ssh, SIGTERM);
@@ -42,13 +40,10 @@ static void hangup(struct link *link) {
     }
 }
 
-static int connect_ssh(bool resume) {
-    char script[2048];
-    if (bootstrap(script, sizeof(script), session, resume) < 0)
-        return -1;
+bool os_connect(char **args, bool resume) {
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair))
-        return -1;
+        return false;
     ssh = fork();
     if (ssh == 0) {
         if (dup2(pair[1], 0) < 0 || dup2(pair[1], 1) < 0)
@@ -62,8 +57,6 @@ static int connect_ssh(bool resume) {
                 _exit(126);
             close(null);
         }
-        char *args[TRANSPORT_ARGS];
-        transport_args(args, "ssh", script, resume);
         signal(SIGHUP, SIG_IGN); // Keep the channel open to deliver stop on terminal loss.
         signal(SIGPIPE, SIG_DFL);
         execvp("ssh", args);
@@ -73,13 +66,12 @@ static int connect_ssh(bool resume) {
     close(pair[1]);
     if (ssh < 0) {
         close(pair[0]);
-        return -1;
+        return false;
     }
-    return pair[0];
+    channel = (struct link){pair[0], pair[0]};
+    return true;
 }
 
-// A fresh bootstrap never resubmits a command after a failed launch.
-// Once the first sync has arrived every subsequent attempt is resume-only.
 static int offline(int fd, int timeout) {
     // Queue input even during authentication and backoff. Ctrl-] cancels
     // only while offline; do not steal an application key on a healthy link.
@@ -115,77 +107,45 @@ static int offline(int fd, int timeout) {
     }
 }
 
-// A forced command may answer in place of the bootstrap. Return its output
-// and status once, not a second invocation of an unknown command.
-#define NO_PROTOCOL (-3)
-static int handshake(int fd, bool resume) {
-    char banner[4096];
-    bool sent = false;
-    int64_t until = millis() + (resume ? 12000 : 120000);
-    for (size_t i = 0; !stop; i++) {
-        if (i == sizeof(banner)) {
-            // Preserve a partial marker split across two chunks.
-            if (!resume && !sent && !transfer(1, banner, i - 9, true))
-                return 0;
-            memmove(banner, banner + i - 9, 9);
-            i = 9;
-        }
-        int64_t left = until - millis();
-        if (left <= 0)
-            return 0;
-        if (!offline(fd, (int)left))
-            return 0;
-        ssize_t got = read(fd, banner + i, 1);
-        if (!got && !resume && !sent) {
-            if (!transfer(1, banner, i, true))
-                return 0;
-            return NO_PROTOCOL;
-        }
-        if (got != 1)
-            return 0;
-        if (i < 9)
-            continue;
-        const char *last = banner + i - 9;
-        if (!resume && !memcmp(last, "ZZH1:skip\n", 10))
-            return STOCK_ONLY;
-        if (!memcmp(last, "ZZH1:gone\n", 10))
-            return -1;
-        const struct payload *upload = requested(last);
-        if (!sent && upload) {
-            if (!transfer(fd, (void *)upload->data, upload->length, true))
-                return 0;
-            sent = true;
-        }
-        if (resume && !memcmp(last, "ZZH1:live\n", 10))
-            return 1;
-        if (!resume && !memcmp(last, "ZZH1:init\n", 10)) {
-            char term[128] = {0}, color[64] = {0};
-            snprintf(term, sizeof(term), "%s",
-                     (getenv("TERM") && *getenv("TERM")) ? getenv("TERM") : "xterm-256color");
-            snprintf(color, sizeof(color), "%s", getenv("COLORTERM") ? getenv("COLORTERM") : "");
-            if (tcgetattr(0, &original))
-                return 0;
-            const cc_t *cc = original.c_cc;
-            struct tty_modes modes = {
-                1,          _POSIX_VDISABLE, 0,         !!(original.c_iflag & IXON),
-                cc[VERASE], cc[VINTR],       cc[VKILL], cc[VEOF],
-                cc[VSUSP]};
+int64_t os_millis(void) { return millis(); }
+bool os_stopped(void) { return stop; }
+void os_report(const char *msg, bool quiet) {
+    if (!quiet || !isatty(2))
+        fprintf(stderr, "zzh: %s\n", msg);
+}
+int os_wait(unsigned char *byte, int timeout) {
+    if (!offline(byte ? channel.rx : -1, timeout))
+        return -1;
+    return read(channel.rx, byte, 1);
+}
+bool os_output(const void *p, size_t n) { return transfer(1, (void *)p, n, true); }
+bool os_write(const void *p, size_t n) { return transfer(channel.tx, (void *)p, n, true); }
+int os_exit_status(void) {
+    close(channel.rx);
+    int result;
+    while (waitpid(ssh, &result, 0) < 0)
+        if (errno != EINTR || stop)
+            return 255;
+    return WIFEXITED(result) ? WEXITSTATUS(result) : 255;
+}
+bool os_modes(struct tty_modes *modes) {
+    if (tcgetattr(0, &original))
+        return false;
+    const cc_t *cc = original.c_cc;
+    *modes = (struct tty_modes){1,          _POSIX_VDISABLE, 0,         !!(original.c_iflag & IXON),
+                                cc[VERASE], cc[VINTR],       cc[VKILL], cc[VEOF],
+                                cc[VSUSP]};
 #ifdef IUTF8
-            modes.utf8 = !!(original.c_iflag & IUTF8);
+    modes->utf8 = !!(original.c_iflag & IUTF8);
 #endif
-            uint32_t len = strlen(command);
-            struct winsize initial = size;
-            uint32_t wire_len = len;
-            config_order(&initial, &wire_len);
-            return transfer(fd, &initial, sizeof(initial), true) &&
-                   transfer(fd, &modes, sizeof(modes), true) &&
-                   transfer(fd, term, sizeof(term), true) &&
-                   transfer(fd, color, sizeof(color), true) &&
-                   transfer(fd, &wire_len, sizeof(wire_len), true) &&
-                   transfer(fd, command, len, true);
-        }
-    }
-    return 0;
+    return true;
+}
+bool os_nonblock(void) { return !nonblock(channel.rx); }
+bool os_raw(void) {
+    struct termios t = original;
+    cfmakeraw(&t);
+    raw = !tcsetattr(0, TCSANOW, &t);
+    return raw;
 }
 
 static void geometry(void) {
@@ -196,101 +156,21 @@ static void geometry(void) {
     set_size(&size);
 }
 
-static int session_loop(void) {
-    struct link channel = {-1, -1, 0};
-    int status = 255;
-    bool resume = false;
-    int64_t retry_until = 0, sync_until = 0;
-    int backoff = 250;
-    bool normal = false, warned = false;
+void os_geometry(struct winsize *out) {
     geometry();
-    while (!stop) {
-        if (channel.rx < 0) {
-            if (retry_until && millis() >= retry_until)
-                break;
-            int fd = connect_ssh(resume);
-            if (fd < 0)
-                break;
-            channel = (struct link){fd, fd, 0};
-            int ok = handshake(fd, resume);
-            if (ok == NO_PROTOCOL) {
-                close(fd);
-                int result;
-                while (waitpid(ssh, &result, 0) < 0)
-                    if (errno != EINTR || stop)
-                        return 255;
-                return WIFEXITED(result) ? WEXITSTATUS(result) : 255;
-            }
-            if (ok != 1 || nonblock(fd)) {
-                hangup(&channel);
-                if (ok == STOCK_ONLY && !stop)
-                    return STOCK_ONLY;
-                if (ok < 0 || !resume)
-                    break;
-                offline(-1, backoff);
-                if (backoff < 8000)
-                    backoff *= 2;
-                continue;
-            }
-            if (!resume) {
-                struct termios t = original;
-                cfmakeraw(&t);
-                if (tcsetattr(0, TCSANOW, &t))
-                    break;
-                raw = true;
-            }
-            sync_until = millis() + 12000;
-            resume = true;
-            reconnect();
-            geometry();
-        }
-        if (resized)
-            geometry();
-        enum result r = pump(&channel, 0, 1, -1, 500);
-        if (!peer_synced() && millis() >= sync_until)
-            r = LOST;
-        if (peer_synced()) {
-            retry_until = 0;
-            backoff = 250;
-        }
-        int end = completion();
-        if (end >= 0) {
-            status = end;
-            normal = true;
-            break;
-        }
-        if (disconnect_requested() || r == LOCAL_ERROR || r == LOCAL_EOF) {
-            stop = 1;
-            break;
-        }
-        if (r == LOST) {
-            hangup(&channel);
-            if (!retry_until) {
-                retry_until = millis() + 1800000;
-                if (!warned && !isatty(2)) {
-                    fprintf(stderr, "zzh: reconnecting (Ctrl-] cancels during retry)\n");
-                    warned = true;
-                }
-            } else {
-                offline(-1, backoff);
-                if (backoff < 8000)
-                    backoff *= 2;
-            }
-        } else if (r != OK)
-            break;
-    }
-    if (stop && channel.rx >= 0 && peer_synced()) {
-        start_close();
-        const int64_t until = millis() + 1000;
-        while (completion() < 0 && millis() < until)
-            if (pump(&channel, -1, -1, -1, 50) != OK)
-                break;
-    }
+    *out = size;
+}
+enum result os_pump(bool active, int timeout) {
+    if (resized && active)
+        geometry();
+    return pump(&channel, active ? 0 : -1, active ? 1 : -1, -1, timeout);
+}
+void os_finish(bool drain) {
     if (raw)
         while (tcsetattr(0, TCSANOW, &original) < 0 && errno == EINTR) {
         }
     // Let OpenSSH flush the exit acknowledgement before reaping it.
-    if (channel.rx >= 0 && completion() >= 0) {
+    if (drain) {
         shutdown(channel.rx, SHUT_WR);
         struct pollfd end = {channel.rx, POLLIN, 0};
         char discard[16384];
@@ -306,52 +186,12 @@ static int session_loop(void) {
                 break;
         }
     }
-    hangup(&channel);
-    if (!normal && !stop)
-        fprintf(stderr, "zzh: session ended or unavailable\n");
-    return status;
-}
-
-// Read the effective settings, not the user's ssh_config syntax.
-static bool compatible(FILE *config) {
-    char key[4096];
-    bool tty = false, escapes = false;
-    while (fgets(key, sizeof(key), config)) {
-        char *value = strchr(key, ' ');
-        if (!value || !strchr(value, '\n'))
-            return false;
-        *value++ = 0;
-        value[strcspn(value, "\r\n")] = 0;
-        if (!strcmp(key, "requesttty"))
-            tty = !strcmp(value, "auto") || !strcmp(value, "true") || !strcmp(value, "force") ||
-                  !strcmp(value, "yes");
-        if (!strcmp(key, "escapechar")) {
-            escapes = !strcmp(value, "~");
-            if (!escapes && strcmp(value, "none"))
-                return false;
-        }
-        if (!strcmp(key, "remotecommand") || !strcmp(key, "localcommand") ||
-            !strcmp(key, "controlpath") || !strcmp(key, "localforward") ||
-            !strcmp(key, "remoteforward") || !strcmp(key, "dynamicforward"))
-            return false;
-        if ((!strcmp(key, "sessiontype") && strcmp(value, "default")) ||
-            (!strcmp(key, "forwardagent") && strcmp(value, "no")) ||
-            (!strcmp(key, "userknownhostsfile") &&
-             (!strcmp(value, "/dev/null") || !strcmp(value, "none"))))
-            return false;
-        if (!strcmp(value, "yes") &&
-            (!strcmp(key, "stdinnull") || !strcmp(key, "forkafterauthentication") ||
-             !strcmp(key, "forwardx11")))
-            return false;
-    }
-    if (escapes)
-        enable_escapes();
-    return tty && !ferror(config);
+    os_hangup();
 }
 
 // Ask OpenSSH to resolve Include, Host and Match instead of copying its
 // config grammar. Only inspect candidates that already have a local tty.
-static bool shell_config(char **argv) {
+bool os_config(char **argv, char *host) {
     int fds[2];
     if (pipe(fds))
         return false;
@@ -382,7 +222,12 @@ static bool shell_config(char **argv) {
         return false;
     }
     FILE *f = fdopen(fds[0], "r");
-    bool ok = f && compatible(f);
+    bool ok = f != NULL;
+    char line[4096];
+    while (ok && fgets(line, sizeof(line), f))
+        ok = config_line(line);
+    if (f && ferror(f))
+        ok = false;
     if (f)
         fclose(f);
     else
@@ -394,26 +239,22 @@ static bool shell_config(char **argv) {
     return ok && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-int main(int argc, char **argv) {
-    if (!isatty(0) || !isatty(1) || !terminal_request(argc, argv) || !shell_config(argv))
-        return stock_ssh(argc, argv);
-    unsigned char id[16];
+bool os_tty(void) { return isatty(0) && isatty(1); }
+void os_restore_signals(void) { signal(SIGPIPE, SIG_DFL); }
+int os_setup(unsigned char id[16], const char **exe) {
+    *exe = "ssh";
     int rng = open("/dev/urandom", O_RDONLY);
-    if (rng < 0 || !transfer(rng, id, sizeof(id), false))
+    if (rng < 0)
         return 1;
+    bool ok = transfer(rng, id, 16, false);
     close(rng);
-    for (int i = 0; i < 16; i++)
-        snprintf(session + 2 * i, 3, "%02x", id[i]);
-    load_images();
+    if (!ok)
+        return 1;
     struct sigaction action = {.sa_handler = signal_event};
     sigaction(SIGWINCH, &action, NULL);
     sigaction(SIGINT, &action, NULL);
     sigaction(SIGTERM, &action, NULL);
     sigaction(SIGHUP, &action, NULL);
     signal(SIGPIPE, SIG_IGN);
-    int result = session_loop();
-    if (result != STOCK_ONLY)
-        return result;
-    signal(SIGPIPE, SIG_DFL);
-    return stock_ssh(argc, argv);
+    return 0;
 }

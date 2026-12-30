@@ -1,6 +1,5 @@
-"""Native Linux C coverage. Zig code is linked but not instrumented."""
+"""POSIX adapter coverage with the production Zig object and embedded APE."""
 
-import gzip
 import os
 import subprocess as sp
 import sys
@@ -9,12 +8,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
-SOURCES = ["client.c", "owner.c", "ssh.c", "io.h", "bootstrap.h", "route.h"]
-ZIG = ["zig", "build-obj", "-OReleaseSmall", "-fPIC"]
+SOURCES = ["client.c", "ssh.c", "io.h"]
 
 
-def clang(output, *sources):
-    # The remote login runs under env -i, so every profile path is baked in.
+def build(tmp):
+    output = tmp / "zzh"
     # Continuous counters survive execvp, _exit and transport kills.
     cmd = [
         "clang",
@@ -28,41 +26,14 @@ def clang(output, *sources):
         "-mllvm",
         "-runtime-counter-relocation",
     ]
-    sp.run(cmd + list(sources) + ["-o", output], check=True)
-
-
-def build(tmp):
-    clang(tmp / "route", ROOT / "qa/route.c")
-    sp.run([*ZIG, SRC / "wire.zig", f"-femit-bin={tmp}/wire.o"], check=True)
-    clang(tmp / "owner", SRC / "owner.c", tmp / "wire.o", "-lutil")
-    image = tmp / "owner.gz"
-    image.write_bytes(gzip.compress((tmp / "owner").read_bytes(), 9, mtime=0))
-    # Match the native build: all embed names refer to the same payload.
-    names = ["owner.gz", "freebsd-amd64.gz", "freebsd-arm64.gz"]
-    deps = [arg for name in names for arg in ("--dep", name)]
     sp.run(
-        [
-            *ZIG,
-            *deps,
-            f"-Mroot={SRC}/bundle.zig",
-            *(f"-M{name}={image}" for name in names),
-            f"-femit-bin={tmp}/bundle.o",
-        ],
+        cmd
+        + ["-fpie", "-pie", SRC / "client.c", SRC / "ssh.c", sys.argv[1], "-o", output],
         check=True,
-    )
-    clang(
-        tmp / "zzh",
-        "-DZZH_NATIVE_OWNER",
-        "-fpie",
-        "-pie",
-        SRC / "client.c",
-        SRC / "ssh.c",
-        tmp / "bundle.o",
     )
 
 
 def gates(tmp):
-    sp.run([tmp / "route"], check=True)
     env = dict(os.environ, ZZH_BIN=tmp / "zzh")
     for gate in ("live", "compat"):
         sp.run([sys.executable, "-B", f"qa/{gate}.py"], check=True, cwd=ROOT, env=env)
@@ -79,10 +50,6 @@ def report(tmp):
             "llvm-cov",
             "report",
             tmp / "zzh",
-            "-object",
-            tmp / "owner",
-            "-object",
-            tmp / "route",
             f"-instr-profile={prof}",
             *(SRC / s for s in SOURCES),
         ],
