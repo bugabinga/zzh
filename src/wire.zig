@@ -26,17 +26,19 @@ pub const Startup = extern struct {
         mem.writeInt(u32, &result.length, @intCast(len), .little);
         return result;
     }
+
+    pub fn decode(self: *const Startup) ?struct { Window, usize } {
+        const len = mem.readInt(u32, &self.length, .little);
+        if (len > 65536 or self.term[0] == 0 or self.term[127] != 0 or self.color[63] != 0) return null;
+        var window: Window = undefined;
+        inline for (@typeInfo(Window).@"struct".field_names, 0..) |name, i|
+            @field(window, name) = mem.readInt(u16, self.dimensions[i * 2 ..][0..2], .little);
+        return .{ window, len };
+    }
 };
 
-export fn decode_start(header_bytes: *const Startup, window: *Window) c_int {
-    const len = mem.readInt(u32, &header_bytes.length, .little);
-    if (len > 65536 or header_bytes.term[0] == 0 or header_bytes.term[127] != 0 or header_bytes.color[63] != 0) return -1;
-    inline for (@typeInfo(Window).@"struct".field_names, 0..) |name, i|
-        @field(window, name) = mem.readInt(u16, header_bytes.dimensions[i * 2 ..][0..2], .little);
-    return @intCast(len);
-}
-
 pub const Role = enum { client, owner };
+pub const Result = enum(c_int) { invalid = -1, ok, resize, end };
 
 pub fn Wire(comptime role: Role) type {
     const owner = role == .owner;
@@ -63,7 +65,7 @@ pub fn Wire(comptime role: Role) type {
         // Keep the high-water mark across reconnects, including a lost receipt.
         transmitted_end: u64 = 0,
         delivered: u64 = 0,
-        status: c_int = -1,
+        status: ?u8 = null,
         size: Window = .{ .rows = 0, .cols = 0, .x = 0, .y = 0 },
         closing: bool = false,
 
@@ -101,25 +103,12 @@ pub fn Wire(comptime role: Role) type {
             self.want = header;
         }
 
-        pub fn startClose(self: *Self) void {
-            self.closing = true;
-        }
-        pub fn exited(self: *Self, code: c_int) void {
-            self.status = code;
-        }
-        pub fn setSize(self: *Self, value: *const Window) void {
-            self.size = value.*;
-            self.resize = self.size.rows != 0;
+        pub fn setSize(self: *Self, value: Window) void {
+            self.size = value;
+            self.resize = value.rows != 0;
         }
 
-        pub fn enableEscapes(self: *Self) void {
-            self.escapes = true;
-        }
-        pub fn disconnectRequested(self: *Self) bool {
-            return self.closing;
-        }
-
-        // C borrows these slices for exactly one read/write. Completion is reported
+        // Callers borrow these slices for exactly one read/write. Completion is reported
         // separately because even a writable PTY can accept just one byte.
         pub fn sourceBuf(self: *Self) []u8 {
             const space = journal - (self.next - self.base);
@@ -169,56 +158,56 @@ pub fn Wire(comptime role: Role) type {
         }
 
         // Return 1 for a resize, 2 for peer termination and -1 for a protocol error.
-        pub fn received(self: *Self, n: usize, window: *Window) c_int {
+        pub fn received(self: *Self, n: usize, window: *Window) Result {
             const incoming = &self.buffers.incoming;
             self.have += n;
-            if (self.have < header) return 0;
+            if (self.have < header) return .ok;
             self.want = header + @as(usize, mem.readInt(u16, incoming[1..3], .big));
-            if (self.want > incoming.len) return -1;
-            if (self.have < self.want) return 0;
+            if (self.want > incoming.len) return .invalid;
+            if (self.have < self.want) return .ok;
             const ack = mem.readInt(u64, incoming[3..11], .big);
-            const kind = std.enums.fromInt(Kind, incoming[0]) orelse return -1;
-            if ((kind == .sync) == self.synced or ack < self.base or ack > self.transmitted_end) return -1;
-            if (self.synced and ack > self.sent) return -1;
+            const kind = std.enums.fromInt(Kind, incoming[0]) orelse return .invalid;
+            if ((kind == .sync) == self.synced or ack < self.base or ack > self.transmitted_end) return .invalid;
+            if (self.synced and ack > self.sent) return .invalid;
             const data = incoming[header..self.want];
             // Validate the entire record before committing a persistent receipt.
             switch (kind) {
                 .sync => {
-                    if (data.len != 0) return -1;
+                    if (data.len != 0) return .invalid;
                     self.sent = ack;
                     self.synced = true;
                 },
-                .ack => if (data.len != 0) return -1,
+                .ack => if (data.len != 0) return .invalid,
                 .bytes => {
-                    if (data.len == 0) return -1;
+                    if (data.len == 0) return .invalid;
                     self.ready = data;
                 },
                 .compressed => {
-                    if (owner) return -1;
-                    const len = codec.decode(&self.buffers.decoded, data) orelse return -1;
+                    if (owner) return .invalid;
+                    const len = codec.decode(&self.buffers.decoded, data) orelse return .invalid;
                     self.ready = self.buffers.decoded[0..len];
                 },
                 .resize => {
-                    if (!owner or data.len != 8) return -1;
+                    if (!owner or data.len != 8) return .invalid;
                     inline for (@typeInfo(Window).@"struct".field_names, 0..) |field, i| {
                         @field(window, field) = mem.readInt(u16, data[i * 2 ..][0..2], .big);
                     }
                 },
                 .exit => {
-                    if (owner or data.len != 1) return -1;
+                    if (owner or data.len != 1) return .invalid;
                     self.status = data[0];
                     self.finished = true;
                 },
-                .finished => if (!owner or data.len != 0 or !self.final_sent or ack != self.next) return -1,
-                .stop => if (!owner or data.len != 0) return -1,
+                .finished => if (!owner or data.len != 0 or !self.final_sent or ack != self.next) return .invalid,
+                .stop => if (!owner or data.len != 0) return .invalid,
             }
             self.base = ack;
             self.have = 0;
             self.want = header;
             return switch (kind) {
-                .resize => 1,
-                .finished, .stop => 2,
-                else => 0,
+                .resize => .resize,
+                .finished, .stop => .end,
+                else => .ok,
             };
         }
 
@@ -261,8 +250,8 @@ pub fn Wire(comptime role: Role) type {
                 self.frame(.resize, 8);
             } else if (self.sent < self.next) {
                 self.bytes();
-            } else if (self.status >= 0) {
-                self.buffers.outgoing[header] = @intCast(self.status);
+            } else if (self.status) |code| {
+                self.buffers.outgoing[header] = code;
                 self.frame(.exit, 1);
                 self.final_sent = true;
             } else if (self.reported != self.delivered and (ack_due or self.delivered - self.reported >= 32768)) self.frame(.ack, 0);
@@ -273,7 +262,7 @@ pub fn Wire(comptime role: Role) type {
         }
         // A receipt can ride on another frame. Bound the wait for an otherwise
         // idle connection without delaying the caller's own earlier deadline.
-        pub fn pollTransmit(self: *Self, now: i64, timeout: *c_int) []const u8 {
+        pub fn pollTransmit(self: *Self, now: i64, timeout: *i32) []const u8 {
             if (self.ack_at == 0 and self.ackNeeded()) self.ack_at = now + 15;
             const buf = self.transmitBuf(self.ack_at != 0 and now >= self.ack_at);
             if (!self.ackNeeded()) self.ack_at = 0;
@@ -284,71 +273,18 @@ pub fn Wire(comptime role: Role) type {
             self.pending = self.pending[n..];
             if (self.synced and self.pending.len == 0) self.transmitted_end = @max(self.transmitted_end, self.sent);
         }
-        pub fn peerSynced(self: *Self) bool {
-            return self.synced;
-        }
         pub fn ackNeeded(self: *Self) bool {
             return self.delivered != self.reported;
         }
-        pub fn completion(self: *Self) c_int {
-            if (!self.final_sent or self.pending.len != 0) return -1;
+        pub fn completion(self: *Self) ?u8 {
+            if (!self.final_sent or self.pending.len != 0) return null;
             if (self.finished) return self.status;
-            if (self.closing) return 255;
-            return -1;
+            return if (self.closing) 255 else null;
         }
     };
 }
 
 // The owner builds this file as its root; the client imports it.
-const ProcessWire = Wire(if (@import("root") == @This()) .owner else .client);
-var storage: ProcessWire.Buffers = undefined;
-pub var endpoint: ProcessWire = .{ .buffers = &storage };
-
-pub export fn reconnect() void {
-    endpoint.reconnect();
-}
-export fn exited(code: c_int) void {
-    endpoint.exited(code);
-}
-pub export fn set_size(value: *const Window) void {
-    endpoint.setSize(value);
-}
-pub export fn disconnect_requested() bool {
-    return endpoint.disconnectRequested();
-}
-export fn source_buf(p: *[*]u8) usize {
-    const buf = endpoint.sourceBuf();
-    p.* = buf.ptr;
-    return buf.len;
-}
-export fn sourced(n: usize) void {
-    endpoint.sourced(n);
-}
-export fn sink_buf(p: *[*]const u8) usize {
-    const buf = endpoint.sinkBuf();
-    p.* = buf.ptr;
-    return buf.len;
-}
-export fn consumed(n: usize) void {
-    endpoint.consumed(n);
-}
-export fn receive_buf(p: *[*]u8) usize {
-    const buf = endpoint.receiveBuf();
-    p.* = buf.ptr;
-    return buf.len;
-}
-export fn received(n: usize, window: *Window) c_int {
-    return endpoint.received(n, window);
-}
-export fn poll_transmit(p: *[*]const u8, now: i64, timeout: *c_int) usize {
-    const buf = endpoint.pollTransmit(now, timeout);
-    p.* = buf.ptr;
-    return buf.len;
-}
-export fn transmitted(n: usize) void {
-    endpoint.transmitted(n);
-}
-
 const TestWire = Wire(.client);
 
 test "malformed sync cannot retire journal bytes before the next attachment" {
@@ -361,11 +297,11 @@ test "malformed sync cannot retire journal bytes before the next attachment" {
     w.reconnect();
     // A sync cannot carry data, even if its receipt falls inside the journal.
     buffers.incoming[0..12].* = .{ 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 'x' };
-    try testing.expectEqual(-1, w.received(12, &window));
+    try testing.expectEqual(.invalid, w.received(12, &window));
     w.reconnect();
     buffers.incoming[2] = 0;
     buffers.incoming[10] = 0;
-    try testing.expectEqual(0, w.received(header, &window));
+    try testing.expectEqual(.ok, w.received(header, &window));
     try testing.expectEqual(0, w.base);
 }
 
@@ -402,7 +338,7 @@ fn checkWrap(comptime W: type) !void {
         w.transmitted(hello.len);
         buffers.incoming[0..3].* = .{ 1, 0, 0 };
         mem.writeInt(u64, buffers.incoming[3..11], start + i, .big);
-        try expectEqual(0, w.received(header, &window));
+        try expectEqual(.ok, w.received(header, &window));
         const tx = w.transmitBuf(true);
         try expectEqual(header + 1, tx.len);
         try expectEqual("ab"[i], tx[header]);
@@ -414,7 +350,7 @@ test "a delayed receipt bounds sleep, but cannot outlive its attachment" {
     var buffers: TestWire.Buffers = undefined;
     var w: TestWire = .{ .buffers = &buffers };
 
-    var timeout: c_int = 500;
+    var timeout: i32 = 500;
     for ([_]i64{ 100, 103 }) |now| {
         w.reconnect();
         w.reported = 0;
@@ -437,16 +373,16 @@ test "startup is byte aligned and little endian, with bounded command and enviro
     const expect = std.testing.expectEqual;
     try expect(213, @sizeOf(Startup));
     var start = Startup.init(.{ .rows = 24, .cols = 300, .x = 0, .y = 7 }, 65536);
-    var w: Window = undefined;
     try expect([_]u8{ 24, 0, 44, 1, 0, 0, 7, 0 }, start.dimensions);
     try expect([_]u8{ 0, 0, 1, 0 }, start.length);
-    try expect(-1, decode_start(&start, &w));
+    try expect(null, start.decode());
     start.term[0] = 'x';
-    try expect(65536, decode_start(&start, &w));
-    try expect(300, w.cols);
+    const window, const len = start.decode().?;
+    try expect(65536, len);
+    try expect(300, window.cols);
     start.length[0] = 1;
-    try expect(-1, decode_start(&start, &w));
+    try expect(null, start.decode());
     start.length[0] = 0;
     start.color[63] = 'x';
-    try expect(-1, decode_start(&start, &w));
+    try expect(null, start.decode());
 }

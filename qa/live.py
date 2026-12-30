@@ -425,7 +425,5 @@ if __name__ == "__main__":
         with lab() as directory:
             recovery(directory)
         sys.exit(0)
-    if len(sys.argv) == 2:
-        os.environ.update(ZZH_OWNER_QEMU="aarch64", ZZH_ABI=sys.argv[1])
     with lab() as directory:
         gate(directory, int(os.environ.get("ZZH_CUTS", "8")))

@@ -82,6 +82,20 @@ def configured(d):
     cache.rmdir()
 
 
+def inheritance(d):
+    # A language runtime may adjust limits or signals at startup. The shell must
+    # get exactly what stock ssh gives it.
+    cmd = "echo START; ulimit -a; umask; grep Sig[BI] /proc/$$/status; echo END"
+    results = []
+    for binary in ("ssh", BIN):
+        with Session(d, None, argv=[binary, "-tt", "-F", d / "cfg", "lab", cmd]) as app:
+            app.read(b"START")
+            results.append(app.read(b"END"))
+            app.finish()
+    assert results[0] == results[1], results
+    print("shell inherits stock limits, umask and signals", flush=True)
+
+
 def policies(d):
     run = d / "run"
     original = run.read_text()
@@ -203,5 +217,6 @@ if __name__ == "__main__":
     with lab() as directory:
         delegation(directory)
         configured(directory)
+        inheritance(directory)
         policies(directory)
         interactive(directory)

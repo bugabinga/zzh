@@ -29,14 +29,15 @@ def helpers(binary, count):
     return tuple(sorted(hashes))
 
 
-def exercise(binary, cpu):
+def exercise(binary, cpu, **env):
     emulator = {"x86_64": "", "x86": "i386"}.get(cpu, cpu.replace("powerpc", "ppc"))
-    env = dict(
-        os.environ,
-        ZZH_BIN=str(binary),
-        ZZH_CLIENT_QEMU=emulator,
-        ZZH_OWNER_QEMU=emulator,
-    )
+    env = {
+        **os.environ,
+        "ZZH_BIN": str(binary),
+        "ZZH_CLIENT_QEMU": emulator,
+        "ZZH_OWNER_QEMU": emulator,
+        **env,
+    }
     sp.run(
         [sys.executable, "-ESB", "qa/live.py"],
         cwd=ROOT,
@@ -61,3 +62,11 @@ if __name__ == "__main__":
             exercise(path.resolve(), cpu)
         else:
             print("linked only:", target, flush=True)
+    print("x86_64 client + big-endian s390x helper", flush=True)
+    paths = dict(clients)
+    exercise(
+        paths["x86_64-linux"].resolve(),
+        "x86_64",
+        ZZH_OWNER_QEMU="s390x",
+        ZZH_ABI=str(paths["s390x-linux"].resolve()),
+    )

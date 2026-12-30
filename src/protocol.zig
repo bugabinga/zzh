@@ -32,12 +32,12 @@ fn source(peer: anytype, data: []const u8) !usize {
     return n;
 }
 
-fn feed(peer: anytype, data: []const u8) !c_int {
+fn feed(peer: anytype, data: []const u8) !wire.Result {
     var window: wire.Window = undefined;
     return feedWindow(peer, data, &window);
 }
 
-fn feedWindow(peer: anytype, data: []const u8, window: *wire.Window) !c_int {
+fn feedWindow(peer: anytype, data: []const u8, window: *wire.Window) !wire.Result {
     var rest = data;
     while (rest.len > 0) {
         const buf = peer.receiveBuf();
@@ -46,12 +46,12 @@ fn feedWindow(peer: anytype, data: []const u8, window: *wire.Window) !c_int {
         @memcpy(buf[0..n], rest[0..n]);
         rest = rest[n..];
         const result = peer.received(n, window);
-        if (result != 0) {
+        if (result != .ok) {
             try expect(rest.len == 0);
             return result;
         }
     }
-    return 0;
+    return .ok;
 }
 
 fn send(peer: anytype, expected: []const u8) !void {
@@ -62,7 +62,7 @@ fn send(peer: anytype, expected: []const u8) !void {
 fn sync(peer: anytype, delivered: u64, receipt: u64) !void {
     peer.reconnect();
     try send(peer, &header(1, 0, delivered));
-    try expect(try feed(peer, &header(1, 0, receipt)) == 0 and peer.peerSynced());
+    try expect(try feed(peer, &header(1, 0, receipt)) == .ok and peer.synced);
 }
 
 fn snapshots(client: *Client, owner: *Owner) !void {
@@ -70,30 +70,30 @@ fn snapshots(client: *Client, owner: *Owner) !void {
     try sync(client, 0, 0);
     try sync(owner, 0, 0);
     const size: wire.Window = .{ .rows = 24, .cols = 132, .x = 800, .y = 600 };
-    client.setSize(&size);
+    client.setSize(size);
     const resize = header(4, 8, 0) ++ "\x00\x18\x00\x84\x03\x20\x02\x58";
     try send(client, resize);
     var window: wire.Window = undefined;
-    try expect(try feedWindow(owner, resize, &window) == 1);
+    try expect(try feedWindow(owner, resize, &window) == .resize);
     try std.testing.expectEqual(size, window);
-    client.enableEscapes();
+    client.escapes = true;
     for ("~~x\r~q\n") |ch| try expect(try source(client, &.{ch}) == 1);
     const keys = header(2, 6, 0) ++ "~x\r~q\n";
     try send(client, keys);
-    try expect(try feed(owner, keys) == 0);
+    try expect(try feed(owner, keys) == .ok);
     try equal("~x\r~q\n", owner.sinkBuf());
     owner.consumed(2);
     try expect(owner.ackNeeded() and owner.transmitBuf(false).len == 0);
     const ack = header(3, 0, 2);
     try send(owner, &ack);
     try expect(!owner.ackNeeded());
-    try expect(try feed(client, &ack) == 0);
-    try expect(try feed(client, &header(3, 0, 1)) == -1); // rollback
+    try expect(try feed(client, &ack) == .ok);
+    try expect(try feed(client, &header(3, 0, 1)) == .invalid); // rollback
     try sync(client, 0, 2);
     try send(client, resize);
     try send(client, header(2, 4, 0) ++ "\r~q\n");
-    try expect(try source(client, "~") == 1 and !client.disconnectRequested());
-    try expect(try source(client, ".") == 1 and client.disconnectRequested());
+    try expect(try source(client, "~") == 1 and !client.closing);
+    try expect(try source(client, ".") == 1 and client.closing);
     try send(client, &header(7, 0, 0));
     try expect(client.completion() == 255);
 }
@@ -105,21 +105,21 @@ fn reject(peer: anytype) !void {
         errdefer std.debug.print("kind={d}\n", .{kind});
         const empty = header(@intCast(kind), 0, 0);
         peer.reconnect();
-        if (kind != 1) try expect(try feed(peer, &empty) == -1);
+        if (kind != 1) try expect(try feed(peer, &empty) == .invalid);
         try sync(peer, 0, 0);
         const ok = kind == 3 or (kind == 7 and owner);
-        try expect((try feed(peer, &empty) >= 0) == ok);
+        try expect((try feed(peer, &empty) != .invalid) == ok);
     }
     // Correct payloads in the wrong direction must fail independently of length.
     const zeros: [8]u8 = @splat(0);
     if (owner) {
         try sync(peer, 0, 0);
-        try expect(try feed(peer, header(5, 1, 0) ++ "\x25") == -1);
+        try expect(try feed(peer, header(5, 1, 0) ++ "\x25") == .invalid);
         try sync(peer, 0, 0);
-        try expect(try feed(peer, header(8, 3, 0) ++ "\x00\x01x") == -1);
+        try expect(try feed(peer, header(8, 3, 0) ++ "\x00\x01x") == .invalid);
     } else {
         try sync(peer, 0, 0);
-        try expect(try feed(peer, header(4, 8, 0) ++ &zeros) == -1);
+        try expect(try feed(peer, header(4, 8, 0) ++ &zeros) == .invalid);
     }
     for ([_][]const u8{
         &header(2, block + 1, 0),
@@ -131,17 +131,17 @@ fn reject(peer: anytype) !void {
         &header(3, 0, 1),
     }) |bad| {
         try sync(peer, 0, 0);
-        try expect(try feed(peer, bad) == -1);
+        try expect(try feed(peer, bad) == .invalid);
     }
     peer.reconnect();
     try expect(try source(peer, "queued offline") == 14);
-    try expect(try feed(peer, &header(1, 0, 1)) == -1);
+    try expect(try feed(peer, &header(1, 0, 1)) == .invalid);
     try sync(peer, 0, 0);
     const tx = peer.transmitBuf(true);
     try expect(tx.len == 11 + 14);
     peer.transmitted(tx.len - 1);
     peer.reconnect();
-    try expect(try feed(peer, &header(1, 0, 1)) == -1);
+    try expect(try feed(peer, &header(1, 0, 1)) == .invalid);
 }
 
 fn cuts(buffers: *Client.Buffers) !void {
@@ -150,7 +150,7 @@ fn cuts(buffers: *Client.Buffers) !void {
         errdefer std.debug.print("data cut {d}\n", .{cut});
         var peer: Client = .{ .buffers = buffers };
         try sync(&peer, 0, 0);
-        try expect(try feed(&peer, record[0..cut]) == 0);
+        try expect(try feed(&peer, record[0..cut]) == .ok);
         const complete = cut == record.len;
         try equal(if (complete) "abcdef" else "", peer.sinkBuf());
         if (complete) peer.consumed(3);
@@ -167,7 +167,7 @@ fn exitCuts(c: *Client.Buffers, o: *Owner.Buffers) !void {
         errdefer std.debug.print("exit cut {d}\n", .{cut});
         var client: Client = .{ .buffers = c };
         var owner: Owner = .{ .buffers = o };
-        owner.exited(37);
+        owner.status = 37;
         // Retry on a fresh attachment, retaining only persistent state.
         for ([_]usize{ cut, total }) |limit| {
             try sync(&owner, 0, 0);
@@ -175,14 +175,14 @@ fn exitCuts(c: *Client.Buffers, o: *Owner.Buffers) !void {
             try equal(end, owner.transmitBuf(true));
             const n = @min(limit, end.len);
             owner.transmitted(n);
-            try expect(try feed(&client, end[0..n]) == 0);
+            try expect(try feed(&client, end[0..n]) == .ok);
             if (n == end.len) {
                 try equal(&receipt, client.transmitBuf(true));
                 const m = limit - n;
                 client.transmitted(m);
-                try expect(try feed(&owner, receipt[0..m]) == @as(c_int, if (limit == total) 2 else 0));
+                try expect(try feed(&owner, receipt[0..m]) == @as(wire.Result, if (limit == total) .end else .ok));
             }
-            try expect(client.completion() == @as(c_int, if (limit == total) 37 else -1));
+            try expect(client.completion() == @as(?u8, if (limit == total) 37 else null));
         }
     }
 }
@@ -216,9 +216,9 @@ fn records(client: *Client, seed: u64, trials: usize) !void {
         try sync(client, 0, 0);
         const result = try feed(client, record[0 .. 17 + len]);
         if (case % 4 < 2) {
-            try expect(result == -1);
+            try expect(result == .invalid);
         } else {
-            try expect(result == 0);
+            try expect(result == .ok);
             const out = client.sinkBuf();
             try expect(out.len == len + count);
             try equal(literal, out[0..len]);
@@ -286,7 +286,7 @@ fn replay(client: *Client, owner: *Owner, seed: u64) !void {
                 } else try expect(frame.len == stream.remaining);
                 const n = @min(frame.len, room, choose(random, &.{ 1, 7, 93, 4096, block }));
                 stream.remaining = frame.len - n;
-                try expect(try feed(receiver, frame[0..n]) == 0);
+                try expect(try feed(receiver, frame[0..n]) == .ok);
                 sender.transmitted(n);
             }
             const sink = receiver.sinkBuf();
@@ -306,16 +306,16 @@ fn replay(client: *Client, owner: *Owner, seed: u64) !void {
         return error.TestUnexpectedResult;
     }
     try expect(kinds[1] and kinds[2] and kinds[3] and kinds[8] and attachments > 1);
-    owner.exited(37);
+    owner.status = 37;
     const end = header(5, 1, input.len) ++ "\x25";
     try send(owner, end);
-    try expect(try feed(client, end) == 0);
+    try expect(try feed(client, end) == .ok);
     const receipt = header(6, 0, output.len);
     try equal(&receipt, client.transmitBuf(true));
     client.transmitted(10);
-    try expect(client.completion() == -1);
+    try expect(client.completion() == null);
     client.transmitted(1);
-    try expect(client.completion() == 37 and try feed(owner, &receipt) == 2);
+    try expect(client.completion() == 37 and try feed(owner, &receipt) == .end);
     std.debug.print("seed {d}: {d} cuts, {d} bytes, both journals wrapped\n", .{ seed, attachments - 1, input.len + output.len });
 }
 

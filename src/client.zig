@@ -1,76 +1,51 @@
 //! One client state machine. Native adapters own process handles, terminal
 //! modes and readiness; neither adapter decides whether a command may run.
 const std = @import("std");
-const windows = @import("builtin").os.tag == .windows;
 const routing = @import("route.zig");
-const Arg = routing.Arg;
 const bundle = @import("bundle.zig");
 const wire = @import("wire.zig");
-
-// The result values match enum result in bridge.h.
-const Event = enum(c_int) { ok, lost, invalid, end, eof, failure };
-extern fn stock_ssh(c_int, [*]Arg) c_int;
-extern fn os_tty() bool;
-extern fn os_setup(*[16]u8, *Arg) c_int;
-extern fn os_restore_signals() void;
-extern fn os_config([*]const Arg, Arg) bool;
-extern fn os_connect([*]const ?Arg, bool) bool;
-extern fn os_spawn(Arg, [*:0]u8, bool) bool;
-extern fn os_hangup() void;
-extern fn os_stopped() bool;
-extern fn os_millis() i64;
-extern fn os_wait(?*u8, c_int) c_int;
-extern fn os_write([*]const u8, usize) bool;
-extern fn os_output([*]const u8, usize) bool;
-extern fn os_exit_status() c_int;
-extern fn os_modes(*[9]u8) bool;
-extern fn os_nonblock() bool;
-extern fn os_raw() bool;
-extern fn os_geometry(*wire.Window) void;
-extern fn os_pump(bool, c_int) Event;
-extern fn os_finish(bool) void;
-extern fn os_report(Arg, bool) void;
-extern fn getenv(Arg) ?Arg;
+const os = if (@import("builtin").os.tag == .windows) @import("win32.zig") else @import("unix.zig");
+const Event = @import("io.zig").Event;
+pub const main = os.main;
+pub const std_options = os.std_options;
 
 const sync_ms = 12000;
-var config: routing.Config = .{};
+var buffers: wire.Wire(.client).Buffers = undefined;
+pub var peer: wire.Wire(.client) = .{ .buffers = &buffers };
 var command: [65536]u8 = undefined;
 var route: routing.Route = undefined;
-var size: wire.Window = .{ .rows = 24, .cols = 80, .x = 0, .y = 0 };
 
-export fn config_line(line: Arg) bool {
-    return config.line(std.mem.span(line));
-}
-
-export fn main(argc: c_int, argv: [*]Arg) c_int {
-    if (argc < 2 or !os_tty()) return stock_ssh(argc, argv);
-    route = routing.parse(argv[1..@intCast(argc)], &command) orelse return stock_ssh(argc, argv);
-    if (!windows and (!os_config(argv, route.host) or !config.tty)) return stock_ssh(argc, argv);
-    if (windows or config.escapes) wire.endpoint.enableEscapes();
+pub fn run(args: []routing.Arg) u8 {
+    if (args.len < 2 or !os.tty()) return os.stock(args);
+    route = routing.parse(args[1..], &command) orelse return os.stock(args);
+    const config = os.config(args, route.host) orelse return os.stock(args);
+    if (!config.tty) return os.stock(args);
+    peer.escapes = config.escapes;
+    peer.setSize(.{ .rows = 24, .cols = 80, .x = 0, .y = 0 });
     var id: [16]u8 = undefined;
-    var exe: Arg = undefined;
-    const err = os_setup(&id, &exe);
+    const err = os.setup(&id);
     if (err != 0) return err;
-    if (session(&id, exe)) |code| return code;
     // Only an explicit refusal before submission permits a stock SSH retry.
-    os_restore_signals();
-    return stock_ssh(argc, argv);
+    return session(&id) orelse os.stock(args);
 }
 
-fn field(dest: []u8, key: Arg, fallback: Arg) void {
-    const value = getenv(key) orelse fallback;
-    const src = std.mem.span(if (value[0] == 0) fallback else value);
+fn measure() void {
+    peer.setSize(os.geometry() orelse peer.size);
+}
+
+fn field(dest: []u8, key: [:0]const u8, fallback: []const u8) void {
+    const value = os.getenv(key) orelse "";
+    const src = if (value.len == 0) fallback else value;
     const n = @min(src.len, dest.len - 1);
     @memcpy(dest[0..n], src[0..n]);
 }
 
 fn submit() bool {
-    var header = wire.Startup.init(size, route.command.len);
-    if (!windows and !os_modes(&header.modes)) return false;
+    var header = wire.Startup.init(peer.size, route.command.len);
+    header.modes = os.modes() orelse return false;
     field(&header.term, "TERM", "xterm-256color");
     field(&header.color, "COLORTERM", "");
-    const bytes = std.mem.asBytes(&header);
-    return os_write(bytes, bytes.len) and os_write(route.command.ptr, route.command.len);
+    return os.write(std.mem.asBytes(&header)) and os.write(route.command);
 }
 
 const Reply = enum { ready, failed, refused, gone, forced };
@@ -79,28 +54,27 @@ fn handshake(resuming: bool) Reply {
     var banner: [4096]u8 = undefined;
     var used: usize = 0;
     var sent = false;
-    const deadline = os_millis() + @as(i64, if (resuming) sync_ms else 120000);
-    while (!os_stopped()) {
+    const deadline = os.millis() + @as(i64, if (resuming) sync_ms else 120000);
+    while (!os.stopped()) {
         // Never eat the first binary frame. Preserve split markers and the
         // output of forced commands without ever running them a second time.
-        const passthrough = !windows and !resuming and !sent;
+        const passthrough = os.inspects_config and !resuming and !sent;
         if (used == banner.len) {
-            if (passthrough and !os_output(&banner, used - 9)) return .failed;
+            if (passthrough and !os.output(banner[0 .. used - 9])) return .failed;
             @memcpy(banner[0..9], banner[used - 9 .. used]);
             used = 9;
         }
-        const left = deadline - os_millis();
+        const left = deadline - os.millis();
         if (left <= 0) return .failed;
-        const got = os_wait(&banner[used], @intCast(left));
-        if (got == 0 and passthrough and os_output(&banner, used)) return .forced;
-        if (got != 1) return .failed;
+        const got = os.wait(&banner[used], @intCast(left)) orelse return .failed;
+        if (got == 0) return if (passthrough and os.output(banner[0..used])) .forced else .failed;
         used += 1;
         if (used < 10) continue;
         const last = banner[used - 10 .. used];
         if (!resuming and std.mem.eql(u8, last, "ZZH1:skip\n")) return .refused;
         if (std.mem.eql(u8, last, "ZZH1:gone\n")) return .gone;
         if (!sent) if (bundle.requested(last)) |data| {
-            if (!os_write(data.ptr, data.len)) return .failed;
+            if (!os.write(data)) return .failed;
             sent = true;
         };
         if (resuming and std.mem.eql(u8, last, "ZZH1:live\n")) return .ready;
@@ -112,66 +86,60 @@ fn handshake(resuming: bool) Reply {
 
 const Retry = struct {
     deadline: i64 = 0,
-    delay: c_int = 250,
+    delay: i32 = 250,
 
     fn wait(self: *Retry) void {
-        _ = os_wait(null, self.delay);
+        _ = os.wait(null, self.delay);
         self.delay = @min(8000, self.delay * 2);
     }
 };
 
 fn connected() Event {
-    wire.reconnect();
-    os_geometry(&size);
-    const deadline = os_millis() + sync_ms;
-    while (!os_stopped()) {
-        const event = os_pump(true, 500);
-        if (!wire.endpoint.peerSynced() and os_millis() >= deadline) return .lost;
-        if (wire.endpoint.completion() >= 0) return .end;
-        if (wire.disconnect_requested()) return .eof;
+    peer.reconnect();
+    measure();
+    const deadline = os.millis() + sync_ms;
+    while (!os.stopped()) {
+        const event = os.pump(true, 500);
+        if (!peer.synced and os.millis() >= deadline) return .lost;
+        if (peer.completion() != null) return .end;
+        if (peer.closing) return .eof;
         if (event != .ok) return event;
     }
     return .eof;
 }
 
-fn session(id: *const [16]u8, exe: Arg) ?c_int {
+fn session(id: *const [16]u8) ?u8 {
     var buf: [8192]u8 = undefined;
     const prefix = bundle.prepare(&buf) catch return 255;
-    os_geometry(&size);
+    measure();
     var retry: Retry = .{};
     var resuming = false;
     var warned = false;
     var attached = false;
     var closing = false;
-    var status: c_int = -1;
-    while (!os_stopped()) {
-        if (retry.deadline != 0 and os_millis() >= retry.deadline) break;
+    var status: ?u8 = null;
+    while (!os.stopped()) {
+        if (retry.deadline != 0 and os.millis() >= retry.deadline) break;
         var tail = std.Io.Writer.fixed(buf[prefix.len..]);
         tail.print("{s} {s}'\x00", .{ if (resuming) "resume" else "start", std.fmt.bytesToHex(id.*, .lower) }) catch break;
         const script = buf[0 .. prefix.len + tail.end - 1 :0];
-        var args: [routing.transport_args]?Arg = undefined;
-        const count = route.transport(&args, exe, script.ptr, resuming);
-        if (windows) {
-            var line: [32768]u8 = undefined;
-            const cmd = routing.windowsLine(&line, args[0..count]) catch break;
-            if (!os_spawn(exe, cmd.ptr, resuming)) break;
-        } else if (!os_connect(&args, resuming)) break;
+        if (!os.connect(&route, script.ptr, resuming)) break;
         attached = true;
         const reply = handshake(resuming);
-        if (!windows and reply == .forced) return os_exit_status();
-        if (reply != .ready or (!windows and !os_nonblock())) {
-            os_hangup();
+        if (reply == .forced) return os.exitStatus();
+        if (reply != .ready or !os.nonblock()) {
+            os.hangup();
             attached = false;
-            if (reply == .refused and !os_stopped()) return null;
+            if (reply == .refused and !os.stopped()) return null;
             if (reply == .gone or !resuming) break;
             retry.wait();
             continue;
         }
-        if (!resuming and !os_raw()) break;
+        if (!resuming and !os.raw()) break;
         resuming = true;
         switch (connected()) {
             .end => {
-                status = wire.endpoint.completion();
+                status = peer.completion();
                 break;
             },
             .eof, .failure => {
@@ -179,27 +147,27 @@ fn session(id: *const [16]u8, exe: Arg) ?c_int {
                 break;
             },
             .lost => {
-                if (wire.endpoint.peerSynced()) retry = .{};
-                os_hangup();
+                if (peer.synced) retry = .{};
+                os.hangup();
                 attached = false;
                 if (retry.deadline == 0) {
-                    retry.deadline = os_millis() + 1800000;
-                    if (!warned) os_report("reconnecting (Ctrl-] cancels during retry)", true);
+                    retry.deadline = os.millis() + 1800000;
+                    if (!warned) os.report("reconnecting (Ctrl-] cancels during retry)", true);
                     warned = true;
                 } else retry.wait();
             },
             .invalid => break,
-            .ok => unreachable,
+            .ok, .accept => unreachable,
         }
     }
-    closing = closing or os_stopped();
-    if (closing and attached and wire.endpoint.peerSynced()) {
-        wire.endpoint.startClose();
-        const until = os_millis() + 1000;
-        while (wire.endpoint.completion() < 0 and os_millis() < until)
-            if (os_pump(false, if (windows) 20 else 50) != .ok) break;
+    closing = closing or os.stopped();
+    if (closing and attached and peer.synced) {
+        peer.closing = true;
+        const until = os.millis() + 1000;
+        while (peer.completion() == null and os.millis() < until)
+            if (os.pump(false, 20) != .ok) break;
     }
-    os_finish(attached and wire.endpoint.completion() >= 0);
-    if (status < 0 and !closing) os_report("session ended or unavailable", false);
-    return if (status < 0) 255 else status;
+    os.finish(attached and peer.completion() != null);
+    if (status == null and !closing) os.report("session ended or unavailable", false);
+    return status orelse 255;
 }

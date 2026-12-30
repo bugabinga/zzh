@@ -1,4 +1,4 @@
-// Native Windows adapter for client.zig. Windows has no
+// Native half of win32.zig. Windows has no
 // fork, socketpair, poll, termios or SIGWINCH, so the child is an OpenSSH
 // process wired to two overlapped named pipes, the terminal is a VT console
 // handle pair, and readiness comes from WaitForMultipleObjects.
@@ -9,10 +9,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 #include <windows.h>
 #include <bcrypt.h>
 
-#include "bridge.h"
+// Matches wire.Window, io.Event and the exports in win32.zig.
+struct winsize {
+    uint16_t rows, cols, x, y;
+};
+enum result { OK, LOST, INVALID, END, LOCAL_EOF, LOCAL_ERROR };
+extern void set_size(const struct winsize *);
+extern size_t source_buf(char **), sink_buf(const char **), receive_buf(char **);
+extern size_t poll_transmit(const char **, int64_t, int *);
+extern void sourced(size_t), consumed(size_t), transmitted(size_t);
+extern int received(size_t, struct winsize *);
+extern bool disconnect_requested(void);
 
 #ifndef PIPE_REJECT_REMOTE_CLIENTS
 #define PIPE_REJECT_REMOTE_CLIENTS 0x00000008
@@ -558,7 +569,6 @@ bool os_tty(void) {
     con_err = GetStdHandle(STD_ERROR_HANDLE);
     return console_of(con_in) && console_of(con_out);
 }
-void os_restore_signals(void) { SetConsoleCtrlHandler(console_event, FALSE); }
 int os_setup(unsigned char id[16], const char **exe) {
     if (BCryptGenRandom(NULL, id, 16, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
         return 1;
@@ -571,4 +581,48 @@ int os_setup(unsigned char id[16], const char **exe) {
     chan_init(&txio);
     SetConsoleCtrlHandler(console_event, TRUE);
     return 0;
+}
+
+// Win32 has no exec. Keep the original argument tail, console and inheritable
+// handles. The child handles console interrupts and determines the exit code.
+static BOOL WINAPI interrupt(DWORD event) {
+    return event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT;
+}
+
+int stock_ssh(void) {
+    wchar_t path[32768], search[32768], line[32768];
+    DWORD n = GetEnvironmentVariableW(L"PATH", search, 32768);
+    if (!n || n >= 32768)
+        return 127;
+    n = SearchPathW(search, L"ssh.exe", NULL, 32768, path, NULL);
+    if (!n || n >= 32768) {
+        fputs("zzh: ssh.exe not found on PATH\n", stderr);
+        return 127;
+    }
+    const wchar_t *tail = GetCommandLineW();
+    BOOL quoted = FALSE;
+    while (*tail) {
+        if (*tail == L'"')
+            quoted = !quoted;
+        if (!quoted && (*tail == L' ' || *tail == L'\t'))
+            break;
+        ++tail;
+    }
+    if (wcslen(tail) + 4 > 32768)
+        return 126;
+    wcscpy(line, L"ssh");
+    wcscat(line, tail);
+    STARTUPINFOW start = {0};
+    start.cb = sizeof(start);
+    PROCESS_INFORMATION process;
+    SetConsoleCtrlHandler(console_event, FALSE); // only installed after a refused session
+    SetConsoleCtrlHandler(interrupt, TRUE);
+    if (!CreateProcessW(path, line, NULL, NULL, TRUE, 0, NULL, NULL, &start, &process))
+        return 126;
+    CloseHandle(process.hThread);
+    DWORD status = 126;
+    if (WaitForSingleObject(process.hProcess, INFINITE) == WAIT_OBJECT_0)
+        GetExitCodeProcess(process.hProcess, &status);
+    CloseHandle(process.hProcess);
+    ExitProcess(status);
 }

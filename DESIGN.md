@@ -6,26 +6,28 @@ terminal ↔ zzh ↔ ssh -T ↔ owner ↔ PTY ↔ shell
 ```
 
 [Routing](src/route.zig) recognizes interactive requests without changing the original arguments.
-[OpenSSH](src/ssh.c) handles everything else.
-The [POSIX adapter](src/client.c) runs `ssh -G` so Zig can check effective settings before opting in.
+OpenSSH handles everything else.
+The [Unix adapter](src/unix.zig) runs `ssh -G` so Zig can check effective settings before opting in.
 On resume, both clients put batch authentication and strict host-key checking before user options so those settings take precedence.
-The [Windows adapter](src/win32.c) requires a VT console and system OpenSSH, delegates explicit `-o` and does not inspect effective settings.
+The [Windows adapter](src/win32.zig) requires a VT console and system OpenSSH, delegates explicit `-o` and does not inspect effective settings.
 Use stock SSH there for configured forwarding or remote commands.
 
-## Language boundary
+## Layers
 
-The [Zig client](src/client.zig) owns the handshake, command submission, reconnect deadline, backoff and shutdown order on both platforms.
-The [wire engine](src/wire.zig) owns startup encoding, framing, replay and receipt timing.
-Only the adapters touch native handles, terminal modes and OS readiness APIs.
-POSIX polls descriptors; Windows must keep buffers alive until overlapped I/O completes or is cancelled.
+The [client](src/client.zig) owns the handshake, command submission, reconnect deadline, backoff and shutdown order on every platform.
+The [wire engine](src/wire.zig) owns startup encoding, framing, replay and receipt timing, and touches no operating system.
+[Descriptors and processes](src/io.zig) are shared by the Unix client and the remote helper.
+
+Linux builds make raw system calls and link no libc.
+macOS and the BSDs promise a stable interface only through their own libc, so those builds call it.
+Windows keeps [its console and overlapped pipe code](src/win32.c) in C until it can be tested on a native console.
 
 Every client carries the same set of native helpers, built from one source tree.
-Linux helpers link musl statically; macOS and BSD helpers use system libraries.
-FreeBSD 14 and 15 have different libutil versions, so the owner resolves `forkpty` at runtime.
+Shells inherit the limits, umask and signals that stock SSH would give them; `compat` compares the two.
 Separate gzip streams let the client send one image directly without extracting an archive.
 The build rejects a combined compressed payload of 2 MB or more.
-In a Zig 0.17.1 build the 26 helpers totalled 620,308 bytes compressed.
-The first upload to Linux x86-64 was 25,199 bytes before SSH overhead.
+In a Zig 0.17.1 build the 26 helpers totalled 238,231 bytes compressed.
+The first upload to Linux x86-64 was 7,993 bytes before SSH overhead.
 
 ## Start once, attach many times
 
@@ -33,9 +35,8 @@ The first upload to Linux x86-64 was 25,199 bytes before SSH overhead.
    Linux checks the ELF class, byte order and machine of `/bin/sh`; other systems use `uname`.
    The script contains a random session ID, not the user command.
    Only an explicit refusal before submission permits a stock SSH retry.
-2. The [owner](src/owner.c) receives the terminal settings and command through SSH and keeps the PTY master open.
-   Fork a non-leader → `forkpty` → detach the owner with `setsid`.
-   Reversing the order can give the owner the controlling terminal instead of the shell.
+2. The [owner](src/owner.zig) receives the terminal settings and command through SSH and keeps the PTY master open.
+   Only the shell's process claims the terminal; an owner that did so would receive its signals.
 3. A replacement SSH connection passes its descriptors to the owner via `SCM_RIGHTS` on a private Unix socket.
    No relay or public listener is needed.
    Resume never starts a replacement shell.
@@ -87,8 +88,6 @@ The fixtures supply disposable keys and private homes.
   `compat` checks the PID, arguments and streams handed to a stand-in `ssh`, then uses real OpenSSH for configuration, fallback and alias recovery.
   It needs Bash and Nushell.
   Set `ZZH_CUTS` for more disconnects; process timing and packet loss are not deterministic.
-- `zig build coverage` uses Clang, llvm-profdata and llvm-cov to measure the POSIX client adapter on Linux.
-  It links the production Zig object and runs the real helper, but neither Zig nor the helper is instrumented.
 - `zig build hangup` exercises terminal loss over TCP; `zig build bench` reports byte-checked five-trial medians.
 
 ## Platform evidence
@@ -97,10 +96,8 @@ The client target does not determine the remote target.
 The [platform matrix](qa/platforms.py) checks that each linked client contains the same 26 distinct helpers by SHA-256.
 
 - Linux x86-64: native client and real SSH to the x86-64 helper.
-  `zig build impaired` adds 40 ms delay and 1% loss per direction via an isolated KVM router.
-  It needs Python 3.12+, QEMU, TAP, namespaces, iproute2, socat, cpio and an installed kernel with netem modules.
 - `zig build platforms -j4` exercises 18 Linux client targets, including 17 under QEMU user emulation, with matching Linux helpers using the host kernel, shell and OpenSSH.
-  `zig build live-arm` runs the ARM64 helper via `qemu-aarch64` with the native client.
+  It ends with a little-endian client against a big-endian helper.
 - `zig build freebsd` (amd64, KVM) and `zig build freebsd-arm` (ARM64, QEMU TCG) boot FreeBSD 15.2 guests.
   Each checks both the uploaded helper and the guest-native client, killing SSH and checking PID, PTY, resize and exit status.
   Allow ≈600 MiB download and 3 GiB temporary space per guest, QEMU, genisoimage, xz, loopback ports 2222/2223 and EDK2 firmware for ARM64.
@@ -168,7 +165,6 @@ On Linux x86-64 use Zig 0.17.1 and gzip.
 All Python must use only the standard library and zzh’s own modules.
 The build launches Python 3.11+ with `-ESB` to ignore Python environment overrides, skip site packages and avoid writing bytecode.
 No helper download or remote compiler is needed.
-The v0.0.0 prerelease predates this packaging change.
 
 | Goal | Command |
 |---|---|
