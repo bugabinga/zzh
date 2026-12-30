@@ -6,6 +6,8 @@ const client = @import("client.zig");
 const routing = @import("route.zig");
 const wire = @import("wire.zig");
 const Event = @import("io.zig").Event;
+const Udp = @import("udp.zig").Udp;
+const Storage = @import("udp.zig").Storage;
 const win = std.os.windows;
 const HANDLE = win.HANDLE;
 const DWORD = win.DWORD;
@@ -70,6 +72,15 @@ const k = struct {
     extern "kernel32" fn GetExitCodeProcess(HANDLE, *DWORD) callconv(.winapi) BOOL;
     extern "kernel32" fn TerminateProcess(HANDLE, c_uint) callconv(.winapi) BOOL;
     extern "kernel32" fn ExitProcess(c_uint) callconv(.winapi) noreturn;
+    extern "ws2_32" fn WSAStartup(u16, *[512]u8) callconv(.winapi) c_int;
+    extern "ws2_32" fn WSAEventSelect(usize, HANDLE, c_long) callconv(.winapi) c_int;
+    extern "ws2_32" fn WSAGetLastError() callconv(.winapi) c_int;
+    extern "ws2_32" fn socket(c_int, c_int, c_int) callconv(.winapi) usize;
+    extern "ws2_32" fn closesocket(usize) callconv(.winapi) c_int;
+    extern "ws2_32" fn setsockopt(usize, c_int, c_int, *const anyopaque, c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn getsockname(usize, *Storage, *c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn sendto(usize, [*]const u8, c_int, c_int, *const Storage, c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn recvfrom(usize, [*]u8, c_int, c_int, *Storage, *c_int) callconv(.winapi) c_int;
     extern "bcrypt" fn BCryptGenRandom(?*anyopaque, [*]u8, DWORD, DWORD) callconv(.winapi) i32;
 };
 const generic_read = 0x80000000;
@@ -136,6 +147,48 @@ const Channel = struct {
     }
 };
 
+// Sockets of the fast path.
+pub const net = struct {
+    pub const Socket = usize;
+    pub const none = std.math.maxInt(usize);
+    pub const millis = @import("win32.zig").millis;
+    var event: ?HANDLE = null; // set while datagrams wait
+
+    pub fn open(v6: bool) !Socket {
+        var scrap: [512]u8 align(8) = undefined;
+        if (event == null) {
+            if (k.WSAStartup(0x202, &scrap) != 0) return error.Failed;
+            event = k.CreateEventW(null, .FALSE, .FALSE, null) orelse return error.Failed;
+        }
+        var fd = k.socket(if (v6) 23 else 2, 2, 0);
+        if (fd == none) return error.Failed;
+        errdefer net.close(&fd);
+        // Also makes the socket nonblocking.
+        if (k.WSAEventSelect(fd, event.?, 1) != 0) return error.Failed;
+        const room: c_int = 1 << 20;
+        _ = k.setsockopt(fd, 0xffff, 0x1002, &room, @sizeOf(c_int));
+        return fd;
+    }
+    pub fn close(fd: *Socket) void {
+        if (fd.* != none) _ = k.closesocket(fd.*);
+        fd.* = none;
+    }
+    pub fn name(fd: Socket, storage: *Storage) !void {
+        var len: c_int = @sizeOf(Storage);
+        if (k.getsockname(fd, storage, &len) != 0) return error.Failed;
+    }
+    pub fn send(fd: Socket, data: []const u8, to: *const Storage) void {
+        _ = k.sendto(fd, data.ptr, @intCast(data.len), 0, to, to.len());
+    }
+    pub fn receive(fd: Socket, buf: []u8, from: *Storage) !usize {
+        var len: c_int = @sizeOf(Storage);
+        const n = k.recvfrom(fd, buf.ptr, @intCast(buf.len), 0, from, &len);
+        if (n >= 0) return @intCast(n);
+        return if (k.WSAGetLastError() == 10035) error.WouldBlock else error.Failed;
+    }
+};
+pub var udp: Udp(.client) = .{};
+
 var rx: Channel = .{};
 var tx: Channel = .{};
 var first: [1]u8 = undefined; // a handshake byte outlives a timed out wait
@@ -194,10 +247,13 @@ pub fn tty() bool {
 }
 pub fn getenv(key: []const u8) ?[]const u8 {
     const text = struct {
-        var buf: [256]u8 = undefined;
+        var buf: [512]u8 = undefined;
     };
-    var fixed = std.heap.FixedBufferAllocator.init(&text.buf);
-    return environ.getAlloc(fixed.allocator(), key) catch null;
+    var name: [16:0]u16 = @splat(0);
+    _ = std.unicode.wtf8ToWtf16Le(&name, key) catch return null;
+    const value = environ.getWindows(&name) orelse return null;
+    if (value.len > text.buf.len / 3) return null;
+    return text.buf[0..std.unicode.wtf16LeToWtf8(&text.buf, value)];
 }
 fn send(handle: ?HANDLE, data: []const u8) bool {
     var rest = data;
@@ -234,7 +290,8 @@ fn system() ?[*:0]const u16 {
 fn spawn(line: [:0]const u8, handles: [3]HANDLE, interrupts: bool) ?HANDLE {
     var wide: [32768]u16 = undefined;
     if (line.len >= wide.len) return null;
-    wide[std.unicode.wtf8ToWtf16Le(&wide, line) catch return null] = 0;
+    const length = std.unicode.wtf8ToWtf16Le(&wide, line) catch return null;
+    wide[length] = 0;
     var list: [256]u8 align(16) = undefined;
     var size: usize = list.len;
     if (!ok(k.InitializeProcThreadAttributeList(&list, 1, 0, &size))) return null;
@@ -249,7 +306,7 @@ fn spawn(line: [:0]const u8, handles: [3]HANDLE, interrupts: bool) ?HANDLE {
     startup.base.hStdError = handles[2];
     startup.attributes = &list;
     var process: win.PROCESS.INFORMATION = undefined;
-    if (!ok(win.kernel32.CreateProcessW(system() orelse return null, wide[0..line.len :0], null, null, .TRUE, .{
+    if (!ok(win.kernel32.CreateProcessW(system() orelse return null, wide[0..length :0], null, null, .TRUE, .{
         .extended_startupinfo_present = true,
         .create_new_process_group = !interrupts,
     }, null, null, &startup.base, &process))) return null;
@@ -263,7 +320,7 @@ const Pipe = struct { ours: ?HANDLE, theirs: ?HANDLE };
 // overlapped for us, plain and inheritable for the child.
 fn pipe(writing: bool) ?Pipe {
     var noise: [16]u8 = undefined;
-    if (k.BCryptGenRandom(null, &noise, noise.len, 2) != 0) return null;
+    if (!random(&noise)) return null;
     var buf: [64]u8 = undefined;
     const name = std.fmt.bufPrint(&buf, "\\\\.\\pipe\\zzh-{x}", .{&noise}) catch return null;
     var wide: [64:0]u16 = @splat(0);
@@ -330,8 +387,11 @@ pub fn config(args: []const Arg, host: Arg) ?routing.Config {
     return .parse(settings[0..used]);
 }
 
+pub fn random(buf: []u8) bool {
+    return k.BCryptGenRandom(null, buf.ptr, @intCast(buf.len), 2) == 0;
+}
 pub fn setup(id: *[16]u8) u8 {
-    if (k.BCryptGenRandom(null, id, id.len, 2) != 0) return 1;
+    if (!random(id)) return 1;
     for ([_]*Channel{ &rx, &tx }) |c| c.* = .{ .event = k.CreateEventW(null, .TRUE, .FALSE, null) orelse return 1 };
     saved = .{ .in = 0, .out = 0, .in_page = k.GetConsoleCP(), .out_page = k.GetConsoleOutputCP() };
     if (!ok(k.GetConsoleMode(in, &saved.?.in)) or !ok(k.GetConsoleMode(out, &saved.?.out))) return 1;
@@ -462,7 +522,13 @@ pub fn wait(byte: ?*u8, timeout: i32) ?usize {
         }
         const left = until - millis();
         if (left <= 0) return null;
-        idle(byte != null, false, raw_mode and buf.len != 0, @intCast(@min(left, 100)));
+        var timeout_ms: i32 = @intCast(@min(left, 100));
+        // Datagrams may find the way back before ssh does.
+        if (raw_mode and udp.live()) {
+            _ = udp.turn(peer, &timeout_ms);
+            if (client.back()) return null;
+        }
+        idle(byte != null, false, raw_mode and buf.len != 0, @intCast(timeout_ms));
     }
     return null;
 }
@@ -471,9 +537,9 @@ fn cancel() ?usize {
     return null;
 }
 fn idle(reading: bool, writing: bool, typing: bool, timeout: DWORD) void {
-    var handles: [3]HANDLE = undefined;
+    var handles: [4]HANDLE = undefined;
     var n: DWORD = 0;
-    for ([_]bool{ reading, writing, typing }, [_]HANDLE{ rx.event, tx.event, in }) |wanted, handle| if (wanted) {
+    for ([_]bool{ reading, writing, typing, udp.fd != net.none }, [_]HANDLE{ rx.event, tx.event, in, net.event orelse in }) |wanted, handle| if (wanted) {
         handles[n] = handle;
         n += 1;
     };
@@ -547,6 +613,11 @@ pub fn pump(active: bool, limit: i32) Event {
     var timeout = limit;
     const source = peer.sourceBuf();
     if (!active) peer.consumed(peer.sinkBuf().len);
+    switch (udp.turn(peer, &timeout)) {
+        .ok => {},
+        .end => return .end,
+        .resize, .invalid => return .invalid,
+    }
     const sink = peer.sinkBuf();
     var worked = false;
     // Everything that can proceed does so before any wait.
@@ -557,38 +628,42 @@ pub fn pump(active: bool, limit: i32) Event {
         peer.consumed(n);
         worked = true;
     }
-    tx.settle(false);
-    if (tx.state == .done or tx.state == .failed) {
-        peer.transmitted(tx.take() orelse return .lost);
-        worked = true;
-    }
-    if (tx.state == .idle) {
-        const buf = peer.pollTransmit(millis(), &timeout);
-        if (buf.len != 0 and !tx.write(buf)) return .lost;
-    }
-    rx.settle(false);
-    if (rx.state == .done or rx.state == .failed) {
-        var size: wire.Window = undefined;
-        switch (peer.received(rx.take() orelse return .lost, &size)) {
-            .ok => {},
-            .end => return .end,
-            .resize, .invalid => return .invalid,
+    // Whatever is still inside ssh arrives again by datagram.
+    if (!udp.live()) {
+        tx.settle(false);
+        if (tx.state == .done or tx.state == .failed) {
+            peer.transmitted(tx.take() orelse return .lost);
+            worked = true;
         }
-        worked = true;
-    }
-    if (rx.state == .idle) {
-        const buf = peer.receiveBuf();
-        if (buf.len == 0) {
-            if (!ok(k.PeekNamedPipe(rx.pipe.?, null, 0, null, null, null))) return .lost;
-        } else if (!rx.read(buf)) return .lost;
+        if (tx.state == .idle) {
+            const buf = peer.pollTransmit(millis(), &timeout);
+            if (buf.len != 0 and !tx.write(buf)) return .lost;
+        }
+        rx.settle(false);
+        if (rx.state == .done or rx.state == .failed) {
+            var size: wire.Window = undefined;
+            switch (peer.received(rx.take() orelse return .lost, &size)) {
+                .ok => {},
+                .end => return .end,
+                .resize, .invalid => return .invalid,
+            }
+            worked = true;
+        }
+        if (rx.state == .idle) {
+            const buf = peer.receiveBuf();
+            if (buf.len == 0) {
+                if (!ok(k.PeekNamedPipe(rx.pipe.?, null, 0, null, null, null))) return .lost;
+            } else if (!rx.read(buf)) return .lost;
+        }
     }
     if (active and source.len != 0) {
         const n = keys(source) orelse return .eof;
         peer.sourced(n);
         worked = worked or n != 0;
     }
-    if (worked or rx.state == .done or tx.state == .done) return .ok;
-    idle(rx.state == .pending, tx.state == .pending, active and source.len != 0, @intCast(@max(0, timeout)));
+    if (!udp.live() and (rx.state == .done or tx.state == .done)) worked = true;
+    if (worked) return .ok;
+    idle(!udp.live() and rx.state == .pending, !udp.live() and tx.state == .pending, active and source.len != 0, @intCast(@max(0, timeout)));
     return .ok;
 }
 

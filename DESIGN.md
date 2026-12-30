@@ -2,7 +2,7 @@
 
 ```text
 terminal ↔ zzh ↔ ssh -tt ↔ owner ↔ PTY ↔ shell
-                  ↑ replace only this connection
+                  ↑ replace only this connection, or go around it by UDP
 ```
 
 [Routing](src/route.zig) recognizes interactive requests without changing the original arguments.
@@ -39,7 +39,7 @@ The first upload to Linux x86-64 was 8,013 bytes before SSH overhead.
 2. The [owner](src/owner.zig) receives the terminal settings and command through SSH and keeps the PTY master open.
    Only the shell's process claims the terminal; an owner that did so would receive its signals.
 3. A replacement SSH connection passes its descriptors to the owner via `SCM_RIGHTS` on a private Unix socket.
-   No relay or public listener is needed.
+   No relay is needed.
    Resume never starts a replacement shell.
    It runs the helper the first login chose and repeats the bootstrap checks only if that file is gone.
 
@@ -63,6 +63,30 @@ All integers are big-endian.
 No dictionary crosses a disconnect; encrypted lengths can still reveal repetition.
 The local terminal retains scrollback, graphics and partial escape sequences, so zzh needs neither a screen replica nor a redraw.
 The retired Ghostty experiment is in Git at `c0b7088`.
+
+## The fast path
+
+[Datagrams](src/fast.zig) replace the ssh stream once they have proved that they get through both ways.
+ssh stays the login, the introduction and the way back.
+
+- Over ssh the owner names its address, from `SSH_CONNECTION`, and a UDP port.
+  The client answers with its own port and a fresh 256-bit key.
+  The owner sends first, which opens a stateful firewall in front of the server.
+  It fails behind address translation on the server's side, jump hosts and firewalls that drop UDP; then nothing changes.
+  A hostile server can name any address and so make the client send it up to 20 sealed datagrams of 149 bytes; ssh alone allows no such thing.
+- Each datagram is sealed with ChaCha20-Poly1305 under a number that never repeats.
+  Anything else is dropped without an answer.
+  Only the newest number can change the address, size or state, so a replay moves nothing.
+- A datagram holds the sender's state and a piece of its journal at an absolute offset.
+  Losing, repeating or reordering one is harmless, and changing paths needs no handshake.
+  Unconfirmed input is repeated in every datagram while it is short, so a lost key does not wait for a timeout.
+- While you type, datagrams of one size leave every 20 ms, and for 1 to 3 seconds after; the owner answers each.
+  An observer sees that you type, not when you press a key.
+- Longer output is paced like TCP: slow start, then one more datagram per round trip, less after a loss.
+- After 3 seconds without an answer to typing, or 12 while idle, the client logs in by ssh again.
+  Meanwhile it keeps knocking, and the first path to answer wins.
+- The key lives in both processes as long as the session, up to 24 hours.
+  A client that returns to someone else's abandoned session gets a new one and the old key is worthless.
 
 ## Verification
 
@@ -98,6 +122,9 @@ The fixtures supply disposable keys and private homes.
   `compat` checks the PID, arguments and streams handed to a stand-in `ssh`, then uses real OpenSSH for configuration, fallback and alias recovery.
   It needs Bash and Nushell.
   Set `ZZH_CUTS` for more disconnects; process timing and packet loss are not deterministic.
+- `zig build network` puts client, sshd and server into a namespace behind a [device that loses, delays and readdresses packets](qa/network.py).
+  It compares echo times with ssh, blocks each path in turn and moves the client to another address.
+  It needs unprivileged user namespaces and `/dev/net/tun`.
 - `zig build hangup` exercises terminal loss over TCP; `zig build bench` reports byte-checked five-trial medians.
 
 ## Platform evidence
@@ -173,7 +200,7 @@ Update that list with every change to [routing](src/route.zig).
   Programs redraw at the new size; press Enter if a shell shows no prompt.
   Output from while you were away and mouse mode are gone.
   The client says something every 5 seconds; after 20 seconds of silence the helper counts it as gone.
-  Anyone who logs in to the same account sees the question. Windows clients never ask.
+  Anyone who logs in to the same account sees the question.
 
 Resume requires the same host and account, a known host key and noninteractive authentication.
 Password or touch prompts can prevent recovery even after a successful login.
@@ -198,7 +225,7 @@ No helper download or remote compiler is needed.
 
 Builds share `zig-out/bin`; use `-p` for a separate prefix or rerun `zig build` to restore the default client.
 
-To release, set the version in `build.zig.zon`, push, then push an annotated tag with the release notes: `git tag -a v0.0.5 && git push origin v0.0.5`.
+To release, set the version in `build.zig.zon`, push, then push an annotated tag with the release notes: `git tag -a v0.0.6 && git push origin v0.0.6`.
 CI repeats every check and publishes only the binaries it tested.
 Native macOS runs alongside without holding the release, so run it on `trunk` first: `gh workflow run ci.yml`.
 The BSD guests are not part of CI; run them first too.

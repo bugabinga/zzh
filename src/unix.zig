@@ -4,6 +4,7 @@ const client = @import("client.zig");
 const io = @import("io.zig");
 const routing = @import("route.zig");
 const wire = @import("wire.zig");
+const Udp = @import("udp.zig").Udp;
 const posix = std.posix;
 const linux = @import("builtin").os.tag == .linux;
 const sys = io.sys;
@@ -11,6 +12,8 @@ const mem = std.mem;
 pub const std_options = io.options;
 pub const millis = io.millis;
 const peer = &client.peer;
+
+pub var udp: Udp(.client) = .{};
 
 var environ: std.process.Environ = undefined;
 var stop: bool = false;
@@ -137,10 +140,15 @@ pub fn config(args: []const routing.Arg, host: routing.Arg) ?routing.Config {
     return if (io.reapAll(child) == 0 and complete) .parse(settings[0..used]) else null;
 }
 
+pub fn random(buf: []u8) bool {
+    var source = io.open("/dev/urandom", .{}) catch return false;
+    defer io.close(&source);
+    io.readAll(source, buf) catch return false;
+    return true;
+}
+
 pub fn setup(id: *[16]u8) u8 {
-    var random = io.open("/dev/urandom", .{}) catch return 1;
-    defer io.close(&random);
-    io.readAll(random, id) catch return 1;
+    if (!random(id)) return 1;
     for ([_]posix.SIG{ .WINCH, .INT, .TERM, .HUP }) |sig| io.signal(sig, onSignal);
     inherited_pipe = undefined;
     posix.sigaction(.PIPE, null, &inherited_pipe.?);
@@ -215,12 +223,19 @@ pub fn wait(byte: ?*u8, timeout: i32) ?usize {
             .{ .fd = if (byte != null) channel else -1, .events = posix.POLL.IN, .revents = 0 },
             .{ .fd = if (raw_mode and buf.len != 0) 0 else -1, .events = posix.POLL.IN, .revents = 0 },
             .{ .fd = if (raw_mode) -1 else errors, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = if (udp.live()) udp.fd else -1, .events = posix.POLL.IN, .revents = 0 },
         };
-        const left = end - millis();
-        if (left <= 0) return null;
-        const n = io.poll(&fds, @intCast(left)) catch |err|
+        const before = millis();
+        if (end <= before) return null;
+        // Datagrams may find the way back before ssh does.
+        var left: i32 = @intCast(end - before);
+        if (raw_mode and udp.live()) {
+            _ = udp.turn(peer, &left);
+            if (client.back()) return null;
+        }
+        const n = io.poll(&fds, left) catch |err|
             if (err == error.Interrupted) continue else return null;
-        if (n == 0) return null;
+        if (n == 0) continue;
         if (fds[2].revents != 0) relay();
         if (fds[0].revents != 0) return io.check(sys.read(channel, @ptrCast(byte.?), 1)) catch null;
         if (fds[1].revents == 0) continue;
@@ -326,10 +341,13 @@ pub fn geometry() ?wire.Window {
 }
 pub fn pump(active: bool, timeout: i32) io.Event {
     if (active and @atomicLoad(bool, &resized, .monotonic)) if (geometry()) |size| peer.setSize(size);
-    return io.pump(peer, .{ .rx = channel, .tx = channel }, if (active) 0 else -1, if (active) 1 else -1, -1, timeout);
+    // Whatever is still inside ssh arrives again by datagram.
+    const link = if (udp.live()) -1 else channel;
+    return io.pump(peer, &udp, .{ .rx = link, .tx = link }, if (active) 0 else -1, if (active) 1 else -1, -1, timeout);
 }
 
 pub fn finish(drain: bool) void {
+    if (udp.live()) io.close(&errors); // that ssh failed is no news
     cooked();
     // Let OpenSSH flush the exit acknowledgement before reaping it.
     if (drain) {

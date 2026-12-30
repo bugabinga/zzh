@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>zzh · Keep your SSH shell when Wi-Fi drops</title>
-<meta name="description" content="Run zzh user@host to reconnect to the same remote shell after a network outage. Uses OpenSSH. No root or extra port.">
+<meta name="description" content="Run zzh user@host to reconnect to the same remote shell after a network outage. Uses OpenSSH. No root, no port to open.">
 <link rel="stylesheet" href="nugu.css">
 <style>
   body { max-width: 66rem; margin: auto; padding: 0 5vw; background:var(--nugu-content-backdrop); color:var(--nugu-content-normal); font: 1.15rem/1.5 system-ui,sans-serif }
@@ -75,14 +75,11 @@ keep typing: </textarea></div>
   <p>Pick a Linux server where OpenSSH can log in without a prompt.
   On your computer, extract the archive and run:</p>
   <pre>./zzh user@host</pre>
-  <p>Agent forwarding and connection sharing put you back on plain SSH without recovery.
-  To disable both for this login:</p>
-  <pre>./zzh -a -oControlPath=none user@host</pre>
   <p>In Bash or Zsh on the server, run <code>echo $$</code>, turn Wi-Fi off for a minute, then turn it back on.
   Run <code>echo $$</code> again.
   The process ID should be the same.</p>
   <p>zzh uses your OpenSSH client to upload a small helper on first login.
-  The helper keeps the remote terminal open and buffers output without root, a new port or a preinstalled service.</p>
+  The helper keeps the remote terminal open and buffers output without root, an opened port or a preinstalled service.</p>
   <h2>When you stay offline</h2>
   <p>zzh retries silently.
   Close your laptop overnight and the shell is still there in the morning.

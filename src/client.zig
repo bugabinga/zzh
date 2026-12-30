@@ -18,6 +18,13 @@ var buffers: wire.Wire(.client).Buffers = undefined;
 pub var peer: wire.Wire(.client) = .{ .buffers = &buffers };
 var command: [65536]u8 = undefined;
 var route: routing.Route = undefined;
+var datagrams = false; // may this session try the fast path?
+var lost_at: ?i64 = null; // when it fell silent
+
+// The fast path works again although we were about to use ssh.
+pub fn back() bool {
+    return os.udp.recent(lost_at orelse return false);
+}
 
 pub fn run(args: []routing.Arg) u8 {
     if (args.len < 2 or !os.tty()) return os.stock(args);
@@ -25,6 +32,7 @@ pub fn run(args: []routing.Arg) u8 {
     const config = os.config(args, route.host) orelse return aside(args);
     if (!config.tty) return os.stock(args);
     peer.escapes = config.escapes;
+    datagrams = !config.forwards and !std.mem.eql(u8, os.getenv("ZZH_UDP") orelse "", "no");
     peer.setSize(.{ .rows = 24, .cols = 80, .x = 0, .y = 0 });
     var id: [16]u8 = undefined;
     const err = os.setup(&id);
@@ -154,18 +162,22 @@ const Retry = struct {
 
     fn wait(self: *Retry) void {
         const until = os.millis() + 250; // even while someone types
-        while (!os.stopped() and os.millis() < until) _ = os.wait(null, @intCast(@max(0, until - os.millis())));
+        while (!os.stopped() and !back() and os.millis() < until) _ = os.wait(null, @intCast(@max(0, until - os.millis())));
         // Typing, even during the attempt, asks for the next one right away.
         // Input that still waits keeps the pauses short.
         const longest: i32 = if (peer.next != peer.base) 2000 else 8000;
-        if (peer.next == self.typed) _ = os.wait(null, @min(self.delay, longest) - 250);
+        if (peer.next == self.typed and !back()) _ = os.wait(null, @min(self.delay, longest) - 250);
         self.typed = peer.next;
         self.delay = @min(8000, self.delay * 2);
     }
 };
 
 fn connected(prompted: bool) Event {
-    peer.reconnect();
+    if (!back()) {
+        os.udp.close(); // the next one has to prove itself again
+        peer.reconnect();
+    }
+    lost_at = null;
     measure();
     // Questions from ssh have overwritten the screen. A smaller size, held for
     // a moment, makes the program redraw.
@@ -180,6 +192,13 @@ fn connected(prompted: bool) Event {
     while (!os.stopped()) {
         const event = os.pump(true, 500);
         const now = os.millis();
+        if (peer.noted != null and datagrams) {
+            var key: [32]u8 = undefined;
+            if (os.random(&key)) os.udp.noted(&peer, key, now) catch {};
+        }
+        os.udp.knock(&peer, now);
+        // Idle datagrams are answered every 5 s.
+        if (os.udp.live() and peer.sinkBuf().len == 0 and !os.udp.recent(now - 12000)) return .lost;
         if (!peer.synced and now >= deadline) return .lost;
         if (redraw) |at| if (now >= at) {
             measure();
@@ -217,28 +236,33 @@ fn session(id: *const [16]u8) ?u8 {
         if (give_up) |at| if (os.millis() >= at) break;
         const offer = !resuming and route.command.len == 0;
         const silent = resuming and !asking;
-        const script = bundle.script(&buf, &name, resuming, helper, offer) catch break;
-        if (!os.connect(&route, script.ptr, silent)) break;
-        attached = true;
-        const reply = handshake(resuming, silent, offer, &helper);
-        if (reply == .forced) return os.exitStatus();
-        if (reply != .ready or !os.nonblock()) {
-            os.hangup();
+        if (back()) {
             attached = false;
-            if (reply == .refused and !resuming and !os.stopped()) return null;
-            helper = null; // whatever failed, let the next attempt check everything
-            if (reply == .gone) asking = false;
-            if (reply == .gone or !silent) break;
-            if (reply == .late or unreachable_host()) {
-                retry.wait();
+        } else {
+            const script = bundle.script(&buf, &name, resuming, helper, offer) catch break;
+            if (!os.connect(&route, script.ptr, silent)) break;
+            attached = true;
+            const reply = handshake(resuming, silent, offer, &helper);
+            if (reply == .forced) return os.exitStatus();
+            if (reply != .ready or !os.nonblock()) {
+                os.hangup();
+                attached = false;
+                if (back()) continue;
+                if (reply == .refused and !resuming and !os.stopped()) return null;
+                helper = null; // whatever failed, let the next attempt check everything
+                if (reply == .gone) asking = false;
+                if (reply == .gone or !silent) break;
+                if (reply == .late or unreachable_host()) {
+                    retry.wait();
+                    continue;
+                }
+                // One visible attempt, like typing ssh again. It may ask for a
+                // password or explain itself. Never a loop: servers ban for that.
+                os.cooked();
+                os.report("\r\nzzh: the server refused to reconnect. Trying again with ssh asking:", .always);
+                asking = true;
                 continue;
             }
-            // One visible attempt, like typing ssh again. It may ask for a
-            // password or explain itself. Never a loop: servers ban for that.
-            os.cooked();
-            os.report("\r\nzzh: the server refused to reconnect. Trying again with ssh asking:", .always);
-            asking = true;
-            continue;
         }
         if (!silent and !os.raw()) break;
         resuming = true;
@@ -254,6 +278,7 @@ fn session(id: *const [16]u8) ?u8 {
                 break;
             },
             .lost => {
+                lost_at = os.millis();
                 if (peer.synced) {
                     give_up = null;
                     retry.delay = 250;
@@ -271,13 +296,13 @@ fn session(id: *const [16]u8) ?u8 {
         }
     }
     closing = closing or os.stopped();
-    if (closing and attached and peer.synced) {
+    if (closing and (attached or os.udp.live()) and peer.synced) {
         peer.closing = true;
         const until = os.millis() + 1000;
         while (peer.completion() == null and os.millis() < until)
             if (os.pump(false, 20) != .ok) break;
     }
-    os.finish(attached and peer.completion() != null);
+    os.finish(attached and !os.udp.live() and peer.completion() != null);
     if (status == null and !closing) os.report(if (asking)
         "your shell keeps running on the server for up to 24 hours. Log in again to return to it."
     else

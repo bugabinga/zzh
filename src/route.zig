@@ -115,6 +115,7 @@ pub fn parse(args: []const Arg, storage: *[65536]u8) ?Route {
 pub const Config = struct {
     tty: bool = false,
     escapes: bool = false,
+    forwards: bool = false, // they live and die with ssh
 
     // Null: something only stock ssh should handle.
     pub fn parse(text: []const u8) ?Config {
@@ -124,6 +125,7 @@ pub const Config = struct {
             because = line;
             const key, const value = mem.cutScalar(u8, line, ' ') orelse return null;
             if (mem.eql(u8, key, "requesttty")) config.tty = among(value, &.{ "auto", "true", "force", "yes" });
+            if (among(key, &.{ "localforward", "dynamicforward" })) config.forwards = true;
             if (mem.eql(u8, key, "escapechar")) {
                 config.escapes = mem.eql(u8, value, "~");
                 if (!config.escapes and !mem.eql(u8, value, "none")) return null;
@@ -249,13 +251,13 @@ test "config opts in only on an effective tty and owned escapes" {
         \\dynamicforward 1080
         \\
     ;
-    try testing.expectEqual(Config{ .tty = true, .escapes = true }, Config.parse(accepted));
-    try testing.expectEqual(Config{ .tty = true }, Config.parse(accepted ++ "escapechar none\n"));
+    try testing.expectEqual(Config{ .tty = true, .escapes = true, .forwards = true }, Config.parse(accepted));
+    try testing.expectEqual(Config{ .tty = true, .forwards = true }, Config.parse(accepted ++ "escapechar none\n"));
     for ([_][]const u8{ "yes", "true", "force" }) |value| {
         var buf: [32]u8 = undefined;
         try testing.expect(Config.parse(try std.fmt.bufPrint(&buf, "requesttty {s}\n", .{value})).?.tty);
     }
-    try testing.expectEqual(Config{ .escapes = true }, Config.parse(accepted ++ "requesttty no\n"));
+    try testing.expectEqual(Config{ .escapes = true, .forwards = true }, Config.parse(accepted ++ "requesttty no\n"));
     try testing.expectEqual(Config{}, Config.parse(""));
     inline for (.{
         "requesttty", // no value

@@ -122,12 +122,47 @@ pub fn setModes(modes: *const [9]u8) !void {
     _ = try check(sys.tcsetattr(0, .NOW, &t));
 }
 
+// Sockets of the fast path.
+pub const net = struct {
+    const Storage = @import("udp.zig").Storage;
+    pub const Socket = i32;
+    pub const none = -1;
+    pub const millis = @import("io.zig").millis;
+
+    pub fn open(v6: bool) !Socket {
+        var fd: i32 = @intCast(try check(sys.socket(if (v6) posix.AF.INET6 else posix.AF.INET, posix.SOCK.DGRAM, 0)));
+        errdefer net.close(&fd);
+        try nonblock(fd);
+        _ = sys.fcntl(fd, posix.F.SETFD, @as(usize, posix.FD_CLOEXEC));
+        const room: c_int = 1 << 20;
+        _ = sys.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVBUF, @ptrCast(&room), @sizeOf(c_int));
+        return fd;
+    }
+    pub fn close(fd: *Socket) void {
+        @import("io.zig").close(fd);
+    }
+    pub fn bind(fd: Socket, to: *const Storage) !void {
+        _ = try check(sys.bind(fd, &to.any, to.len()));
+    }
+    pub fn name(fd: Socket, storage: *Storage) !void {
+        var len: posix.socklen_t = @sizeOf(Storage);
+        _ = try check(sys.getsockname(fd, &storage.any, &len));
+    }
+    pub fn send(fd: Socket, data: []const u8, to: *const Storage) void {
+        _ = sys.sendto(fd, data.ptr, data.len, 0, &to.any, to.len());
+    }
+    pub fn receive(fd: Socket, buf: []u8, from: *Storage) !usize {
+        var len: posix.socklen_t = @sizeOf(Storage);
+        return check(sys.recvfrom(fd, buf.ptr, buf.len, 0, &from.any, &len));
+    }
+};
+
 pub const Link = struct { rx: i32, tx: i32 };
 pub const Event = enum { ok, lost, invalid, end, eof, failure, accept };
 
 // A reader can stall independently of the opposite direction. A full journal
 // disables only source reads: peer receipts and keypresses still flow.
-pub fn pump(w: anytype, link: Link, src: i32, dst: i32, listener: i32, limit: i32) Event {
+pub fn pump(w: anytype, udp: anytype, ssh: Link, src: i32, dst: i32, listener: i32, limit: i32) Event {
     const IN = posix.POLL.IN;
     const OUT = posix.POLL.OUT;
     var timeout = limit;
@@ -135,6 +170,13 @@ pub fn pump(w: anytype, link: Link, src: i32, dst: i32, listener: i32, limit: i3
     // After PTY exit there is no sink. Retire queued type-ahead so that it
     // cannot obscure the final receipt or EOF behind a full record.
     if (dst < 0) w.consumed(w.sinkBuf().len);
+    switch (udp.turn(w, &timeout)) {
+        .ok => {},
+        .end => return .end,
+        .resize, .invalid => return .invalid,
+    }
+    // It may have gone live just now. Never again read a half record from ssh.
+    const link: Link = if (udp.live()) .{ .rx = -1, .tx = -1 } else ssh;
     const sink = w.sinkBuf();
     const rx = w.receiveBuf();
     const tx: []const u8 = if (link.tx >= 0) w.pollTransmit(millis(), &timeout) else "";
@@ -144,6 +186,7 @@ pub fn pump(w: anytype, link: Link, src: i32, dst: i32, listener: i32, limit: i3
         .{ .fd = link.rx, .events = if (rx.len != 0) IN else 0, .revents = 0 },
         .{ .fd = if (tx.len != 0) link.tx else -1, .events = OUT, .revents = 0 },
         .{ .fd = listener, .events = IN, .revents = 0 },
+        .{ .fd = if (sink.len == 0) udp.fd else -1, .events = IN, .revents = 0 },
     };
     _ = poll(&fds, timeout) catch |err| return if (err == error.Interrupted) .ok else .failure;
     if (fds[4].revents != 0) return .accept;

@@ -429,7 +429,7 @@ open('recover','x').close()"""
         app.freeze()
         start = now()
         app.send(b"typed\r")
-        app.read(b"back:typed")
+        app.read(b"back:typed", timeout=15)
         print(f"silent link · typed input back after {now() - start:.1f} s", flush=True)
         app.finish()
     with Session(d, "echo online; read x") as app:

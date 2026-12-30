@@ -26,10 +26,11 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(gate(b, "configs", "Compare random ssh configs and options with ssh -G"));
     test_step.dependOn(gate(b, "live", "Cut SSH and verify the installed client's PTY and byte streams"));
     test_step.dependOn(gate(b, "compat", "Check SSH delegation, fallback and alias recovery"));
+    if (b.graph.host.result.os.tag == .linux) test_step.dependOn(gate(b, "network", "Lose, delay and readdress packets in a private network namespace"));
     _ = gate(b, "hangup", "Check terminal closure over private TCP SSH");
     _ = gate(b, "bench", "Compare PTY streams with ssh and ssh -C");
 
-    for ([_][]const u8{ "route", "block", "wire" }) |unit| {
+    for ([_][]const u8{ "route", "block", "wire", "fast", "udp" }) |unit| {
         const root = b.createModule(.{ .root_source_file = b.path(b.fmt("src/{s}.zig", .{unit})), .target = b.graph.host });
         // Zig 0.17.1's native x86 backend produces no PC table for --fuzz.
         const tests = b.addTest(.{ .name = unit, .use_llvm = true, .root_module = codec(b, root, b.path("src/block.zig")) });

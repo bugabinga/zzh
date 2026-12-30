@@ -9,8 +9,12 @@ Run `zzh user@host` instead of `ssh user@host` to keep the same remote shell whe
 zzh uses your OpenSSH client and uploads a small helper on first login.
 Choose the download for your computer, not the server.
 The client carries [26 helpers](DESIGN.md#platform-evidence) and sends only the one your host needs.
-No root, extra ports or server setup.
+No root, no server setup, no port to open.
 Keep the terminal open and use a known host that accepts key login without a prompt.
+
+ssh logs you in. After that zzh also tries encrypted UDP datagrams, which survive lost packets, a new network and sleep without logging in again.
+Where they do not get through, everything stays inside ssh.
+`ZZH_UDP=no` turns them off.
 
 If your fingers type `ssh` anyway, use `alias ssh = zzh` in Nushell or `alias ssh=zzh` in Bash.
 That comes close to ssh but is not a replacement; see the [known limitations](#known-limitations).
@@ -38,6 +42,7 @@ zzh hands these logins to plain ssh and names the setting.
 | Your own escape character (`-e`, `EscapeChar`) | zzh only knows `~`. |
 
 Local and SOCKS forwards (`-L`, `-D`) come back with the connection; what was open inside them breaks.
+Such logins do without UDP.
 With connection sharing (`ControlPath`) zzh opens a connection of its own and leaves the shared one alone.
 
 ### Different, for security reasons
@@ -54,7 +59,8 @@ With connection sharing (`ControlPath`) zzh opens a connection of its own and le
 |---|---|
 | Any server that accepts a login | The server must run a script. Switches, restricted accounts and similar may answer differently or not at all. |
 | `SSH_CONNECTION` and `SSH_CLIENT` are current | They describe the first connection, even after you change networks. |
-| An administrator or a server limit can cut you off | zzh logs in again. |
+| An administrator or a server limit can cut you off | Ending the ssh connection is not enough. zzh logs in again, or goes on by UDP. End the `h-…` process or the shell. |
+| No other traffic | A UDP port on the server while you are connected. It answers only datagrams sealed with a key that ssh carried. |
 | "Last login" and other login messages | Missing. |
 | Escapes such as `~?`, `~C` and `~^Z` | Only `~.` to quit and `~~` for a tilde. |
 | Leaves nothing behind | Keeps a small helper in `~/.cache/zzh` on the server, one per zzh version. |

@@ -12,18 +12,20 @@ pub const patience_ms = 24 * 60 * 60 * 1000;
 // A client says something at least this often. Without a word for four times as
 // long the owner counts it as gone: a dead laptop sends no goodbye.
 pub const heartbeat_ms = 5000;
-const Kind = enum(u8) { sync = 1, bytes, ack, resize, exit, finished, stop, compressed };
+const Kind = enum(u8) { sync = 1, bytes, ack, resize, exit, finished, stop, compressed, note };
+// Introduces the two ends of the fast path. Only between equal versions.
+pub const Note = [35]u8;
 pub const Window = extern struct {
     rows: u16,
     cols: u16,
     x: u16,
     y: u16,
 
-    fn encode(self: Window, out: *[8]u8) void {
+    pub fn encode(self: Window, out: *[8]u8) void {
         inline for (@typeInfo(Window).@"struct".field_names, 0..) |name, i|
             mem.writeInt(u16, out[i * 2 ..][0..2], @field(self, name), .big);
     }
-    fn decode(in: *const [8]u8) Window {
+    pub fn decode(in: *const [8]u8) Window {
         var self: Window = undefined;
         inline for (@typeInfo(Window).@"struct".field_names, 0..) |name, i|
             @field(self, name) = mem.readInt(u16, in[i * 2 ..][0..2], .big);
@@ -95,6 +97,8 @@ pub fn Wire(comptime role: Role) type {
         ack_at: i64 = 0,
         spoke_at: i64 = 0,
         resize: bool = false,
+        note: ?Note = null, // to send
+        noted: ?Note = null, // received
         finished: bool = false,
         final_sent: bool = false,
         pending: []const u8 = "",
@@ -113,6 +117,8 @@ pub fn Wire(comptime role: Role) type {
             self.greeting = true;
             self.synced = false;
             self.resize = self.size.rows != 0;
+            self.note = null;
+            self.noted = null;
             self.finished = false;
             self.final_sent = false;
             self.pending = "";
@@ -210,6 +216,10 @@ pub fn Wire(comptime role: Role) type {
                     if (!owner or data.len != 8) return .invalid;
                     window.* = .decode(data[0..8]);
                 },
+                .note => {
+                    if (data.len != @sizeOf(Note)) return .invalid;
+                    self.noted = data[0..@sizeOf(Note)].*;
+                },
                 .exit => {
                     if (owner or data.len != 1) return .invalid;
                     self.status = data[0];
@@ -266,6 +276,10 @@ pub fn Wire(comptime role: Role) type {
                 self.size.encode(self.buffers.outgoing[header..][0..8]);
                 self.resize = false;
                 self.frame(.resize, 8);
+            } else if (self.note) |note| {
+                self.buffers.outgoing[header..][0..note.len].* = note;
+                self.note = null;
+                self.frame(.note, note.len);
             } else if (self.sent < self.next) {
                 self.bytes();
             } else if (self.status) |code| {

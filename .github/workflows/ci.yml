@@ -33,6 +33,7 @@ jobs:
           echo 'a8f4e6121b7d1710885ba00fdb1e5a8256fb396f12ade2da9ed8a3693ad6d1bd  qemu.deb' | sha256sum -c -
           dpkg-deb -x qemu.deb qemu
           echo "$PWD/qemu/usr/bin" >> "$GITHUB_PATH"
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 # for the network test
       - run: zig build test fuzz mutate clients platforms -j4 -Dtarget=x86_64-linux-musl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

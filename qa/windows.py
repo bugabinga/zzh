@@ -198,13 +198,16 @@ def main():
             stdin=sp.DEVNULL,
         )
         known = d / "known"
+        address = linux("hostname -I", stdin=sp.DEVNULL, stdout=sp.PIPE).stdout.split()[
+            0
+        ]
         key = linux(
             "cat /etc/ssh/ssh_host_ed25519_key.pub", stdin=sp.DEVNULL, stdout=sp.PIPE
         ).stdout.split()
-        known.write_text(f"[127.0.0.1]:{PORT} {key[0]} {key[1]}\n", newline="\n")
+        known.write_text(f"[{address}]:{PORT} {key[0]} {key[1]}\n", newline="\n")
         for _ in range(60):
             try:
-                with socket.create_connection(("127.0.0.1", PORT), 2) as link:
+                with socket.create_connection((address, PORT), 2) as link:
                     if link.recv(4) == b"SSH-":
                         break
             except OSError:
@@ -212,30 +215,39 @@ def main():
         else:
             raise TimeoutError("sshd in WSL does not answer")
         (d / "cfg").write_text(
-            f"Host lab\n HostName 127.0.0.1\n Port {PORT}\n User root\n IdentityFile {(d / 'id').as_posix()}\n UserKnownHostsFile {known.as_posix()}\n IdentitiesOnly yes\n"
+            f"Host lab\n HostName {address}\n Port {PORT}\n User root\n IdentityFile {(d / 'id').as_posix()}\n UserKnownHostsFile {known.as_posix()}\n IdentitiesOnly yes\n"
         )
-        app = Console(f'"{client}" -F "{d / "cfg"}" lab')
-        app.send(b"PS1=; echo shell=$$=; stty size\r")
-        shell = app.read(r"shell=(\d+)=\s+36 112")[1]
-        first = app.transport()
-        for how in ("killed", "silent"):
-            old = app.transport()
-            assert old, "no ssh.exe below zzh.exe"
-            if how == "killed":
-                sp.run(
-                    ["taskkill", "/F", "/PID", str(old)], check=True, stdout=sp.DEVNULL
+        for path in ("ssh", "datagrams"):
+            os.environ["ZZH_UDP"] = "no" if path == "ssh" else ""
+            app = Console(f'"{client}" -F "{d / "cfg"}" lab')
+            app.send(b"PS1=; echo shell=$$=; stty size\r")
+            shell = app.read(r"shell=(\d+)=\s+36 112")[1]
+            time.sleep(1)  # for datagrams to prove themselves
+            for how in ("killed", "silent"):
+                old = app.transport()
+                assert old, "no ssh.exe below zzh.exe"
+                if how == "killed":
+                    sp.run(
+                        ["taskkill", "/F", "/PID", str(old)],
+                        check=True,
+                        stdout=sp.DEVNULL,
+                    )
+                else:
+                    process = K.OpenProcess(0x1F0FFF, False, old)
+                    assert c.WinDLL("ntdll").NtSuspendProcess(w.HANDLE(process)) == 0
+                start = time.monotonic()
+                app.send(f"echo {how}=$$=\r".encode())
+                app.read(rf"{how}={shell}=", 30)
+                took = time.monotonic() - start
+                print(
+                    f"{path}, {how}: same shell {shell} after {took:.2f} s", flush=True
                 )
-            else:
-                process = K.OpenProcess(0x1F0FFF, False, old)
-                assert c.WinDLL("ntdll").NtSuspendProcess(w.HANDLE(process)) == 0
-            start = time.monotonic()
-            app.send(f"echo {how}=$$=\r".encode())
-            app.read(rf"{how}={shell}=", 30)
-            print(
-                f"{how}: same shell {shell} after {time.monotonic() - start:.1f} s",
-                flush=True,
-            )
-        assert app.transport() != first
+                if path == "datagrams":
+                    assert took < 0.5, "ssh was missed"
+                    break  # it does not log in again, so there is no second ssh
+            if path == "ssh":
+                app.send(b"exit\r")
+                app.finish(0)
         app.resize(120, 40)
         app.send(b"sleep 1; stty size\r")
         app.read(r"40 120")
@@ -271,6 +283,6 @@ def main():
 
 
 if __name__ == "__main__":
-    faulthandler.dump_traceback_later(300, exit=True)
+    faulthandler.dump_traceback_later(360, exit=True)
     sys.stdout.reconfigure(encoding="utf-8")
     main()
