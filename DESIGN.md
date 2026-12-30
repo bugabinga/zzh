@@ -87,6 +87,7 @@ Use Linux and executable temporary space.
 It must either keep every setting or hand over the untouched command line, and only for a listed reason; the run counts those reasons.
 It fails when ssh reports a setting the test does not know, so that a new one gets a decision.
 `ZZH_SEED=4 python3 -ESB qa/configs.py 20000` runs other or more cases.
+CI runs it with Ubuntu’s ssh on every push, and with Apple’s and the newest OpenSSH release weekly.
 It does not judge whether a listed limitation could be lifted, or what a reconnect does to a setting.
 
 **Real SSH.**

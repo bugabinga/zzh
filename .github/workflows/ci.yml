@@ -66,11 +66,34 @@ jobs:
           export ZZH_BIN="$PWD/clients/${{ matrix.client }}"
           chmod +x "$ZZH_BIN"
           python3 -ESB qa/live.py
+      - name: Compare random configs with this system's ssh
+        if: runner.os != 'Windows'
+        run: ZZH_BIN="$PWD/clients/${{ matrix.client }}" python3 -ESB qa/configs.py 1000
       - name: Check Windows OpenSSH delegation only
         if: runner.os == 'Windows'
         run: |
           $config = & './clients/${{ matrix.client }}' -G -p 2222 example.invalid
           if ($LASTEXITCODE -ne 0 -or $config -notcontains 'port 2222') { throw 'SSH delegation failed' }
+  # Settings appear in new OpenSSH releases first. Hear about them before users do.
+  newest-ssh:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: test
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    timeout-minutes: 5
+    steps:
+      - run: pacman -Syu --noconfirm openssh python
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: clients
+          path: clients
+      - run: |
+          ssh -V
+          chmod +x clients/x86_64-linux
+          ZZH_BIN="$PWD/clients/x86_64-linux" python3 -ESB qa/configs.py 3000
   # Mac runners can queue for hours. They check every release but never hold it.
   macos:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
