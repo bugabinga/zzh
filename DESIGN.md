@@ -153,6 +153,7 @@ The helper supplies the PTY instead of sshd, so login messages, terminal modes, 
   Retries stay silent to avoid interrupting terminal escape sequences.
   The client and helper each wait about 30 minutes from detecting the disconnect.
   If the server refuses the login, zzh tries again after one minute, then every ten, because servers ban addresses that keep failing.
+  If something accepts the connection and drops it, such as a forwarder whose server is restarting, the wait is one minute.
 - **Type:** zzh queues up to 64 KiB of input and 4 MiB of output.
   A full queue pauses its producer until space returns.
 - **Quit:** press Enter then `~.` while input space remains.

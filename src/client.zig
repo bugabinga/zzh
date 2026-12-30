@@ -98,11 +98,11 @@ var printed: [65536]u8 = undefined;
 // Why ssh could not resume. Unknown reasons count as unreachable.
 fn failure() Failure {
     const text = os.diagnostics(&printed);
-    // A dead jump host also reports the target as closed: check it first.
+    // Order matters: a dead jump host also reports the target as closed.
     inline for (.{
-        .{ Failure.unreachable_host, .{ "connect to host", "resolve hostname", "connect failed" } },
-        .{ Failure.denied, .{"Permission denied"} },
-        .{ Failure.interrupted, .{ "closed by", "reset by", "verification failed", "kex_exchange" } },
+        .{ Failure.denied, .{ "Permission denied", "Too many authentication failures", "verification failed", "Not allowed at this time" } },
+        .{ Failure.unreachable_host, .{ "connect to host", "resolve hostname", "connect failed", "kex_exchange_identification" } },
+        .{ Failure.interrupted, .{ "closed by", "reset by" } },
     }) |row| inline for (row[1]) |phrase|
         if (std.mem.find(u8, text, phrase) != null) return row[0];
     return .unreachable_host;
@@ -116,6 +116,7 @@ const Retry = struct {
 
     // Banning tools commonly block an address for 3 to 5 refusals in 10 minutes.
     // Attempts that never reach the server are free; refusals get two at most.
+    // A closed connection may be either, say sshd restarting behind a forwarder.
     fn wait(self: *Retry, reason: Failure) void {
         const window = 600_000;
         if (reason != .unreachable_host) {
@@ -123,8 +124,12 @@ const Retry = struct {
             if (now - self.refused_at > window) self.refusals = 0;
             self.refused_at = now;
             self.refusals += 1;
-            // One minute to unlock a key. An interrupted login may retry at once.
-            const pause: i64 = if (self.refusals > 1) window else if (reason == .denied) 60_000 else 0;
+            const first = self.refusals == 1;
+            const pause: i64 = switch (reason) {
+                .unreachable_host => unreachable,
+                .interrupted => if (first) 0 else 60_000,
+                .denied => if (first) 60_000 else window,
+            };
             while (!os.stopped()) {
                 const left = now + pause - os.millis();
                 if (left <= 0) break;
