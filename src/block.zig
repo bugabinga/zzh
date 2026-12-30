@@ -24,7 +24,12 @@ pub fn encode(out: []u8, data: []const u8) ?usize {
             continue;
         }
         var n: usize = 4;
-        while (i + n < data.len and data[prev + n] == data[i + n]) n += 1;
+        while (i + n + 8 <= data.len) : (n += 8) {
+            const differ = mem.readInt(u64, data[prev + n ..][0..8], .little) ^ mem.readInt(u64, data[i + n ..][0..8], .little);
+            if (differ == 0) continue;
+            n += @ctz(differ) / 8;
+            break;
+        } else while (i + n < data.len and data[prev + n] == data[i + n]) n += 1;
         const literals = i - start;
         if (used + literals + 6 >= data.len) return null;
         put(out[used..][0..2], literals);

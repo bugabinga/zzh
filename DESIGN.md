@@ -27,8 +27,8 @@ OpenBSD builds [opt out of branch-target enforcement](src/openbsd.zig), because 
 Shells inherit the limits, umask and signals that stock SSH would give them; `compat` compares the two.
 Separate gzip streams let the client send one image directly without extracting an archive.
 The build rejects a combined compressed payload of 2 MB or more.
-In a Zig 0.17.1 build the 26 helpers totalled 238,232 bytes compressed.
-The first upload to Linux x86-64 was 7,993 bytes before SSH overhead.
+In a Zig 0.17.1 build the 26 helpers totalled 237,052 bytes compressed.
+The first upload to Linux x86-64 was 7,944 bytes before SSH overhead.
 
 ## Start once, attach many times
 

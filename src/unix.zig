@@ -19,6 +19,8 @@ var ssh: i32 = -1;
 var channel: i32 = -1;
 var original: ?posix.termios = null;
 var raw_mode = false;
+var inherited_pipe: ?posix.Sigaction = null;
+var settings: [65536]u8 = undefined;
 
 fn onSignal(sig: posix.SIG) callconv(.c) void {
     if (sig == .WINCH) @atomicStore(bool, &resized, true, .monotonic) else quit();
@@ -57,10 +59,14 @@ pub fn stock(args: []routing.Arg) u8 {
         report("keep the original ssh executable on PATH; use a shell alias, not a symlink named ssh", false);
         return 126;
     }
-    io.setSignal(.PIPE, .default);
+    restorePipe();
     args[0] = "ssh";
     // The kernel terminates argv with null.
     return exec(@ptrCast(args.ptr));
+}
+
+fn restorePipe() void {
+    if (inherited_pipe) |*action| posix.sigaction(.PIPE, action, null);
 }
 
 fn exec(args: [*:null]const ?[*:0]const u8) u8 {
@@ -71,7 +77,11 @@ fn exec(args: [*:null]const ?[*:0]const u8) u8 {
         const path = std.fmt.bufPrintSentinel(&buf, "{s}/ssh", .{if (dir.len == 0) "." else dir}, 0) catch continue;
         switch (posix.errno(sys.execve(path, args, environ.block.slice.ptr))) {
             .NOENT, .NOTDIR => {},
-            else => status = 126,
+            .ACCES => status = 126,
+            else => { // found it; never fall through to a different ssh
+                status = 126;
+                break;
+            },
         }
     }
     if (status == 127) report("ssh: not found on PATH", false) else report("ssh: cannot execute", false);
@@ -113,35 +123,26 @@ pub fn config(args: []const routing.Arg, host: routing.Arg) ?routing.Config {
         io.exit(exec(&argv));
     }
     io.close(&fds[1]);
-    var result: routing.Config = .{};
-    var accepted = true;
-    var buf: [4096]u8 = undefined;
     var used: usize = 0;
-    while (accepted) {
-        const got = io.check(sys.read(fds[0], buf[used..].ptr, buf.len - used)) catch |err| {
-            if (err == error.Interrupted) continue;
-            accepted = false;
-            break;
-        };
-        if (got == 0) break;
+    // A partial answer could hide a setting that needs stock ssh.
+    const complete = while (used < settings.len) {
+        const got = io.check(sys.read(fds[0], settings[used..].ptr, settings.len - used)) catch |err|
+            if (err == error.Interrupted) continue else break false;
+        if (got == 0) break true;
         used += got;
-        while (mem.findScalar(u8, buf[0..used], '\n')) |end| {
-            accepted = accepted and result.line(buf[0 .. end + 1]);
-            used -= end + 1;
-            @memmove(buf[0..used], buf[end + 1 ..][0..used]);
-        }
-        accepted = accepted and used < buf.len;
-    }
+    } else false;
     io.close(&fds[0]);
-    return if (io.reapAll(child) == 0 and accepted) result else null;
+    return if (io.reapAll(child) == 0 and complete) .parse(settings[0..used]) else null;
 }
 
 pub fn setup(id: *[16]u8) u8 {
     var random = io.open("/dev/urandom", .{}) catch return 1;
     defer io.close(&random);
     io.readAll(random, id) catch return 1;
-    for ([_]posix.SIG{ .WINCH, .INT, .TERM, .HUP }) |sig| io.handle(sig, onSignal);
-    io.setSignal(.PIPE, .ignore);
+    for ([_]posix.SIG{ .WINCH, .INT, .TERM, .HUP }) |sig| io.signal(sig, onSignal);
+    inherited_pipe = undefined;
+    posix.sigaction(.PIPE, null, &inherited_pipe.?);
+    io.signal(.PIPE, posix.SIG.IGN);
     return 0;
 }
 
@@ -156,8 +157,8 @@ pub fn connect(route: *const routing.Route, script: routing.Arg, resuming: bool)
         for (&pair) |*fd| io.close(fd);
         // Never splice diagnostic text into an interrupted VT sequence.
         if (resuming and isatty(2)) discard(2);
-        io.setSignal(.HUP, .ignore); // Keep the channel open to deliver stop on terminal loss.
-        io.setSignal(.PIPE, .default);
+        io.signal(.HUP, posix.SIG.IGN); // Keep the channel open to deliver stop on terminal loss.
+        restorePipe();
         io.exit(exec(@ptrCast(&args)));
     }
     io.close(&pair[1]);
@@ -209,18 +210,23 @@ fn cancel() ?usize {
     return null;
 }
 
-pub fn output(data: []const u8) bool {
-    io.writeAll(1, data) catch return false;
+// A paused terminal or stalled ssh must not outlive a request to stop.
+fn send(fd: i32, data: []const u8) bool {
+    var rest = data;
+    while (rest.len != 0) rest = rest[io.check(sys.write(fd, rest.ptr, rest.len)) catch |err|
+        if (err == error.Interrupted and !stopped()) continue else return false ..];
     return true;
 }
+pub fn output(data: []const u8) bool {
+    return send(1, data);
+}
 pub fn write(data: []const u8) bool {
-    io.writeAll(channel, data) catch return false;
-    return true;
+    return send(channel, data);
 }
 pub fn exitStatus() u8 {
     io.close(&channel);
-    defer ssh = -1;
-    return io.reapAll(ssh);
+    while (true) return (io.reap(ssh, true) catch |err|
+        if (err == error.Interrupted and !stopped()) continue else null) orelse 255;
 }
 
 pub fn modes() ?[9]u8 {
@@ -233,15 +239,20 @@ pub fn nonblock() bool {
     io.nonblock(channel) catch return false;
     return true;
 }
+const libc = struct {
+    extern "c" fn cfmakeraw(t: *posix.termios) void;
+};
 pub fn raw() bool {
     var t = original.?;
-    inline for (.{ "IGNBRK", "BRKINT", "PARMRK", "ISTRIP", "INLCR", "IGNCR", "ICRNL", "IXON" }) |flag| @field(t.iflag, flag) = false;
-    inline for (.{ "ECHO", "ECHONL", "ICANON", "ISIG", "IEXTEN" }) |flag| @field(t.lflag, flag) = false;
-    t.oflag.OPOST = false;
-    t.cflag.CSIZE = .CS8;
-    t.cflag.PARENB = false;
-    t.cc[@backingInt(posix.V.MIN)] = 1;
-    t.cc[@backingInt(posix.V.TIME)] = 0;
+    if (@import("builtin").link_libc) libc.cfmakeraw(&t) else {
+        inline for (.{ "IGNBRK", "BRKINT", "PARMRK", "ISTRIP", "INLCR", "IGNCR", "ICRNL", "IXON" }) |flag| @field(t.iflag, flag) = false;
+        inline for (.{ "ECHO", "ECHONL", "ICANON", "ISIG", "IEXTEN" }) |flag| @field(t.lflag, flag) = false;
+        t.oflag.OPOST = false;
+        t.cflag.CSIZE = .CS8;
+        t.cflag.PARENB = false;
+        t.cc[@backingInt(posix.V.MIN)] = 1;
+        t.cc[@backingInt(posix.V.TIME)] = 0;
+    }
     raw_mode = io.ok(sys.tcsetattr(0, .NOW, &t));
     return raw_mode;
 }

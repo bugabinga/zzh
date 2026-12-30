@@ -5,7 +5,6 @@ const builtin = @import("builtin");
 const wire = @import("wire.zig");
 const posix = std.posix;
 pub const sys = posix.system;
-pub const Args = []const [*:0]const u8;
 
 // Zig's startup would raise the inherited stack limit and install handlers.
 // Every shell and delegated ssh descends from us: leave their world alone.
@@ -69,11 +68,8 @@ pub fn writeAll(fd: i32, buf: []const u8) !void {
         if (err == error.Interrupted) continue else return err;
 }
 
-pub fn handle(sig: posix.SIG, handler: posix.Sigaction.handler_fn) void {
+pub fn signal(sig: posix.SIG, handler: ?posix.Sigaction.handler_fn) void {
     posix.sigaction(sig, &.{ .handler = .{ .handler = handler }, .mask = posix.sigemptyset(), .flags = 0 }, null);
-}
-pub fn setSignal(sig: posix.SIG, comptime action: enum { default, ignore }) void {
-    posix.sigaction(sig, &.{ .handler = .{ .handler = if (action == .ignore) posix.SIG.IGN else posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 }, null);
 }
 
 pub fn fork() !i32 {
@@ -126,7 +122,7 @@ pub fn setModes(modes: *const [9]u8) !void {
     _ = try check(sys.tcsetattr(0, .NOW, &t));
 }
 
-pub const Link = struct { rx: i32 = -1, tx: i32 = -1 };
+pub const Link = struct { rx: i32, tx: i32 };
 pub const Event = enum { ok, lost, invalid, end, eof, failure, accept };
 
 // A reader can stall independently of the opposite direction. A full journal
@@ -181,10 +177,20 @@ pub fn pump(w: anytype, link: Link, src: i32, dst: i32, listener: i32, limit: i3
         } else |err| if (!retry(err)) return .lost;
     }
     if (fds[0].revents != 0) {
-        if (check(sys.read(src, source.ptr, source.len))) |n| {
+        // A PTY master yields at most 4 KiB per read. Gather a whole record:
+        // fewer wakeups, better compression. A terminal's stdin may block.
+        var room: usize = if (listener >= 0) source.len else 0;
+        var buf = source;
+        while (true) {
+            const n = check(sys.read(src, buf.ptr, buf.len)) catch |err|
+                return if (retry(err)) .ok else if (err == error.HungUp) .eof else .failure;
             if (n == 0) return .eof;
             w.sourced(n);
-        } else |err| if (!retry(err)) return if (err == error.HungUp) .eof else .failure;
+            room -|= n;
+            if (room == 0) break;
+            buf = w.sourceBuf();
+            buf = buf[0..@min(buf.len, room)];
+        }
     }
     return .ok;
 }

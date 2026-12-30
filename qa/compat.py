@@ -40,6 +40,11 @@ exit 37
                 b"",
             ]
         calls.unlink()
+    # An ignored SIGPIPE is the caller's choice; delegation must not undo it.
+    ssh.write_text("#!/bin/sh\nkill -PIPE $$\nexit 37\n")
+    argv = ["sh", "-c", f"trap '' PIPE; exec {BIN} -V"]
+    assert sp.run(argv, env=env, timeout=5, check=False).returncode == 37
+    ssh.write_text("#!/bin/sh\nprintf diagnostic >&2\ncat\nexit 37\n")
     blob = bytes(range(256)) * 1024
     result = sp.run(
         [BIN, "-tt", "lab"],
@@ -64,12 +69,17 @@ def configured(d):
     ) as app:
         app.read(b"configured")
         app.finish()
-    for option in ["ForwardAgent=yes", "EscapeChar=^]", f"ControlPath={d}/mux"]:
+    # Just past our 64 KiB limit ssh -G still exits 0. The unread rest might hide
+    # a setting that needs stock ssh, so an incomplete answer must delegate.
+    dump = sp.check_output(["ssh", "-G", "-F", d / "cfg", "lab"], stderr=sp.DEVNULL)
+    names = range((65536 + 200 - len(dump)) // len("sendenv V0000\n"))
+    huge = "SendEnv=" + " ".join(f"V{i:04}" for i in names)
+    for option in ["ForwardAgent=yes", "EscapeChar=^]", f"ControlPath={d}/mux", huge]:
         argv = [BIN, "-F", d / "cfg", "-tt", "-o", option, "lab", "echo delegated"]
         with Session(d, None, argv=argv) as app:
             app.read(b"delegated")
             app.finish()
-        assert not (d / "home/.cache/zzh").exists(), option
+        assert not (d / "home/.cache/zzh").exists(), option[:40]
     # Refusing a deployment before any command is sent must not break SSH
     # or result in the command being run twice.
     cache = d / "home/.cache/zzh"
@@ -119,8 +129,9 @@ def policies(d):
             app.finish()
         stub.unlink()
     assert (d / "home/calls").read_bytes() == b"forced\nonce\nonce\n"
-    run.write_text(original.replace("PATH=", "TMPDIR=/tmp PATH="))
-    cmd = 'test "$TMPDIR" = /tmp && test "$SSH_TTY" = "$(tty)" && stty -a && echo END; kill -9 $$'
+    long = "/tmp" + "/" * 9000
+    run.write_text(original.replace("PATH=", f"TMPDIR={long} PATH="))
+    cmd = 'test ${#TMPDIR} = 9004 && test "$SSH_TTY" = "$(tty)" && stty -a && echo END; kill -9 $$'
     with Session(d, cmd, stty=("erase", "^H", "iutf8", "-ixon")) as app:
         modes = app.read(b"END\r\n")
         assert b"erase = ^H" in modes and b"-ixon" in modes and b" iutf8" in modes, (

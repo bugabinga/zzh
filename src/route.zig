@@ -98,49 +98,38 @@ pub fn parse(args: []const Arg, storage: *[65536]u8) ?Route {
     // OpenSSH also parses switches after the destination; never turn one into
     // remote shell text. Ordinary commands do not allocate a PTY.
     if (i < args.len and (!tty or args[i][0] == '-' or args[i][0] == 0)) return null;
-    var n: usize = 0;
-    for (args[i..]) |a| n += mem.len(a) + 1;
-    if (n > storage.len + 1) return null;
-    var tail: usize = 0;
+    var text = std.Io.Writer.fixed(storage);
     for (args[i..], 0..) |a, j| {
-        if (j != 0) {
-            storage[tail] = ' ';
-            tail += 1;
-        }
-        const s = mem.span(a);
-        @memcpy(storage[tail..][0..s.len], s);
-        tail += s.len;
+        if (j != 0) text.writeByte(' ') catch return null;
+        text.writeAll(mem.span(a)) catch return null;
     }
-    return .{ .host = host, .command = storage[0..tail], .options = options, .count = count };
+    return .{ .host = host, .command = text.buffered(), .options = options, .count = count };
 }
 
-// Read effective settings from `ssh -G`, not the user's ssh_config syntax.
-// Feed one fgets line per call (newline included); false rejects the candidate.
+// Effective settings from `ssh -G`, not the user's ssh_config syntax.
 pub const Config = struct {
     tty: bool = false,
     escapes: bool = false,
 
-    pub fn line(self: *Config, raw: []const u8) bool {
-        // Same bound as fgets(key, 4096, ..): longer lines split without '\n'.
-        if (raw.len >= 4096) return false;
-        const space = mem.indexOfScalar(u8, raw, ' ') orelse return false;
-        const key = raw[0..space];
-        const rest = raw[space + 1 ..];
-        if (mem.indexOfScalar(u8, rest, '\n') == null) return false;
-        const value = rest[0..mem.indexOfAny(u8, rest, "\r\n").?];
-        if (mem.eql(u8, key, "requesttty")) self.tty = among(value, &.{ "auto", "true", "force", "yes" });
-        if (mem.eql(u8, key, "escapechar")) {
-            self.escapes = mem.eql(u8, value, "~");
-            if (!self.escapes and !mem.eql(u8, value, "none")) return false;
+    // Null: something only stock ssh should handle.
+    pub fn parse(text: []const u8) ?Config {
+        var config: Config = .{};
+        var lines = mem.tokenizeScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            const key, const value = mem.cutScalar(u8, line, ' ') orelse return null;
+            if (mem.eql(u8, key, "requesttty")) config.tty = among(value, &.{ "auto", "true", "force", "yes" });
+            if (mem.eql(u8, key, "escapechar")) {
+                config.escapes = mem.eql(u8, value, "~");
+                if (!config.escapes and !mem.eql(u8, value, "none")) return null;
+            }
+            if (among(key, &.{ "remotecommand", "localcommand", "controlpath", "localforward", "remoteforward", "dynamicforward" }) or
+                (mem.eql(u8, key, "sessiontype") and !mem.eql(u8, value, "default")) or
+                (mem.eql(u8, key, "forwardagent") and !mem.eql(u8, value, "no")) or
+                (mem.eql(u8, key, "userknownhostsfile") and among(value, &.{ "/dev/null", "none" })) or
+                (mem.eql(u8, value, "yes") and among(key, &.{ "stdinnull", "forkafterauthentication", "forwardx11" })))
+                return null;
         }
-        if (among(key, &.{ "remotecommand", "localcommand", "controlpath", "localforward", "remoteforward", "dynamicforward" }))
-            return false;
-        if ((mem.eql(u8, key, "sessiontype") and !mem.eql(u8, value, "default")) or
-            (mem.eql(u8, key, "forwardagent") and !mem.eql(u8, value, "no")) or
-            (mem.eql(u8, key, "userknownhostsfile") and among(value, &.{ "/dev/null", "none" }))) return false;
-        if (mem.eql(u8, value, "yes") and among(key, &.{ "stdinnull", "forkafterauthentication", "forwardx11" }))
-            return false;
-        return true;
+        return config;
     }
 };
 
@@ -235,52 +224,45 @@ test "the transport owns -e none; Windows OpenSSH also owns -o" {
 }
 
 test "config opts in only on an effective tty and owned escapes" {
-    var c: Config = .{};
-    for ([_][]const u8{
-        "requesttty auto\n",
-        "requesttty yes\n",
-        "requesttty true\n",
-        "requesttty force\n",
-        "escapechar none\n",
-        "sessiontype default\n",
-        "forwardagent no\n",
-        "userknownhostsfile ~/.ssh/known_hosts\n",
-        "forwardx11 no\n",
-        "stdinnull no\n",
-        "forkafterauthentication no\n",
-        "controlmaster false\n",
-        "port 22\n",
-    }) |l| try testing.expect(c.line(l));
-    try testing.expect(c.tty and !c.escapes);
-    try testing.expect(c.line("escapechar ~\r\n"));
-    try testing.expect(c.escapes);
-    try testing.expect(c.line("requesttty no\n") and !c.tty);
-
-    c = .{};
-    const long: [4096]u8 = @splat('x');
-    for ([_][]const u8{
-        "requesttty\n", // no space
-        "requesttty auto", // no newline
-        "requesttty\tauto\n", // no space either
-        "",
-        "\n",
-        long ++ "\n", // fgets(4096) would have split this
-        "escapechar ^]\n",
-        "remotecommand echo hi\n",
-        "localcommand x\n",
-        "controlpath /tmp/mux\n",
-        "localforward 8080 localhost:80\n",
-        "remoteforward 8080 localhost:80\n",
-        "dynamicforward 1080\n",
-        "sessiontype subprocess\n",
-        "forwardagent yes\n",
-        "userknownhostsfile /dev/null\n",
-        "userknownhostsfile none\n",
-        "stdinnull yes\n",
-        "forkafterauthentication yes\n",
-        "forwardx11 yes\n",
-    }) |l| try testing.expect(!c.line(l));
-    try testing.expect(!c.tty and !c.escapes);
+    const accepted =
+        \\requesttty auto
+        \\escapechar ~
+        \\sessiontype default
+        \\forwardagent no
+        \\userknownhostsfile ~/.ssh/known_hosts
+        \\forwardx11 no
+        \\stdinnull no
+        \\forkafterauthentication no
+        \\controlmaster false
+        \\port 22
+        \\
+    ;
+    try testing.expectEqual(Config{ .tty = true, .escapes = true }, Config.parse(accepted));
+    try testing.expectEqual(Config{ .tty = true }, Config.parse(accepted ++ "escapechar none\n"));
+    for ([_][]const u8{ "yes", "true", "force" }) |value| {
+        var buf: [32]u8 = undefined;
+        try testing.expect(Config.parse(try std.fmt.bufPrint(&buf, "requesttty {s}\n", .{value})).?.tty);
+    }
+    try testing.expectEqual(Config{ .escapes = true }, Config.parse(accepted ++ "requesttty no\n"));
+    try testing.expectEqual(Config{}, Config.parse(""));
+    inline for (.{
+        "requesttty", // no value
+        "requesttty\tauto",
+        "escapechar ^]",
+        "remotecommand echo hi",
+        "localcommand x",
+        "controlpath /tmp/mux",
+        "localforward 8080 localhost:80",
+        "remoteforward 8080 localhost:80",
+        "dynamicforward 1080",
+        "sessiontype subprocess",
+        "forwardagent yes",
+        "userknownhostsfile /dev/null",
+        "userknownhostsfile none",
+        "stdinnull yes",
+        "forkafterauthentication yes",
+        "forwardx11 yes",
+    }) |line| try testing.expectEqual(null, Config.parse(accepted ++ line ++ "\n"));
 }
 
 // CreateProcess needs a mutable command line. In a quoted CRT argument,

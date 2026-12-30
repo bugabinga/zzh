@@ -4,7 +4,7 @@
 //! selects the first byte to replay. Undelivered receives die with the link.
 const std = @import("std");
 const mem = std.mem;
-const codec = @import("block.zig");
+const codec = @import("block");
 const block = 16384;
 const header = 11;
 const Kind = enum(u8) { sync = 1, bytes, ack, resize, exit, finished, stop, compressed };

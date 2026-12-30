@@ -62,9 +62,9 @@ pub fn prepare(buf: []u8) ![]const u8 {
         "Linux) set -- $(od -An -N20 -tu1 /bin/sh 2>/dev/null); test $# = 20 || skip; abi=$5:$6:${19}:${20};; " ++
         "NetBSD) abi=$os:$(uname -p);; *) abi=$os:$(uname -m);; esac; case $abi in ");
     for (&images, 0..) |*image, i| {
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(image.data, &digest, .{});
-        try out.print("{s}) f=h-{s}; n={d}; u={d:0>2};; ", .{ image.pattern, std.fmt.bytesToHex(digest, .lower), image.data.len, i });
+        // Names a version in a private directory. Not a security boundary.
+        const version = std.hash.Wyhash.hash(0, image.data);
+        try out.print("{s}) f=h-{x:0>16}; n={d}; u={d:0>2};; ", .{ image.pattern, version, image.data.len, i });
     }
     try out.writeAll("*) skip;; esac; " ++
         "for utool in dd wc gzip stat id chmod mv; do command -v $utool >/dev/null || skip; done; " ++

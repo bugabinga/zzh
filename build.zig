@@ -3,6 +3,12 @@ const targets = @import("src/bundle.zig").targets;
 const Bundle = [targets.len]std.Build.LazyPath;
 const python = &.{ "python3", "-ESB" };
 
+// The codec is the only hot loop; everything else is built for size.
+fn codec(b: *std.Build, m: *std.Build.Module, source: std.Build.LazyPath) *std.Build.Module {
+    m.addImport("block", b.createModule(.{ .root_source_file = source, .target = m.resolved_target, .optimize = .ReleaseFast }));
+    return m;
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{ .default_target = .{ .cpu_model = .baseline } });
     var images: Bundle = undefined;
@@ -22,17 +28,13 @@ pub fn build(b: *std.Build) void {
     _ = gate(b, "hangup", "Check terminal closure over private TCP SSH");
     _ = gate(b, "bench", "Compare PTY streams with ssh and ssh -C");
 
-    // Zig 0.17.1's native x86 backend produces no PC table for --fuzz.
-    const units = b.addTest(.{
-        .use_llvm = true,
-        .root_module = b.createModule(.{ .root_source_file = b.path("src/wire.zig"), .target = b.graph.host }),
-    });
-    const route = b.addTest(.{
-        .root_module = b.createModule(.{ .root_source_file = b.path("src/route.zig"), .target = b.graph.host }),
-    });
-    fast.dependOn(&b.addRunArtifact(route).step);
-    fast.dependOn(&b.addRunArtifact(units).step);
-    const replay = oracle(b, b.path("src/protocol.zig"));
+    for ([_][]const u8{ "route", "block", "wire" }) |unit| {
+        const root = b.createModule(.{ .root_source_file = b.path(b.fmt("src/{s}.zig", .{unit})), .target = b.graph.host });
+        // Zig 0.17.1's native x86 backend produces no PC table for --fuzz.
+        const tests = b.addTest(.{ .name = unit, .use_llvm = true, .root_module = codec(b, root, b.path("src/block.zig")) });
+        fast.dependOn(&b.addRunArtifact(tests).step);
+    }
+    const replay = oracle(b, b.path("src"));
     const baseline = b.addRunArtifact(replay);
     fast.dependOn(&baseline.step);
     const fuzz = b.addRunArtifact(replay);
@@ -61,6 +63,7 @@ fn program(b: *std.Build, name: []const u8, target: std.Build.ResolvedTarget) *s
     });
     // Zig would otherwise raise the stack limit that every shell inherits.
     if (linux) exe.stack_size = 0;
+    _ = codec(b, exe.root_module, b.path("src/block.zig"));
     return exe;
 }
 
@@ -93,8 +96,8 @@ fn remote(b: *std.Build, os: std.Target.Os.Tag, arch: std.Target.Cpu.Arch) std.B
     });
 }
 
-fn oracle(b: *std.Build, root: std.Build.LazyPath) *std.Build.Step.Compile {
-    return b.addExecutable(.{ .name = "protocol", .root_module = b.createModule(.{ .root_source_file = root, .target = b.graph.host, .optimize = .ReleaseSmall }) });
+fn oracle(b: *std.Build, source: std.Build.LazyPath) *std.Build.Step.Compile {
+    return b.addExecutable(.{ .name = "protocol", .root_module = codec(b, b.createModule(.{ .root_source_file = source.path(b, "protocol.zig"), .target = b.graph.host, .optimize = .ReleaseSmall }), source.path(b, "block.zig")) });
 }
 
 fn mutations(b: *std.Build, baseline: *std.Build.Step) void {
@@ -108,7 +111,7 @@ fn mutations(b: *std.Build, baseline: *std.Build.Step) void {
     const check = b.addSystemCommand(python);
     check.addArg("qa/mutate.py");
     check.addArg("--check");
-    for (0..count) |i| check.addArtifactArg2(oracle(b, dir.path(b, b.fmt("{d}/protocol.zig", .{i}))), .{});
+    for (0..count) |i| check.addArtifactArg2(oracle(b, dir.path(b, b.fmt("{d}", .{i}))), .{});
     b.step("mutate", "Check the protocol oracle against deliberate faults").dependOn(&check.step);
 }
 

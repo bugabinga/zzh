@@ -24,15 +24,15 @@ fn pipes(socket: i32, comptime sending: bool, fds: *[2]i32) !void {
     var control: [mem.alignForward(usize, len, sys.cmsg_align)]u8 align(@alignOf(sys.cmsghdr)) = @splat(0);
     const head: *sys.cmsghdr = @ptrCast(&control);
     const expected: sys.cmsghdr = .{ .len = len, .level = posix.SOL.SOCKET, .type = posix.SCM.RIGHTS };
-    var tag: [1]u8 = "Z".*;
-    var vec = [_]posix.iovec{.{ .base = &tag, .len = 1 }};
+    var byte: [1]u8 = "Z".*; // rights need a payload
+    var vec = [_]posix.iovec{.{ .base = &byte, .len = 1 }};
     var message: posix.msghdr = .{ .name = null, .namelen = 0, .iov = &vec, .iovlen = 1, .control = &control, .controllen = control.len, .flags = 0 };
     if (sending) {
         head.* = expected;
         @memcpy(control[start..len], mem.asBytes(fds));
         if (try io.check(sys.sendmsg(socket, @ptrCast(&message), 0)) != 1) return error.Failed;
     } else {
-        if (try io.check(sys.recvmsg(socket, &message, 0)) != 1 or tag[0] != 'Z' or !std.meta.eql(head.*, expected)) return error.Failed;
+        if (try io.check(sys.recvmsg(socket, &message, 0)) != 1 or !std.meta.eql(head.*, expected)) return error.Failed;
         @memcpy(mem.asBytes(fds), control[start..len]);
     }
 }
@@ -127,30 +127,29 @@ fn openPty(name: *[64:0]u8) !struct { i32, i32 } {
     return .{ master, try io.open(name, both) };
 }
 
-// The kernel's own environment block, edited in place for the one shell.
+// What the bootstrap exported, edited for the one shell we start.
 const Environment = struct {
     list: [4096:null]?[*:0]const u8 = @splat(null),
-    text: [8192]u8 = undefined,
+    text: [512]u8 = undefined, // SSH_TTY, TERM and COLORTERM, all bounded
     used: usize = 0,
 
-    fn get(self: *const Environment, key: []const u8) ?[:0]const u8 {
-        const entry = self.list[self.find(key)] orelse return null;
-        return mem.span(entry)[key.len + 1 ..];
-    }
     fn find(self: *const Environment, key: []const u8) usize {
         for (&self.list, 0..) |entry, i|
             if (entry == null or mem.eql(u8, mem.sliceTo(mem.span(entry.?), '='), key)) return i;
-        unreachable; // main leaves room for every key we add
+        unreachable; // serve leaves room for every key we add
+    }
+    fn get(self: *const Environment, key: []const u8) ?[:0]const u8 {
+        const entry = self.list[self.find(key)] orelse return null;
+        return mem.span(entry)[key.len + 1 ..];
     }
     fn set(self: *Environment, key: []const u8, value: []const u8) !void {
         const line = try std.fmt.bufPrintSentinel(self.text[self.used..], "{s}={s}", .{ key, value }, 0);
         self.used += line.len + 1;
         self.list[self.find(key)] = line.ptr;
     }
-    fn take(self: *Environment, key: []const u8) ?[:0]const u8 {
-        const value = self.get(key) orelse return null;
-        for (self.find(key)..self.list.len - 1) |i| self.list[i] = self.list[i + 1];
-        return value;
+    fn remove(self: *Environment, key: []const u8) void {
+        var i = self.find(key);
+        while (self.list[i] != null) : (i += 1) self.list[i] = self.list[i + 1];
     }
 };
 var environment: Environment = .{};
@@ -160,9 +159,11 @@ fn shell(start: *const wire.Startup, tty: []const u8, cmd: [:0]const u8) !noretu
     try io.setModes(&start.modes);
     try env.set("SSH_TTY", tty);
     _ = try io.check(sys.chdir(env.get("HOME") orelse return error.Failed));
-    _ = env.take("TMPDIR");
-    if (env.take("ZZH_TMPDIR")) |dir| try env.set("TMPDIR", dir);
-    if (env.take("ZZH_UMASK")) |mask| _ = umask(try std.fmt.parseInt(u9, mask, 8));
+    env.remove("TMPDIR");
+    const saved = &env.list[env.find("ZZH_TMPDIR")];
+    if (saved.*) |entry| saved.* = entry + "ZZH_".len;
+    if (env.get("ZZH_UMASK")) |mask| umask(try std.fmt.parseInt(u9, mask, 8));
+    env.remove("ZZH_UMASK");
     try env.set("TERM", mem.sliceTo(&start.term, 0));
     const color = mem.sliceTo(&start.color, 0);
     if (color.len != 0) try env.set("COLORTERM", color);
@@ -199,62 +200,58 @@ fn own(listener: i32, start: *const wire.Startup, window: *const wire.Window, cm
     }
     io.close(&slave);
     posix.setrlimit(.CORE, .{ .cur = 0, .max = 0 }) catch {};
-    io.setSignal(.PIPE, .ignore);
-    io.handle(.CHLD, onChild);
+    io.signal(.PIPE, posix.SIG.IGN);
+    io.signal(.CHLD, onChild);
     _ = sys.close(2);
     _ = sys.setsid();
     try run(listener, master, child);
 }
 
-fn say(fd: i32, text: []const u8) !void {
-    try io.writeAll(fd, text);
+pub fn main(init: std.process.Init.Minimal) u8 {
+    serve(init) catch return 1;
+    return 0;
 }
 
-pub fn main(init: std.process.Init.Minimal) u8 {
+fn serve(init: std.process.Init.Minimal) !void {
     const args = init.args.vector;
-    if (args.len == 2 and mem.eql(u8, mem.span(args[1]), "probe")) {
-        say(1, "zzh") catch return 1;
-        return 0;
-    }
-    if (args.len != 3) return 64;
-    const mode = mem.span(args[1]);
+    const mode = if (args.len > 1) mem.span(args[1]) else "";
+    if (mem.eql(u8, mode, "probe")) return io.writeAll(1, "zzh");
+    if (args.len != 3) return error.Failed;
     const id = mem.span(args[2]);
-    if (id.len != 32 or mem.findNone(u8, id, "0123456789abcdef") != null) return 64;
+    if (id.len != 32 or mem.findNone(u8, id, "0123456789abcdef") != null) return error.Failed;
     var address: posix.sockaddr.un = .{ .path = @splat(0) };
     if (@hasField(posix.sockaddr.un, "len")) address.len = @sizeOf(posix.sockaddr.un);
     @memcpy(address.path[0..id.len], id);
-    const socket: i32 = @intCast(io.check(sys.socket(posix.AF.UNIX, posix.SOCK.STREAM, 0)) catch return 65);
+    const socket: i32 = @intCast(try io.check(sys.socket(posix.AF.UNIX, posix.SOCK.STREAM, 0)));
     if (mem.eql(u8, mode, "resume")) {
-        if (!io.ok(sys.connect(socket, @ptrCast(&address), @sizeOf(posix.sockaddr.un)))) {
-            say(1, "ZZH1:gone\n") catch {};
-            return 66;
-        }
+        if (!io.ok(sys.connect(socket, @ptrCast(&address), @sizeOf(posix.sockaddr.un)))) return io.writeAll(1, "ZZH1:gone\n");
         var fds = [_]i32{ 0, 1 };
-        say(1, "ZZH1:live\n") catch return 67;
-        pipes(socket, true, &fds) catch return 67;
+        try io.writeAll(1, "ZZH1:live\n");
+        try pipes(socket, true, &fds);
         var byte: [1]u8 = undefined;
-        io.readAll(socket, &byte) catch {}; // until the owner drops us
-        return 0;
+        return io.readAll(socket, &byte); // fails once the owner drops us
     }
-    if (!mem.eql(u8, mode, "start")) return 64;
-    say(1, "ZZH1:init\n") catch return 69;
+    if (!mem.eql(u8, mode, "start")) return error.Failed;
+    try io.writeAll(1, "ZZH1:init\n");
     // Command contents never pass through the bootstrap shell.
     var start: wire.Startup = undefined;
-    io.readAll(0, mem.asBytes(&start)) catch return 70;
-    const window, const len = start.decode() orelse return 70;
-    io.readAll(0, command[0..len]) catch return 71;
+    try io.readAll(0, mem.asBytes(&start));
+    const window, const len = start.decode() orelse return error.Failed;
+    try io.readAll(0, command[0..len]);
     command[len] = 0;
     const env = init.environ.block.slice;
-    if (env.len + 8 > environment.list.len) return 71;
-    for (env, 0..) |entry, i| environment.list[i] = entry;
+    if (env.len + 8 > environment.list.len) return error.Failed;
+    @memcpy(environment.list[0..env.len], env);
     umask(0o77);
-    if (!io.ok(sys.bind(socket, @ptrCast(&address), @sizeOf(posix.sockaddr.un))) or !io.ok(sys.listen(socket, 2))) return 72;
-    const worker = io.fork() catch return 73;
+    _ = try io.check(sys.bind(socket, @ptrCast(&address), @sizeOf(posix.sockaddr.un)));
+    errdefer _ = sys.unlink(@ptrCast(&address.path));
+    _ = try io.check(sys.listen(socket, 2));
+    const worker = try io.fork();
     if (worker == 0) {
-        own(socket, &start, &window, command[0..len :0]) catch say(2, "zzh: cannot create PTY\n") catch {};
-        _ = sys.unlink(@ptrCast(&address.path));
-        return 0;
+        defer _ = sys.unlink(@ptrCast(&address.path));
+        return own(socket, &start, &window, command[0..len :0]) catch io.writeAll(2, "zzh: cannot create PTY\n");
     }
+    // sshd holds the channel open until this attendant exits.
     for ([_]i32{ socket, 0, 1, 2 }) |fd| _ = sys.close(fd);
-    return io.reapAll(worker);
+    _ = io.reapAll(worker);
 }
