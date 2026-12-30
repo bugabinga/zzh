@@ -106,6 +106,7 @@ jobs:
           path: clients
       - env:
           GH_TOKEN: ${{ github.token }}
+        shell: bash # fails when any part of a pipeline does
         run: |
           python3 -ESB qa/release.py "${GITHUB_REF_NAME#v}" clients "$(dirname "$(realpath "$(mise which zig)")")/lib" dist
           gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha |

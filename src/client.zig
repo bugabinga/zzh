@@ -101,7 +101,7 @@ fn failure() Failure {
     // Order matters: a dead jump host also reports the target as closed.
     inline for (.{
         .{ Failure.denied, .{ "Permission denied", "Too many authentication failures", "verification failed", "Not allowed at this time" } },
-        .{ Failure.unreachable_host, .{ "connect to host", "resolve hostname", "connect failed", "timed out", "kex_exchange_identification" } },
+        .{ Failure.unreachable_host, .{ "connect to host", "resolve hostname", "connect failed", "timed out" } },
     }) |row| inline for (row[1]) |phrase|
         if (std.mem.find(u8, text, phrase) != null) return row[0];
     return .interrupted;
@@ -207,7 +207,7 @@ fn session(id: *const [16]u8) ?u8 {
                 if (peer.synced) {
                     retry.deadline = 0;
                     retry.delay = 250;
-                }
+                } else helper = null; // it started but never spoke
                 os.hangup();
                 attached = false;
                 if (retry.deadline == 0) {

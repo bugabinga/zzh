@@ -222,9 +222,9 @@ fn cancel() ?usize {
 // A paused terminal or stalled ssh must not outlive a request to stop.
 fn send(fd: i32, data: []const u8) bool {
     var rest = data;
-    while (rest.len != 0) rest = rest[io.check(sys.write(fd, rest.ptr, rest.len)) catch |err|
-        if (err == error.Interrupted and !stopped()) continue else return false ..];
-    return true;
+    while (rest.len != 0 and !stopped()) rest = rest[io.check(sys.write(fd, rest.ptr, rest.len)) catch |err|
+        if (err == error.Interrupted) continue else return false ..];
+    return rest.len == 0;
 }
 pub fn output(data: []const u8) bool {
     return send(1, data);

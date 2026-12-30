@@ -140,6 +140,7 @@ On POSIX, zzh asks `ssh -G` about interactive candidates and defers to OpenSSH f
 This can evaluate `Match exec` twice.
 
 Logins as `git` or `aur` go straight to OpenSSH, because those services have no shell.
+The Windows client only recognizes `git@host` and `aur@host`.
 Use the bypass for other restricted accounts.
 A forced command may reject zzh’s startup script or wait up to two minutes without showing a menu.
 OpenSSH’s keystroke timing protection does not apply: it needs a terminal that ssh itself owns.
