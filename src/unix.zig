@@ -9,6 +9,7 @@ const sys = io.sys;
 const mem = std.mem;
 pub const std_options = io.options;
 pub const inspects_config = true;
+pub const can_ask = true;
 pub const millis = io.millis;
 const peer = &client.peer;
 
@@ -225,6 +226,21 @@ fn send(fd: i32, data: []const u8) bool {
     while (rest.len != 0 and !stopped()) rest = rest[io.check(sys.write(fd, rest.ptr, rest.len)) catch |err|
         if (err == error.Interrupted) continue else return false ..];
     return rest.len == 0;
+}
+// The terminal still edits and echoes the line. Enter alone means yes, but only
+// if pressed after the question: discard what was typed before.
+pub fn confirm(text: []const u8) bool {
+    var t: posix.termios = undefined;
+    if (!io.ok(sys.tcgetattr(0, &t)) or !io.ok(sys.tcsetattr(0, .FLUSH, &t)) or !output(text)) return false;
+    var line: [256]u8 = undefined;
+    while (!stopped()) {
+        const got = io.check(sys.read(0, &line, line.len)) catch |err|
+            if (err == error.Interrupted) continue else 0;
+        if (got == 0 or line[0] == 29) break;
+        return line[0] == '\n' or line[0] == 'y' or line[0] == 'Y';
+    }
+    quit(); // Ctrl-D, Ctrl-] or a closed terminal: neither shell is wanted
+    return false;
 }
 pub fn output(data: []const u8) bool {
     return send(1, data);

@@ -10,6 +10,7 @@ const Arg = routing.Arg;
 pub const std_options: std.Options = .{};
 // Windows OpenSSH settings are not inspected: explicit -o is delegated instead.
 pub const inspects_config = false;
+pub const can_ask = false;
 
 const c = struct {
     extern fn os_tty() bool;
@@ -73,6 +74,9 @@ pub fn wait(byte: ?*u8, timeout: i32) ?usize {
 }
 pub fn write(data: []const u8) bool {
     return c.os_write(data.ptr, data.len);
+}
+pub fn confirm(_: []const u8) bool {
+    return false;
 }
 pub fn output(_: []const u8) bool {
     return false;

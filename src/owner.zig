@@ -14,43 +14,81 @@ var peer: wire.Wire(.owner) = .{ .buffers = &buffers };
 var link: io.Link = .{ .rx = 0, .tx = 1 };
 var attachment: i32 = -1;
 var command: [65537]u8 = undefined;
+var address: posix.sockaddr.un = .{ .path = @splat(0) };
+var left_at: ?i64 = null; // when the last client went away
 
 // Pass the new SSH pipes to the existing owner. The attendant waits on the
 // control socket so sshd keeps this channel alive. No relay in the data path.
-fn pipes(socket: i32, comptime sending: bool, fds: *[2]i32) !void {
+// The payload names the client. The socket carries the name of its current one.
+fn pipes(socket: i32, comptime sending: bool, fds: *[2]i32, name: *[32]u8) !void {
     const start = comptime mem.alignForward(usize, @sizeOf(sys.cmsghdr), sys.cmsg_align);
     const len = start + @sizeOf([2]i32);
     var control: [mem.alignForward(usize, len, sys.cmsg_align)]u8 align(@alignOf(sys.cmsghdr)) = @splat(0);
     const head: *sys.cmsghdr = @ptrCast(&control);
     const expected: sys.cmsghdr = .{ .len = len, .level = posix.SOL.SOCKET, .type = posix.SCM.RIGHTS };
-    var byte: [1]u8 = "Z".*; // rights need a payload
-    var vec = [_]posix.iovec{.{ .base = &byte, .len = 1 }};
+    var vec = [_]posix.iovec{.{ .base = name, .len = name.len }};
     var message: posix.msghdr = .{ .name = null, .namelen = 0, .iov = &vec, .iovlen = 1, .control = &control, .controllen = control.len, .flags = 0 };
     if (sending) {
         head.* = expected;
         @memcpy(control[start..len], mem.asBytes(fds));
-        if (try io.check(sys.sendmsg(socket, @ptrCast(&message), 0)) != 1) return error.Failed;
+        if (try io.check(sys.sendmsg(socket, @ptrCast(&message), 0)) != name.len) return error.Failed;
     } else {
-        if (try io.check(sys.recvmsg(socket, &message, 0)) != 1 or !std.meta.eql(head.*, expected)) return error.Failed;
+        const got = try io.check(sys.recvmsg(socket, &message, 0));
+        if (!std.meta.eql(head.*, expected)) return error.Failed;
         @memcpy(mem.asBytes(fds), control[start..len]);
+        if (got == name.len) return;
+        for (fds) |*fd| io.close(fd);
+        return error.Failed;
     }
 }
 
 fn drop() void {
     for ([_]*i32{ &link.rx, &link.tx, &attachment }) |fd| io.close(fd);
+    left_at = left_at orelse io.millis();
     peer.reconnect();
 }
 
-fn attach(listener: i32) void {
-    var client: i32 = @intCast(io.check(sys.accept(listener, null, null)) catch return);
+fn attach(listener: i32, master: i32) !void {
+    var client: i32 = @intCast(try io.check(sys.accept(listener, null, null)));
+    errdefer io.close(&client);
     var ready = [_]posix.pollfd{.{ .fd = client, .events = posix.POLL.IN, .revents = 0 }};
+    if (try io.poll(&ready, 2000) == 0) return error.Failed;
+    const waiting = if (master >= 0) left_at else null;
     var fds: [2]i32 = undefined;
-    if ((io.poll(&ready, 2000) catch 0) == 0) return io.close(&client);
-    pipes(client, false, &fds) catch return io.close(&client);
+    var name: [32]u8 = undefined;
+    pipes(client, false, &fds, &name) catch |err| {
+        // Someone only asks whether this session waits, and since when.
+        const minutes: u32 = @intCast(@divTrunc(io.millis() - (waiting orelse return err), 60_000));
+        io.writeAll(client, mem.asBytes(&minutes)) catch {};
+        return err;
+    };
+    errdefer for (&fds) |*fd| io.close(fd);
+    const known = mem.eql(u8, &name, address.path[0..name.len]);
+    if (!known) {
+        // Another client may only take what nobody uses. The new name keeps
+        // the old client out, should it wake up later.
+        if (waiting == null) return error.Failed;
+        var renamed = address;
+        renamed.path[0..name.len].* = name;
+        _ = try io.check(sys.rename(@ptrCast(&address.path), @ptrCast(&renamed.path)));
+        address = renamed;
+        // It has an empty screen: have the program redraw. The client sends the
+        // real size once it is live; both changes at once would go unnoticed.
+        var size: wire.Window = undefined;
+        if (io.ioctl(master, posix.T.IOCGWINSZ, @intFromPtr(&size))) {
+            size.cols -|= 1;
+            io.ioctl(master, io.set_window, @intFromPtr(&size)) catch {};
+            _ = io.poll(&.{}, 250) catch 0; // NetBSD vi looks after 0.1 s
+        } else |_| {}
+    }
+    try io.writeAll(fds[1], "ZZH1:live\n");
+    try io.writeAll(client, "!");
+    for (fds) |fd| try io.nonblock(fd);
     drop();
+    if (!known) peer = .{ .buffers = &buffers }; // it never saw the old stream
     link = .{ .rx = fds[0], .tx = fds[1] };
     attachment = client;
-    for (fds) |fd| io.nonblock(fd) catch return drop();
+    left_at = null;
 }
 
 fn onChild(_: posix.SIG) callconv(.c) void {}
@@ -65,10 +103,9 @@ fn run(listener: i32, pty: i32, pid: i32) !void {
         if (child) |c| _ = sys.kill(c, .HUP);
     }
     for ([_]i32{ master, 0, 1 }) |fd| try io.nonblock(fd);
-    var deadline: i64 = 0;
     var status: u8 = 0;
     var tail: usize = 0;
-    while (deadline == 0 or io.millis() < deadline) {
+    while (left_at == null or io.millis() - left_at.? < wire.patience_ms) {
         if (child) |c| if (io.reap(c, false) catch null) |code| {
             status = code;
             child = null;
@@ -90,14 +127,8 @@ fn run(listener: i32, pty: i32, pid: i32) !void {
         const end = if (child != null) master else -1;
         switch (io.pump(&peer, link, end, end, listener, 500)) {
             .ok => {},
-            .accept => {
-                attach(listener);
-                deadline = if (link.rx >= 0) 0 else io.millis() + wire.patience_ms;
-            },
-            .invalid, .lost => {
-                drop();
-                deadline = io.millis() + wire.patience_ms;
-            },
+            .accept => attach(listener, end) catch {},
+            .invalid, .lost => drop(),
             .eof => io.close(&master),
             .end, .failure => return,
         }
@@ -216,20 +247,36 @@ fn serve(init: std.process.Init.Minimal) !void {
     const args = init.args.vector;
     const mode = if (args.len > 1) mem.span(args[1]) else "";
     if (mem.eql(u8, mode, "probe")) return io.writeAll(1, "zzh");
-    if (args.len != 3) return error.Failed;
+    if (args.len < 3) return error.Failed;
+    for (args[2..]) |arg| if (mem.len(arg) != 32 or mem.findNone(u8, mem.span(arg), "0123456789abcdef") != null) return error.Failed;
     const id = mem.span(args[2]);
-    if (id.len != 32 or mem.findNone(u8, id, "0123456789abcdef") != null) return error.Failed;
-    var address: posix.sockaddr.un = .{ .path = @splat(0) };
     if (@hasField(posix.sockaddr.un, "len")) address.len = @sizeOf(posix.sockaddr.un);
     @memcpy(address.path[0..id.len], id);
     const socket: i32 = @intCast(try io.check(sys.socket(posix.AF.UNIX, posix.SOCK.STREAM, 0)));
-    if (mem.eql(u8, mode, "resume")) {
-        if (!io.ok(sys.connect(socket, @ptrCast(&address), @sizeOf(posix.sockaddr.un)))) return io.writeAll(1, "ZZH1:gone\n");
+    if (mem.eql(u8, mode, "ask")) {
+        // One stuck session must not hold up a login.
+        try io.nonblock(socket);
+        _ = try io.check(sys.connect(socket, @ptrCast(&address), @sizeOf(posix.sockaddr.un)));
+        try io.writeAll(socket, "?");
+        var answer = [_]posix.pollfd{.{ .fd = socket, .events = posix.POLL.IN, .revents = 0 }};
+        if (try io.poll(&answer, 500) == 0) return error.Failed;
+        var minutes: u32 = undefined;
+        try io.readAll(socket, mem.asBytes(&minutes));
+        var line: [64]u8 = undefined;
+        return io.writeAll(1, try std.fmt.bufPrint(&line, "ZZH1:old {s} {d}\n", .{ id, minutes }));
+    }
+    const adopting = mem.eql(u8, mode, "adopt"); // and a second name: ours
+    if (adopting or mem.eql(u8, mode, "resume")) {
+        if (!io.ok(sys.connect(socket, @ptrCast(&address), @sizeOf(posix.sockaddr.un))))
+            return if (adopting) error.Failed else io.writeAll(1, "ZZH1:gone\n");
         var fds = [_]i32{ 0, 1 };
-        try io.writeAll(1, "ZZH1:live\n");
-        try pipes(socket, true, &fds);
+        var name = mem.span(args[args.len - 1])[0..32].*;
+        try pipes(socket, true, &fds, &name);
+        // The owner itself says live. It hangs up at once if it refuses.
         var byte: [1]u8 = undefined;
-        return io.readAll(socket, &byte); // fails once the owner drops us
+        try io.readAll(socket, &byte);
+        io.readAll(socket, &byte) catch {}; // until the owner drops us
+        return;
     }
     if (!mem.eql(u8, mode, "start")) return error.Failed;
     try io.writeAll(1, "ZZH1:init\n");

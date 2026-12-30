@@ -53,20 +53,39 @@ fn submit() bool {
 }
 
 const Reply = enum { ready, failed, refused, gone, forced };
+const Old = struct { id: [32]u8, minutes: u32 };
 
-fn handshake(resuming: bool, helper: *?*const bundle.Image) Reply {
+// Newest first, one question each. Only abandoned sessions get here.
+fn choose(old: []Old) ?*const [32]u8 {
+    for (0..old.len) |i| {
+        for (old[i + 1 ..]) |*other| if (other.minutes < old[i].minutes) std.mem.swap(Old, &old[i], other);
+        const minutes = old[i].minutes;
+        var buf: [128]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "zzh: a session you left {d} {s} ago is still running here. Return to it? [Y/n] ", .{
+            if (minutes < 60) @max(minutes, 1) else minutes / 60, if (minutes < 60) "min" else "h",
+        }) catch return null;
+        if (os.confirm(text)) return &old[i].id;
+    }
+    return null;
+}
+
+fn handshake(resuming: bool, offer: bool, helper: *?*const bundle.Image) Reply {
     var banner: [4096]u8 = undefined;
     var used: usize = 0;
     var ours = false; // our script answered, not a forced command
-    const deadline = os.millis() + @as(i64, if (resuming) sync_ms else 120000);
+    var deadline = os.millis() + @as(i64, if (resuming) sync_ms else 120000);
+    var old: [8]Old = undefined;
+    var found: usize = 0;
+    var returning = false;
     while (!os.stopped()) {
         // Never eat the first binary frame. Preserve split markers and the
         // output of forced commands without ever running them a second time.
         const passthrough = os.inspects_config and !resuming and !ours;
         if (used == banner.len) {
-            if (passthrough and !os.output(banner[0 .. used - 9])) return .failed;
-            @memcpy(banner[0..9], banner[used - 9 .. used]);
-            used = 9;
+            const keep = 64; // more than our longest line
+            if (passthrough and !os.output(banner[0 .. used - keep])) return .failed;
+            @memcpy(banner[0..keep], banner[used - keep .. used]);
+            used = keep;
         }
         const left = deadline - os.millis();
         if (left <= 0) return .failed;
@@ -85,7 +104,25 @@ fn handshake(resuming: bool, helper: *?*const bundle.Image) Reply {
             if (!os.write(data)) return .failed;
             ours = true;
         };
-        if (resuming and std.mem.eql(u8, last, "ZZH1:live\n")) return .ready;
+        if (offer and ours and found > 0 and !returning and std.mem.eql(u8, last, "ZZH1:pick\n")) {
+            const id = choose(old[0..found]);
+            deadline = os.millis() + 120000;
+            if (id) |name| {
+                if (os.modes() == null or !os.write(name)) return .failed;
+                returning = true;
+            }
+            if (!os.write("\n")) return .failed;
+        }
+        if (offer and ours and last[9] == '\n' and found < old.len) {
+            const line = banner[if (std.mem.findScalarLast(u8, banner[0 .. used - 1], '\n')) |i| i + 1 else 0 .. used - 1];
+            if (std.mem.cutPrefix(u8, line, "ZZH1:old ")) |text| if (text.len > 33 and std.mem.findNone(u8, text[0..32], "0123456789abcdef") == null) {
+                old[found] = .{ .id = text[0..32].*, .minutes = std.fmt.parseInt(u32, text[33..], 10) catch continue };
+                found += 1;
+            };
+        }
+        if ((resuming or returning) and std.mem.eql(u8, last, "ZZH1:live\n")) return .ready;
+        if (returning and std.mem.eql(u8, last, "ZZH1:init\n") and
+            !os.output("zzh: someone else returned to it, or it just ended. This is a new shell.\n")) return .failed;
         if (!resuming and std.mem.eql(u8, last, "ZZH1:init\n"))
             return if (submit()) .ready else .failed;
     }
@@ -111,6 +148,7 @@ const Retry = struct {
     deadline: i64 = 0,
     delay: i32 = 250,
     refused_at: ?i64 = null,
+    typed: u64 = 0, // input position when the last attempt began
 
     // Banning tools commonly block an address for 3 to 5 refusals in 10 minutes.
     // Attempts that never reach the server are free; refusals get two at most.
@@ -121,32 +159,25 @@ const Retry = struct {
         const first = if (self.refused_at) |at| now - at > window else true;
         if (reason != .unreachable_host) self.refused_at = now;
         switch (reason) {
-            .denied => {
-                _ = self.pause(if (first) 60_000 else window);
-                return;
-            },
-            .interrupted => if (!first) {
-                _ = self.pause(60_000);
-                return;
-            },
+            .denied => return self.pause(if (first) 60_000 else window),
+            .interrupted => if (!first) return self.pause(60_000),
             .unreachable_host => {},
         }
-        // A keypress ends the rest of the wait.
-        if (!self.pause(250)) _ = os.wait(null, self.delay - 250);
+        self.pause(250);
+        // Typing, even during the attempt, asks for the next one right away.
+        if (peer.next == self.typed) _ = os.wait(null, self.delay - 250);
+        self.typed = peer.next;
         self.delay = @min(8000, self.delay * 2);
     }
 
     // Typing cannot shorten this, only cancelling and the overall deadline.
-    // Tells whether anyone typed.
-    fn pause(self: *const Retry, ms: i64) bool {
-        var typed = false;
+    fn pause(self: *const Retry, ms: i64) void {
         const until = @min(os.millis() + ms, self.deadline);
         while (!os.stopped()) {
             const left = until - os.millis();
-            if (left <= 0) break;
-            if (os.wait(null, @intCast(left)) != null) typed = true;
+            if (left <= 0) return;
+            _ = os.wait(null, @intCast(left));
         }
-        return typed;
     }
 };
 
@@ -187,10 +218,11 @@ fn session(id: *const [16]u8) ?u8 {
     var status: ?u8 = null;
     while (!os.stopped()) {
         if (retry.deadline != 0 and os.millis() >= retry.deadline) break;
-        const script = bundle.script(&buf, &name, resuming, helper) catch break;
+        const offer = !resuming and os.can_ask and route.command.len == 0;
+        const script = bundle.script(&buf, &name, resuming, helper, offer) catch break;
         if (!os.connect(&route, script.ptr, resuming)) break;
         attached = true;
-        const reply = handshake(resuming, &helper);
+        const reply = handshake(resuming, offer, &helper);
         if (reply == .forced) return os.exitStatus();
         if (reply != .ready or !os.nonblock()) {
             os.hangup();

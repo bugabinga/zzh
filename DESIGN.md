@@ -161,6 +161,12 @@ The helper supplies the PTY instead of sshd, so login messages, terminal modes, 
   Type `~~` at line start for a literal tilde, or use `-e none` to disable escapes.
   During retry, Ctrl-] alone also cancels.
   An offline quit cannot notify the helper: the remote shell and its programs keep running until the 24 hours are over.
+- **Return:** if zzh ended while offline, log in again without a command.
+  zzh asks before starting a new shell: `a session you left 9 h ago is still running here. Return to it? [Y/n]`.
+  Programs redraw at the new size; press Enter if a shell shows no prompt.
+  Output from while you were away and mouse mode are gone.
+  A crash the server has not noticed yet, up to two hours by default, is not offered.
+  Anyone who logs in to the same account sees the question. Windows clients never ask.
 
 Resume requires the same host and account, a known host key and noninteractive authentication.
 Password or touch prompts can prevent recovery even after a successful login.
@@ -185,7 +191,7 @@ No helper download or remote compiler is needed.
 
 Builds share `zig-out/bin`; use `-p` for a separate prefix or rerun `zig build` to restore the default client.
 
-To release, set the version in `build.zig.zon`, push, then push an annotated tag with the release notes: `git tag -a v0.0.4 && git push origin v0.0.4`.
+To release, set the version in `build.zig.zon`, push, then push an annotated tag with the release notes: `git tag -a v0.0.5 && git push origin v0.0.5`.
 CI repeats every check and publishes only the binaries it tested.
 Native macOS runs alongside without holding the release, so run it on `trunk` first: `gh workflow run ci.yml`.
 The BSD guests are not part of CI; run them first too.

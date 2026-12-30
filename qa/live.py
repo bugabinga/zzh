@@ -63,7 +63,7 @@ exec env -i HOME={home} SHELL=/bin/sh USER="$(id -un)" PATH=/usr/bin:/bin LANG=C
             abi = Path(os.getenv("ZZH_ABI", os.environ["ZZH_BIN"])).resolve()
             (d / "abi").write_bytes(abi.read_bytes()[:20])
             run = d / "run"
-            replace = f"sed 's|tu1 /bin/sh|tu1 {d}/abi|; s|[.]/[$]1 probe|{emulator} ./$1 probe|; s|exec \"[$]PWD/|exec {emulator} \"$PWD/|'"
+            replace = f'sed \'s|tu1 /bin/sh|tu1 {d}/abi|; s|[.]/[$]1 probe|{emulator} ./$1 probe|; s|"[.]/[$]f"|{emulator} &|g; s|exec "[$]PWD/|exec {emulator} "$PWD/|\''
             run.write_text(
                 run.read_text().replace(
                     "exec env -i",
@@ -468,6 +468,109 @@ open('recover','x').close()"""
     print("cancel frozen and offline sessions · terminal restored", flush=True)
 
 
+def return_to_abandoned(d):
+    cache = d / "home/.cache/zzh"
+    question = b"Return to it? [Y/n] "
+
+    def login():
+        return Session(d, None, argv=[BIN, "-F", d / "cfg", "lab"])
+
+    def sessions():
+        return sum(p.is_socket() for p in cache.iterdir())
+
+    def says(app, name):
+        # The echoed command line must not count as its output.
+        app.send(f"echo {name}-$kept.\r".encode())
+        return app.read(f"{name}-".encode() + app.kept + b".")
+
+    def abandon(app):
+        app.app.kill()
+        app.app.wait()
+        time.sleep(0.5)
+
+    def shell(app, kept=b""):
+        app.kept = kept
+        return app
+
+    with login() as app:
+        app.send(b"kept=yes\r")
+        says(shell(app, b"yes"), "one")
+        with login() as other:  # in use since its first login: never offered
+            assert question not in says(shell(other), "other")
+            other.send(b"exit\r")
+            other.finish()
+        abandon(app)
+    # A greeting that ends just where the client's buffer wraps.
+    run = d / "run"
+    plain = run.read_text()
+    run.write_text(f"head -c 4050 /dev/zero | tr '\\\\0' x\n{plain}")
+    with login() as app:
+        app.read(question)
+        app.send(b"n\r")
+        says(shell(app), "greeted")
+        app.send(b"exit\r")
+        app.finish()
+    run.write_text(plain)
+    with login() as app:
+        app.send(b"\recho early\r")  # typed before the question: no answer
+        app.read(question)
+        app.send(b"\r")
+        assert b"early" not in says(shell(app, b"yes"), "two")
+        app.cut()  # an adopted session reconnects like any other
+        says(app, "three")
+        assert sessions() == 1
+        with login() as other:
+            assert question not in says(shell(other), "other")
+            other.send(b"exit\r")
+            other.finish()
+        abandon(app)
+    with login() as first, login() as second:  # both are offered, one gets it
+        for app in (first, second):
+            app.read(question)
+        first.send(b"y\r")
+        says(shell(first, b"yes"), "first")
+        second.send(b"y\r")
+        second.read(b"This is a new shell.")
+        says(shell(second), "second")
+        second.send(b"exit\r")
+        second.finish()
+        abandon(first)
+    with login() as app:
+        app.read(question)
+        app.send(b"n\r")
+        says(shell(app), "fresh")
+        app.send(b"exit\r")
+        app.finish()
+    if sys.platform == "linux":
+        # Nobody answers here: a stopped helper may delay a login, not block it.
+        helpers = [
+            int(p.parent.name)
+            for p in Path("/proc").glob("[0-9]*/cmdline")
+            if os.fsencode(cache / "h-") in p.read_bytes()
+        ]
+        for pid in helpers:
+            os.kill(pid, signal.SIGSTOP)
+        with login() as app:
+            assert question not in says(shell(app), "stuck")
+            app.send(b"exit\r")
+            app.finish()
+        for pid in helpers:
+            os.kill(pid, signal.SIGCONT)
+    with login() as app:
+        app.read(question)
+        app.send(b"y\r")
+        says(shell(app, b"yes"), "last")
+        app.send(b"(sleep 1; kill -9 $$) &\r")
+        says(app, "dying")
+        abandon(app)
+    time.sleep(1)
+    with login() as app:  # its shell is gone: nothing to return to
+        assert question not in says(shell(app), "end")
+        app.send(b"exit\r")
+        app.finish()
+    print("abandoned sessions: offered, adopted, declined, never stolen", flush=True)
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--recovery"]:
         with lab() as directory:
@@ -475,3 +578,5 @@ if __name__ == "__main__":
         sys.exit(0)
     with lab() as directory:
         gate(directory, int(os.environ.get("ZZH_CUTS", "8")))
+    with lab() as directory:
+        return_to_abandoned(directory)

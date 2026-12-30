@@ -71,11 +71,15 @@ fn indexed(marker: []const u8, prefix: []const u8) ?*const Image {
 }
 
 // A reconnect skips every check the first login already made.
-pub fn script(buf: []u8, id: []const u8, resuming: bool, known: ?*const Image) ![:0]const u8 {
+pub fn script(buf: []u8, id: []const u8, resuming: bool, known: ?*const Image, offer: bool) ![:0]const u8 {
     var out = std.Io.Writer.fixed(buf);
     if (known) |image| {
         try out.print("exec sh -c 'cd \"$HOME/.cache/zzh\" && f=h-{x:0>16} && test -x $f || {{ echo ZZH1:skip; exit; }}; ", .{image.version()});
     } else try prepare(&out);
+    // Name abandoned sessions and let the client pick one. Its owner decides
+    // whether we get it; if not, carry on with a new shell.
+    if (offer) try out.print("n=; for s in {s}; do if test -S \"$s\" && \"./$f\" ask \"$s\"; then n=1; fi; done; " ++
+        "if test \"$n\"; then echo ZZH1:pick; read -r s; if test \"$s\" && \"./$f\" adopt \"$s\" {s}; then exit; fi; fi; ", .{ "????????????????????????????????", id });
     try out.print("exec \"$PWD/$f\" {s} {s}'\x00", .{ if (resuming) "resume" else "start", id });
     return buf[0 .. out.end - 1 :0];
 }
