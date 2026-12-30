@@ -2,6 +2,7 @@
 
 import json
 import os
+import random
 import select
 import shutil
 import signal
@@ -119,7 +120,7 @@ def channels(d):
             )
             + "Subsystem echo /usr/bin/cat\n"
         )
-        blob = os.urandom(65536)
+        blob = random.Random(42).randbytes(65536)
         assert compare(["-F", cfg, "-s", "lab", "echo"], blob)[0] == blob
         for binary, other in [(BIN, SSH), (SSH, BIN)]:
             flags = ["-F", cfg, "-S", ctl]

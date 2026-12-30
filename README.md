@@ -74,7 +74,7 @@ zig build -Dremote=x86_64 -Dremote-os=freebsd
 `-Dtarget` selects the local client.
 `-Dremote` embeds **one** native CPU instead of automatic selection, skipping Cosmocc entirely.
 `-Dremote-os` defaults to Linux.
-Use the first command for a fast, offline Linux x86-64 development loop.
+Use the first command for offline Linux x86-64 integration tests.
 Run `zig build` again to install the multi-platform client.
 
 | Platform | Evidence |
@@ -91,13 +91,26 @@ It delegates explicit `-o` but does not check effective configuration; use stock
 ## Change it
 
 Start with [the delivery invariant](DESIGN.md).
+`zig build fast` needs Zig, Python and executable temp space, not keys, a network or Cosmocc.
+It drives both compiled protocol roles with short writes, stalled sinks, full journals and lost connections.
+The oracle compares delivered bytes with the original input, not with another implementation of the protocol.
+
+Set `ZZH_SEED` to replay a schedule (decimal or hex, default `0x7a7a68`).
+The deterministic suite fixes payloads and schedules, not cryptographic keys, real process timing or kernel packet loss.
+`zig build fast --fuzz=100000` additionally runs Zig’s coverage-guided codec fuzzer with a bounded budget.
+Unlike the fixed schedules, that search evolves with the local fuzz corpus.
+
 Run tests as an ordinary Linux user with Python 3.11+, executable temporary space and OpenSSH client and server on `PATH`.
 `zig build test` also needs Bash, Nushell and strace.
 The tests supply disposable keys, host configuration and home directories.
 
 | Command | What it proves |
 |---|---|
-| `zig build test` | Wire validation + codec bounds + `live` + `compat` |
+| `zig build fast` | Routing, codec, wire snapshots, rejected frames, byte cuts, 4 GiB offset boundary and seeded duplex replay |
+| `zig build test` | `fast` + `live` + `compat` against the installed client |
+| `zig build fuzz` | 16 seeded schedules and 16,384 generated compressed records with independently checked expansions or rejections |
+| `zig build mutate` | Rebuild temporary copies with [deliberate faults](qa/mutate.py); only assertion failures count as detections |
+| `zig build coverage` | Native Linux C line, branch and function coverage via Clang, llvm-profdata and llvm-cov; excludes Zig, Windows and the portable build |
 | `zig build live` | Cold/warm upload, resize, SSH kills, exact replay, nested sessions, terminal restoration; set `ZZH_CUTS` for more cuts |
 | `zig build compat` | Real Bash and Nushell aliases, `strace`, stock SSH comparisons, forwarding, multiplexing and recovery |
 | `zig build hangup` | 60 terminal closure and signal cases over loopback TCP |

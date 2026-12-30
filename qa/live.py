@@ -2,6 +2,7 @@
 
 import os
 import pty
+import random
 import select
 import shlex
 import shutil
@@ -199,6 +200,7 @@ class Session:
 
 
 def gate(d, rounds):
+    rng = random.Random(42)
     cfg = d / "cfg"
     with Session(
         d, "stty size; echo READY; read x; stty size; echo status:$x; exit 37"
@@ -237,7 +239,7 @@ os.write(1,b'DONE')"""
     ) as app:
         assert app.read(length=2) == b"GO"
         for i in range(rounds):
-            data = i.to_bytes(4) + os.urandom(4092)
+            data = i.to_bytes(4) + rng.randbytes(4092)
             if i % 2 == 0:
                 app.cut()
             app.send(data)
@@ -264,7 +266,7 @@ os.write(1,b'DONE')"""
     print("nested ssh · nested zzh · warm cache unchanged", flush=True)
     # An incompressible flood exceeds the journal. Suspend the client side
     # mid-transfer, then cut it. Full input/output equality, not just a marker.
-    data = os.urandom(12 << 20)
+    data = rng.randbytes(12 << 20)
     (d / "home/blob").write_bytes(data)
     start = now()
     with Session(d, "stty raw -echo; cat blob") as app:

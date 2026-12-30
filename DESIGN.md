@@ -22,6 +22,9 @@ Advance that offset only for successful writes, including short writes, not succ
 A closed PTY is exceptional: discard residual type-ahead to reach the final receipt.
 After a lost link, discard incomplete frames, exchange offsets and replay starting at the first unconsumed byte.
 The old SSH transport may lose an ACK without causing a command to be typed twice.
+A receipt must never go backwards or exceed the last fully transmitted record, even on a fresh attachment.
+Queued input is not evidence that the peer could have received it.
+[Protocol checks](qa/protocol.py) split records, interrupt the exit handshake and compare both sinks with the original streams.
 A local terminal driver accepting bytes does not prove they were displayed; a remote PTY accepting keys does not prove the application acted on them.
 
 `src/wire.zig` owns framing, resize, exit and journal state.

@@ -17,6 +17,9 @@ const Window = extern struct { rows: u16, cols: u16, x: u16, y: u16 };
 var log: [journal]u8 = undefined;
 var base: u64 = 0;
 var next: u64 = 0;
+// A peer cannot have delivered an incomplete frame or offline type-ahead.
+// Keep the high-water mark across reconnects, including a lost receipt.
+var transmitted_end: u64 = 0;
 var delivered: u64 = 0;
 var status: c_int = -1;
 var size: Window = .{ .rows = 0, .cols = 0, .x = 0, .y = 0 };
@@ -134,7 +137,7 @@ export fn received(n: usize, window: *Window) c_int {
     if (have < want) return 0;
     const ack = mem.readInt(u64, incoming[3..11], .big);
     const kind = std.enums.fromInt(Kind, incoming[0]) orelse return -1;
-    if ((kind == .sync) == synced or ack < base or ack > next) return -1;
+    if ((kind == .sync) == synced or ack < base or ack > transmitted_end) return -1;
     if (synced and ack > sent) return -1;
     const data = incoming[header..want];
     // Validate the entire record before committing a persistent receipt.
@@ -227,6 +230,7 @@ export fn transmit_buf(p: *[*]const u8, due: bool) usize {
 }
 export fn transmitted(n: usize) void {
     pending = pending[n..];
+    if (synced and pending.len == 0) transmitted_end = @max(transmitted_end, sent);
 }
 export fn peer_synced() bool {
     return synced;
@@ -245,7 +249,12 @@ test "malformed sync cannot retire journal bytes before the next attachment" {
     const testing = std.testing;
     var window: Window = undefined;
     next = 1;
-    defer next = 0;
+    transmitted_end = 1;
+    defer {
+        next = 0;
+        transmitted_end = 0;
+        reconnect();
+    }
     reconnect();
     // A sync cannot carry data, even if its receipt falls inside the journal.
     incoming[0..12].* = .{ 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 'x' };
@@ -255,4 +264,37 @@ test "malformed sync cannot retire journal bytes before the next attachment" {
     incoming[10] = 0;
     try testing.expectEqual(0, received(header, &window));
     try testing.expectEqual(0, base);
+}
+
+test "64-bit offsets survive ring wrap and a missing receipt at 4 GiB" {
+    const expectEqual = std.testing.expectEqual;
+    const start = (@as(u64, 1) << 32) - 1;
+    defer {
+        base = 0;
+        next = 0;
+        transmitted_end = 0;
+        reconnect();
+    }
+    base = start;
+    next = start;
+    transmitted_end = start;
+    var ptr: [*]u8 = undefined;
+    try expectEqual(1, source_buf(&ptr));
+    ptr[0] = 'a';
+    sourced(1);
+    try expectEqual(block, source_buf(&ptr));
+    ptr[0] = 'b';
+    sourced(1);
+    var window: Window = undefined;
+    var tx: [*]const u8 = undefined;
+    for (0..2) |i| {
+        reconnect();
+        transmitted(transmit_buf(&tx, true));
+        incoming[0..3].* = .{ 1, 0, 0 };
+        mem.writeInt(u64, incoming[3..11], start + i, .big);
+        try expectEqual(0, received(header, &window));
+        try expectEqual(header + 1, transmit_buf(&tx, true));
+        try expectEqual("ab"[i], tx[header]);
+        transmitted(header + 1);
+    }
 }

@@ -40,9 +40,31 @@ pub fn build(b: *std.Build) void {
         const run = gate(b, qa[0]);
         b.step(qa[0], qa[1]).dependOn(&run.step);
     }
-    const units = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/wire.zig"), .target = b.graph.host }) });
-    const test_step = b.step("test", "Wire, codec, SSH aliases and reconnecting PTYs");
-    test_step.dependOn(&b.addRunArtifact(units).step);
+    // Zig 0.17.1's native x86 backend produces no PC table for --fuzz.
+    const units = b.addTest(.{
+        .use_llvm = true,
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/wire.zig"), .target = b.graph.host }),
+    });
+    const route = b.addExecutable(.{
+        .name = "route-test",
+        .root_module = b.createModule(.{ .target = b.graph.host, .link_libc = true }),
+    });
+    route.root_module.addCSourceFile(.{ .file = b.path("qa/route.c"), .flags = &.{ "-Wall", "-Wextra", "-Werror" } });
+    const fast = b.step("fast", "Routing, codec, protocol and seeded replay without SSH");
+    fast.dependOn(&b.addRunArtifact(route).step);
+    fast.dependOn(&b.addRunArtifact(units).step);
+    fast.dependOn(&b.addSystemCommand(&.{ "python", "-B", "qa/protocol.py" }).step);
+    b.step("fuzz", "Run 16 deterministic replay schedules and 16,384 compressed record cases").dependOn(
+        &b.addSystemCommand(&.{ "python", "-B", "qa/protocol.py", "--fuzz" }).step,
+    );
+    b.step("mutate", "Check the protocol oracle against deliberate faults").dependOn(
+        &b.addSystemCommand(&.{ "python", "-B", "qa/mutate.py" }).step,
+    );
+    b.step("coverage", "Measure POSIX C coverage under real SSH with LLVM").dependOn(
+        &b.addSystemCommand(&.{ "python", "-B", "qa/coverage.py" }).step,
+    );
+    const test_step = b.step("test", "Fast suite plus SSH aliases and reconnecting PTYs");
+    test_step.dependOn(fast);
     test_step.dependOn(&live.step);
     test_step.dependOn(&compat.step);
 }

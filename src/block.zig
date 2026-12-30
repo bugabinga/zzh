@@ -103,3 +103,21 @@ test "reject truncation, invalid distances and output overflow" {
         try @import("std").testing.expect(decode(&out, bad) == null);
     }
 }
+
+test "arbitrary records stay bounded; every emitted block round trips" {
+    const testing = @import("std").testing;
+    try testing.fuzz({}, struct {
+        fn check(_: void, smith: *testing.Smith) !void {
+            var buf: [16384]u8 = undefined;
+            const data = buf[0..smith.slice(&buf)];
+            var packed_buf: [16384]u8 = undefined;
+            var out: [16384]u8 = undefined;
+            if (decode(&out, data)) |n| try testing.expect(n > 0 and n <= out.len);
+            if (encode(&packed_buf, data)) |n| {
+                try testing.expect(n < data.len);
+                const len = decode(&out, packed_buf[0..n]) orelse return error.InvalidEncoding;
+                try testing.expectEqualSlices(u8, data, out[0..len]);
+            }
+        }
+    }.check, .{ .corpus = &.{ "", &@as([64]u8, @splat(120)), "\x00\x01z\x00\x01\x3f\xff", "\x00\x01z\x00\x01\x40\x00" } });
+}

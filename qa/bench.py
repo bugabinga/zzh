@@ -1,6 +1,6 @@
 """Compare PTY streams over private SSH; include setup, verify every output byte."""
 
-import os
+import random
 import re
 import select
 import statistics
@@ -40,7 +40,7 @@ def main():
         for name, data in [
             ("warm", b""),
             ("redraw", b"".join(frame + f"{i:05d}".encode() for i in range(1024))),
-            ("noise", os.urandom(8 << 20)),
+            ("noise", random.Random(42).randbytes(8 << 20)),
         ]:
             target.write_bytes(data)
             for title, tool in [

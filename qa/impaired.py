@@ -1,6 +1,7 @@
 """Run installed zzh over guest netem without moving sshd into a user namespace."""
 
 import os
+import random
 import subprocess as sp
 import sys
 import time
@@ -46,12 +47,13 @@ def bridge(d):
 
 
 def test(d):
+    rng = random.Random(42)
     with Session(d, "stty raw -echo; echo online; exec cat") as app:
         start = now()
         app.read(b"online\n", timeout=40)
         print(f"cold: {now() - start:.3f}s", flush=True)
         for trial in ["echo", "resume", "echo"]:
-            payload = os.urandom(128).replace(b"~", b"!")
+            payload = rng.randbytes(128).replace(b"~", b"!")
             start = now()
             if trial == "resume":
                 app.cut()
