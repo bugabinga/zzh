@@ -156,7 +156,13 @@ class Session:
     def child(self, pid=None):
         pid = pid or self.app.pid
         path = Path(f"/proc/{pid}/task/{pid}/children")
-        ids = path.read_text().split()
+        if sys.platform == "darwin":
+            children = sp.run(
+                ["pgrep", "-P", str(pid)], capture_output=True, check=False
+            )
+            ids = children.stdout.split()
+        else:
+            ids = path.read_text().split()
         return int(ids[0]) if ids else None
 
     def cut(self):
@@ -219,9 +225,7 @@ class Session:
                 self.pending += data
 
 
-def gate(d, rounds):
-    rng = random.Random(42)
-    cfg = d / "cfg"
+def recovery(d):
     with Session(
         d, "stty size; echo READY; read x; stty size; echo status:$x; exit 37"
     ) as app:
@@ -243,6 +247,14 @@ def gate(d, rounds):
         f"deployed helper {files[0].stat().st_size:,} B · SIGWINCH · disconnect · input · exit status · tty restored",
         flush=True,
     )
+    return files[0], stamp
+
+
+def gate(d, rounds):
+    rng = random.Random(42)
+    cfg = d / "cfg"
+    image, stamp = recovery(d)
+    cache = image.parent
     # The remote reader verifies the exact byte count; the local one verifies
     # the complete echo including escape strings, NUL, ^C and arbitrary UTF-8.
     count = rounds * 4097
@@ -255,7 +267,7 @@ while left:
   n=os.write(1,data); left-=n; data=data[n:]
 os.write(1,b'DONE')"""
     start = now()
-    cmd = "stty raw -echo; exec python3 -c " + shlex.quote(code)
+    cmd = "stty raw -echo; exec python3 -ISB -c " + shlex.quote(code)
     # Binary data can contain SSH's line-start ~. and ~~ escapes.
     with Session(
         d, None, argv=[BIN, "-e", "none", "-tt", "-F", cfg, "lab", cmd]
@@ -285,7 +297,7 @@ os.write(1,b'DONE')"""
         with Session(d, cmd) as app:
             app.read(b"nested-ok")
             app.finish()
-    assert stamp == files[0].stat().st_mtime_ns, "warm session uploaded again"
+    assert stamp == image.stat().st_mtime_ns, "warm session uploaded again"
     print("nested ssh · nested zzh · warm cache unchanged", flush=True)
     # An incompressible flood exceeds the journal. Suspend the client side
     # mid-transfer, then cut it. Full input/output equality, not just a marker.
@@ -320,7 +332,7 @@ assert open('release').readline() == 'exit\n'
 print('bye')
 raise SystemExit(5)"""
         with Session(
-            d, "stty raw -echo; exec python3 -c " + shlex.quote(blocked)
+            d, "stty raw -echo; exec python3 -ISB -c " + shlex.quote(blocked)
         ) as app:
             app.read(b"hungry")
             app.send(b"x" * 60000)
@@ -349,7 +361,7 @@ with open('release') as control:
  assert signal.sigtimedwait(hup, 10) is not None
  assert control.readline() == 'save\n'
 open('recover','x').close()"""
-        with Session(d, "exec python3 -c " + shlex.quote(editor)) as app:
+        with Session(d, "exec python3 -ISB -c " + shlex.quote(editor)) as app:
             app.read(b"editing")
             app.app.terminate()
             app.finish(255)
@@ -403,6 +415,10 @@ open('recover','x').close()"""
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--recovery"]:
+        with lab() as directory:
+            recovery(directory)
+        sys.exit(0)
     if len(sys.argv) == 2:
         os.environ.update(ZZH_OWNER_QEMU="aarch64", ZZH_ABI=sys.argv[1])
     with lab() as directory:
