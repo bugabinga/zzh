@@ -12,7 +12,10 @@ The client carries [26 helpers](DESIGN.md#platform-evidence) and sends only the 
 No root, extra ports or server setup.
 Keep the terminal open and use a known host that accepts key login without a prompt.
 
-To keep typing `ssh`, use `alias ssh = zzh` in Nushell or `alias ssh=zzh` in Bash.
+If your fingers type `ssh` anyway, use `alias ssh = zzh` in Nushell or `alias ssh=zzh` in Bash.
+That comes close to ssh but is not a replacement: zzh starts by running a script on the server.
+Servers without a shell, such as switches or restricted accounts, may answer differently or not at all.
+Use `^ssh` or `command ssh` there.
 Pipes, forwarding, shared connections and ordinary remote commands use plain OpenSSH without recovery.
 After 24 hours offline the helper closes the remote terminal.
 If your computer died meanwhile, log in again and zzh offers to return you to that shell.
