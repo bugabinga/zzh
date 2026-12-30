@@ -83,10 +83,10 @@ def main():
         guest = sp.Popen(
             [
                 sys.executable,
-                "-B",
+                "-ESB",
                 Path(__file__).with_name("netem.py"),
                 sys.executable,
-                "-B",
+                "-ESB",
                 __file__,
                 "bridge",
                 d,

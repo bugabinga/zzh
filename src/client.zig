@@ -46,7 +46,7 @@ export fn main(argc: c_int, argv: [*]Arg) c_int {
     if (argc < 2 or !os_tty()) return stock_ssh(argc, argv);
     route = routing.parse(argv[1..@intCast(argc)], &command) orelse return stock_ssh(argc, argv);
     if (!windows and (!os_config(argv, route.host) or !config.tty)) return stock_ssh(argc, argv);
-    if (windows or config.escapes) wire.enable_escapes();
+    if (windows or config.escapes) wire.endpoint.enableEscapes();
     var id: [16]u8 = undefined;
     var exe: Arg = undefined;
     const err = os_setup(&id, &exe);
@@ -126,8 +126,8 @@ fn connected() Event {
     const deadline = os_millis() + sync_ms;
     while (!os_stopped()) {
         const event = os_pump(true, 500);
-        if (!wire.peer_synced() and os_millis() >= deadline) return .lost;
-        if (wire.completion() >= 0) return .end;
+        if (!wire.endpoint.peerSynced() and os_millis() >= deadline) return .lost;
+        if (wire.endpoint.completion() >= 0) return .end;
         if (wire.disconnect_requested()) return .eof;
         if (event != .ok) return event;
     }
@@ -171,7 +171,7 @@ fn session(id: *const [16]u8, exe: Arg) ?c_int {
         resuming = true;
         switch (connected()) {
             .end => {
-                status = wire.completion();
+                status = wire.endpoint.completion();
                 break;
             },
             .eof, .failure => {
@@ -179,7 +179,7 @@ fn session(id: *const [16]u8, exe: Arg) ?c_int {
                 break;
             },
             .lost => {
-                if (wire.peer_synced()) retry = .{};
+                if (wire.endpoint.peerSynced()) retry = .{};
                 os_hangup();
                 attached = false;
                 if (retry.deadline == 0) {
@@ -193,13 +193,13 @@ fn session(id: *const [16]u8, exe: Arg) ?c_int {
         }
     }
     closing = closing or os_stopped();
-    if (closing and attached and wire.peer_synced()) {
-        wire.start_close();
+    if (closing and attached and wire.endpoint.peerSynced()) {
+        wire.endpoint.startClose();
         const until = os_millis() + 1000;
-        while (wire.completion() < 0 and os_millis() < until)
+        while (wire.endpoint.completion() < 0 and os_millis() < until)
             if (os_pump(false, if (windows) 20 else 50) != .ok) break;
     }
-    os_finish(attached and wire.completion() >= 0);
+    os_finish(attached and wire.endpoint.completion() >= 0);
     if (status < 0 and !closing) os_report("session ended or unavailable", false);
     return if (status < 0) 255 else status;
 }

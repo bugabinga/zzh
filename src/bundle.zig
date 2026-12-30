@@ -67,7 +67,7 @@ pub fn prepare(buf: []u8) ![]const u8 {
         try out.print("{s}) f=h-{s}; n={d}; u={d:0>2};; ", .{ image.pattern, std.fmt.bytesToHex(digest, .lower), image.data.len, i });
     }
     try out.writeAll("*) skip;; esac; " ++
-        "for utool in head wc gzip stat id chmod mv; do command -v $utool >/dev/null || skip; done; " ++
+        "for utool in dd wc gzip stat id chmod mv; do command -v $utool >/dev/null || skip; done; " ++
         "export ZZH_UMASK=$(umask); umask 077; d=\"$HOME/.cache/zzh\"; " ++
         "mkdir -p \"$d\" 2>/dev/null || skip; if test -L \"$d\"; then skip; fi; cd \"$d\" || skip; " ++
         "mode=$(stat -c %u:%a . 2>/dev/null || stat -f %u:%Lp .) || skip; " ++
@@ -76,7 +76,9 @@ pub fn prepare(buf: []u8) ![]const u8 {
         "export TMPDIR=\"$PWD\"; probe() { test \"$(./$1 probe 2>/dev/null)\" = zzh; }; " ++
         "if ! probe $f; then " ++
         "echo ZZH1:up$u; t=incoming-$$; trap \"rm -f $t $t.gz; echo ZZH1:skip\" EXIT; " ++
-        "head -c $n >$t.gz; test $(wc -c <$t.gz) -eq $n; " ++
+        // OpenBSD head has no -c. dd must count bytes, not short pipe reads.
+        "if head -c 0 </dev/null 2>/dev/null; then head -c $n; else dd bs=1 count=$n 2>/dev/null; fi >$t.gz; " ++
+        "test $(wc -c <$t.gz) -eq $n; " ++
         "gzip -dc $t.gz >$t; chmod 700 $t; probe $t; mv -f $t \"$f\"; rm -f $t.gz; trap - EXIT; fi; " ++
         "exec \"$PWD/$f\" ");
     return out.buffered();

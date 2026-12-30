@@ -15,6 +15,14 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+
+def qemu(cpu):
+    emulator = shutil.which(f"qemu-{cpu}-static") or shutil.which(f"qemu-{cpu}")
+    if not emulator or not all(c.isalnum() or c in "/.-_" for c in emulator):
+        raise ValueError(f"missing emulator or unsafe path for {cpu}: {emulator}")
+    return emulator
+
+
 ROOT = Path(__file__).resolve().parents[1]
 BIN = Path(os.environ.get("ZZH_BIN", ROOT / "zig-out/bin/zzh")).resolve()
 now = time.monotonic
@@ -50,11 +58,11 @@ exec env -i HOME={home} SHELL=/bin/sh USER="$(id -un)" PATH=/usr/bin:/bin LANG=C
         if cpu := os.getenv("ZZH_OWNER_QEMU"):
             # Probe an actual ELF of the requested ABI and run the uploaded
             # image via QEMU. The SSH daemon and shell remain host-native.
-            assert cpu.isalnum() or cpu == "aarch64_be"
+            emulator = qemu(cpu)
             abi = Path(os.getenv("ZZH_ABI", os.environ["ZZH_BIN"])).resolve()
             (d / "abi").write_bytes(abi.read_bytes()[:20])
             run = d / "run"
-            replace = f"sed 's|tu1 /bin/sh|tu1 {d}/abi|; s|[.]/[$]1 probe|/usr/bin/qemu-{cpu} ./$1 probe|; s|exec \"[$]PWD/|exec /usr/bin/qemu-{cpu} \"$PWD/|'"
+            replace = f"sed 's|tu1 /bin/sh|tu1 {d}/abi|; s|[.]/[$]1 probe|{emulator} ./$1 probe|; s|exec \"[$]PWD/|exec {emulator} \"$PWD/|'"
             run.write_text(
                 run.read_text().replace(
                     "exec env -i",
@@ -79,9 +87,7 @@ exec env -i HOME={home} SHELL=/bin/sh USER="$(id -un)" PATH=/usr/bin:/bin LANG=C
             if cpu := os.getenv("ZZH_CLIENT_QEMU"):
                 wrapper = d / "emulated"
                 wrapper.write_text(
-                    "#!/bin/sh\nexec "
-                    + shlex.join([f"/usr/bin/qemu-{cpu}", str(BIN)])
-                    + ' "$@"\n'
+                    "#!/bin/sh\nexec " + shlex.join([qemu(cpu), str(BIN)]) + ' "$@"\n'
                 )
                 wrapper.chmod(0o700)
                 BIN = wrapper

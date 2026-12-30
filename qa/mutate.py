@@ -2,23 +2,24 @@
 
 import subprocess as sp
 import sys
-import tempfile
 from pathlib import Path
-
-from protocol import build, check
 
 DETECTED = 42
 
 # Single substitutions, each naming the guarantee at risk. Stale sites fail loudly.
 FAULTS = [
-    ("offline receipt", "ack > transmitted_end", "ack > next"),
-    ("partial write", "synced and pending.len == 0", "synced"),
-    ("rollback", "ack < base", "ack < 0"),
-    ("lost receipt", "sent = ack;", "sent = next;"),
+    ("offline receipt", "ack > self.transmitted_end", "ack > self.next"),
+    ("partial write", "synced and self.pending.len == 0", "synced"),
+    ("rollback", "ack < self.base", "ack < 0"),
+    ("lost receipt", "sent = ack;", "sent = self.next;"),
     ("duplicate delivery", "delivered += n;", "delivered += n - 1;"),
-    ("stale decode", 'ready = "";', "// missing reset"),
-    ("early exit", "!final_sent or pending.len != 0", "!final_sent"),
-    ("resize order", "field(size, field), .big", "field(size, field), .little"),
+    ("stale decode", 'self.ready = "";', "// missing reset"),
+    ("early exit", "!self.final_sent or self.pending.len != 0", "!self.final_sent"),
+    (
+        "resize order",
+        "field(self.size, field), .big",
+        "field(self.size, field), .little",
+    ),
     ("escape", "c == '.'", "c == '!'"),
     ("distance", "i - dist]", "i - 1]"),
     ("short run", "count < 4", "count < 3"),
@@ -26,47 +27,39 @@ FAULTS = [
 ]
 
 
-def trial(name, old="", new=""):
-    with tempfile.TemporaryDirectory() as tmp:
-        d = Path(tmp)
-        src = Path(__file__).resolve().parents[1] / "src"
-        hits = 0
-        for file in ("wire.zig", "block.zig"):
-            text = (src / file).read_text()
-            if old:
-                hits += text.count(old)
-                text = text.replace(old, new)
-            (d / file).write_text(text)
-        if old and hits != 1:
+def prepare(count, directory, sources):
+    if int(count) != len(FAULTS):
+        raise ValueError("Update mutation count in build.zig")
+    files = {path.name: path.read_text() for path in map(Path, sources)}
+    for i, (name, old, new) in enumerate(FAULTS):
+        hits = sum(files[src].count(old) for src in ("wire.zig", "block.zig"))
+        if hits != 1:
             raise ValueError(f"{name}: expected one mutation site, found {hits}")
-        build(d, d)
-        # Only an assertion counts. A compiler failure, timeout or harness crash
-        # is a broken experiment, not evidence that the suite detects a fault.
-        result = sp.run(
-            [sys.executable, "-B", __file__, "--worker", tmp], timeout=10, check=False
-        )
+        out = Path(directory) / str(i)
+        out.mkdir(parents=True, exist_ok=True)
+        for src, text in files.items():
+            (out / src).write_text(
+                text if src == "protocol.zig" else text.replace(old, new)
+            )
+
+
+def check(binaries):
+    survivors = []
+    for (name, _, _), binary in zip(FAULTS, binaries, strict=True):
+        result = sp.run([binary], timeout=10, capture_output=True, check=False)
         if result.returncode == 0:
-            return False
-        if old and result.returncode == DETECTED:
-            return True
-        raise RuntimeError(f"{name}: worker exited {result.returncode}")
+            survivors.append(name)
+        elif result.returncode == DETECTED:
+            print("killed", name, flush=True)
+        else:
+            sys.stderr.buffer.write(result.stderr)
+            raise RuntimeError(f"{name}: worker exited {result.returncode}")
+    if survivors:
+        sys.exit(f"Survivors: {survivors}")
 
 
 if __name__ == "__main__":
-    if not __debug__:
-        sys.exit("Python assertions required")
-    if sys.argv[1:2] == ["--worker"]:
-        try:
-            check(Path(sys.argv[2]))
-        except AssertionError:
-            sys.exit(DETECTED)
-        sys.exit(0)
-    trial("baseline")
-    survivors = []
-    for fault in FAULTS:
-        killed = trial(*fault)
-        print("killed" if killed else "SURVIVED", fault[0], flush=True)
-        if not killed:
-            survivors.append(fault[0])
-    if survivors:
-        sys.exit(f"Survivors: {survivors}")
+    if sys.argv[1] == "--check":
+        check(sys.argv[2:])
+    else:
+        prepare(sys.argv[1], sys.argv[2], sys.argv[3:])

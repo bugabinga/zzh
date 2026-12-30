@@ -1,0 +1,364 @@
+//! Drive independent endpoints without clocks, SSH, or a reference encoder.
+const std = @import("std");
+const wire = @import("wire.zig");
+const Client = wire.Wire(.client);
+const Owner = wire.Wire(.owner);
+const expect = std.testing.expect;
+const mem = std.mem;
+const block = 16384;
+const default_seed = 0x7a7a68;
+
+// Protocol constants and byte layout are expectations, not imports from wire.
+fn header(kind: u8, len: u16, receipt: u64) [11]u8 {
+    var h: [11]u8 = undefined;
+    h[0] = kind;
+    mem.writeInt(u16, h[1..3], len, .big);
+    mem.writeInt(u64, h[3..11], receipt, .big);
+    return h;
+}
+
+fn equal(expected: []const u8, actual: []const u8) !void {
+    try std.testing.expectEqualSlices(u8, expected, actual);
+}
+
+fn source(peer: anytype, data: []const u8) !usize {
+    const buf = peer.sourceBuf();
+    try expect(buf.len <= block);
+    const n = @min(buf.len, data.len);
+    if (n != 0) {
+        @memcpy(buf[0..n], data[0..n]);
+        peer.sourced(n);
+    }
+    return n;
+}
+
+fn feed(peer: anytype, data: []const u8) !c_int {
+    var window: wire.Window = undefined;
+    return feedWindow(peer, data, &window);
+}
+
+fn feedWindow(peer: anytype, data: []const u8, window: *wire.Window) !c_int {
+    var rest = data;
+    while (rest.len > 0) {
+        const buf = peer.receiveBuf();
+        try expect(buf.len > 0 and buf.len <= block + 11);
+        const n = @min(buf.len, rest.len);
+        @memcpy(buf[0..n], rest[0..n]);
+        rest = rest[n..];
+        const result = peer.received(n, window);
+        if (result != 0) {
+            try expect(rest.len == 0);
+            return result;
+        }
+    }
+    return 0;
+}
+
+fn send(peer: anytype, expected: []const u8) !void {
+    try equal(expected, peer.transmitBuf(true));
+    peer.transmitted(expected.len);
+}
+
+fn sync(peer: anytype, delivered: u64, receipt: u64) !void {
+    peer.reconnect();
+    try send(peer, &header(1, 0, delivered));
+    try expect(try feed(peer, &header(1, 0, receipt)) == 0 and peer.peerSynced());
+}
+
+fn snapshots(client: *Client, owner: *Owner) !void {
+    errdefer std.debug.print("protocol snapshots\n", .{});
+    try sync(client, 0, 0);
+    try sync(owner, 0, 0);
+    const size: wire.Window = .{ .rows = 24, .cols = 132, .x = 800, .y = 600 };
+    client.setSize(&size);
+    const resize = header(4, 8, 0) ++ "\x00\x18\x00\x84\x03\x20\x02\x58";
+    try send(client, resize);
+    var window: wire.Window = undefined;
+    try expect(try feedWindow(owner, resize, &window) == 1);
+    try std.testing.expectEqual(size, window);
+    client.enableEscapes();
+    for ("~~x\r~q\n") |ch| try expect(try source(client, &.{ch}) == 1);
+    const keys = header(2, 6, 0) ++ "~x\r~q\n";
+    try send(client, keys);
+    try expect(try feed(owner, keys) == 0);
+    try equal("~x\r~q\n", owner.sinkBuf());
+    owner.consumed(2);
+    try expect(owner.ackNeeded() and owner.transmitBuf(false).len == 0);
+    const ack = header(3, 0, 2);
+    try send(owner, &ack);
+    try expect(!owner.ackNeeded());
+    try expect(try feed(client, &ack) == 0);
+    try expect(try feed(client, &header(3, 0, 1)) == -1); // rollback
+    try sync(client, 0, 2);
+    try send(client, resize);
+    try send(client, header(2, 4, 0) ++ "\r~q\n");
+    try expect(try source(client, "~") == 1 and !client.disconnectRequested());
+    try expect(try source(client, ".") == 1 and client.disconnectRequested());
+    try send(client, &header(7, 0, 0));
+    try expect(client.completion() == 255);
+}
+
+fn reject(peer: anytype) !void {
+    const owner = @TypeOf(peer) == *Owner;
+    errdefer std.debug.print("rejection checks: {s}\n", .{if (owner) "owner" else "client"});
+    for (0..256) |kind| {
+        errdefer std.debug.print("kind={d}\n", .{kind});
+        const empty = header(@intCast(kind), 0, 0);
+        peer.reconnect();
+        if (kind != 1) try expect(try feed(peer, &empty) == -1);
+        try sync(peer, 0, 0);
+        const ok = kind == 3 or (kind == 7 and owner);
+        try expect((try feed(peer, &empty) >= 0) == ok);
+    }
+    // Correct payloads in the wrong direction must fail independently of length.
+    const zeros: [8]u8 = @splat(0);
+    if (owner) {
+        try sync(peer, 0, 0);
+        try expect(try feed(peer, header(5, 1, 0) ++ "\x25") == -1);
+        try sync(peer, 0, 0);
+        try expect(try feed(peer, header(8, 3, 0) ++ "\x00\x01x") == -1);
+    } else {
+        try sync(peer, 0, 0);
+        try expect(try feed(peer, header(4, 8, 0) ++ &zeros) == -1);
+    }
+    for ([_][]const u8{
+        &header(2, block + 1, 0),
+        &header(2, 65535, 0),
+        header(3, 1, 0) ++ zeros[0..1],
+        header(4, 7, 0) ++ zeros[0..7],
+        header(5, 2, 0) ++ zeros[0..2],
+        header(8, 6, 0) ++ zeros[0..6],
+        &header(3, 0, 1),
+    }) |bad| {
+        try sync(peer, 0, 0);
+        try expect(try feed(peer, bad) == -1);
+    }
+    peer.reconnect();
+    try expect(try source(peer, "queued offline") == 14);
+    try expect(try feed(peer, &header(1, 0, 1)) == -1);
+    try sync(peer, 0, 0);
+    const tx = peer.transmitBuf(true);
+    try expect(tx.len == 11 + 14);
+    peer.transmitted(tx.len - 1);
+    peer.reconnect();
+    try expect(try feed(peer, &header(1, 0, 1)) == -1);
+}
+
+fn cuts(buffers: *Client.Buffers) !void {
+    const record = header(2, 6, 0) ++ "abcdef";
+    for (0..record.len + 1) |cut| {
+        errdefer std.debug.print("data cut {d}\n", .{cut});
+        var peer: Client = .{ .buffers = buffers };
+        try sync(&peer, 0, 0);
+        try expect(try feed(&peer, record[0..cut]) == 0);
+        const complete = cut == record.len;
+        try equal(if (complete) "abcdef" else "", peer.sinkBuf());
+        if (complete) peer.consumed(3);
+        try sync(&peer, if (complete) 3 else 0, 0);
+        try expect(peer.sinkBuf().len == 0);
+    }
+}
+
+fn exitCuts(c: *Client.Buffers, o: *Owner.Buffers) !void {
+    const end = header(5, 1, 0) ++ "\x25";
+    const receipt = header(6, 0, 0);
+    const total = end.len + receipt.len;
+    for (0..total) |cut| {
+        errdefer std.debug.print("exit cut {d}\n", .{cut});
+        var client: Client = .{ .buffers = c };
+        var owner: Owner = .{ .buffers = o };
+        owner.exited(37);
+        // Retry on a fresh attachment, retaining only persistent state.
+        for ([_]usize{ cut, total }) |limit| {
+            try sync(&owner, 0, 0);
+            try sync(&client, 0, 0);
+            try equal(end, owner.transmitBuf(true));
+            const n = @min(limit, end.len);
+            owner.transmitted(n);
+            try expect(try feed(&client, end[0..n]) == 0);
+            if (n == end.len) {
+                try equal(&receipt, client.transmitBuf(true));
+                const m = limit - n;
+                client.transmitted(m);
+                try expect(try feed(&owner, receipt[0..m]) == @as(c_int, if (limit == total) 2 else 0));
+            }
+            try expect(client.completion() == @as(c_int, if (limit == total) 37 else -1));
+        }
+    }
+}
+
+fn choose(random: std.Random, choices: []const usize) usize {
+    return choices[random.uintLessThan(usize, choices.len)];
+}
+
+// Generate compressed records directly. The run repeats the literal suffix,
+// including overlaps. Never use the shipping encoder to define valid input.
+fn records(client: *Client, seed: u64, trials: usize) !void {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const random = prng.random();
+    var record: [11 + 2 + 64 + 4]u8 = undefined;
+    for (0..trials) |case| {
+        const len = random.intRangeAtMost(usize, 1, 64);
+        const literal = record[13..][0..len];
+        random.bytes(literal);
+        var distance = random.intRangeAtMost(usize, 1, len);
+        var count = choose(random, &.{ 4, 5, block - len, random.intRangeAtMost(usize, 4, 512) });
+        switch (case % 4) {
+            0 => distance = choose(random, &.{ 0, len + 1, 65535 }),
+            1 => count = choose(random, &.{ 0, 3, block - len + 1, 65535 }),
+            else => {},
+        }
+        errdefer std.debug.print("seed {d}, record {d}, literals {d}, distance {d}, count {d}\n", .{ seed, case, len, distance, count });
+        record[0..11].* = header(8, @intCast(len + 6), 0);
+        mem.writeInt(u16, record[11..13], @intCast(len), .big);
+        mem.writeInt(u16, record[13 + len ..][0..2], @intCast(distance), .big);
+        mem.writeInt(u16, record[15 + len ..][0..2], @intCast(count), .big);
+        try sync(client, 0, 0);
+        const result = try feed(client, record[0 .. 17 + len]);
+        if (case % 4 < 2) {
+            try expect(result == -1);
+        } else {
+            try expect(result == 0);
+            const out = client.sinkBuf();
+            try expect(out.len == len + count);
+            try equal(literal, out[0..len]);
+            for (out[len..], 0..) |byte, i| try expect(byte == literal[len - distance + i % distance]);
+        }
+    }
+}
+
+const Stream = struct {
+    bytes: []const u8,
+    supplied: usize = 0,
+    delivered: usize = 0,
+    remaining: usize = 0,
+
+    fn fill(self: *Stream, sender: anytype) !void {
+        while (true) {
+            const n = try source(sender, self.bytes[self.supplied..]);
+            if (n == 0) break;
+            self.supplied += n;
+        }
+    }
+};
+
+fn replay(client: *Client, owner: *Owner, seed: u64) !void {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const random = prng.random();
+    const capacity = [_]usize{ 65536, 4 << 20 };
+    const alloc = std.heap.page_allocator;
+    const input = try alloc.alloc(u8, 3 * capacity[0] + 1);
+    defer alloc.free(input);
+    const output = try alloc.alloc(u8, 5 << 20);
+    defer alloc.free(output);
+    random.bytes(input);
+    random.bytes(output[0 .. 2 << 20]);
+    for (output[2 << 20 ..], 0..) |*b, i| b.* = "abc"[i % 3];
+    var streams = [_]Stream{ .{ .bytes = input }, .{ .bytes = output } };
+    const peers = .{ client, owner };
+    inline for (peers, 0..) |peer, i| {
+        try streams[i].fill(peer);
+        try expect(streams[i].supplied == capacity[i]);
+    }
+    var kinds: [256]bool = @splat(false);
+    var attachments: usize = 0;
+    for (0..100000) |step| {
+        errdefer std.debug.print("seed {d}, step {d}, delivered {d}/{d}\n", .{ seed, step, streams[0].delivered, streams[1].delivered });
+        if (step == 0 or random.uintLessThan(u32, 37) == 0) {
+            inline for (peers, 0..) |peer, i| {
+                streams[i].remaining = 0;
+                peer.reconnect();
+                try equal(&header(1, 0, streams[1 - i].delivered), peer.transmitBuf(true));
+            }
+            attachments += 1;
+        }
+        inline for (peers, 0..) |sender, i| {
+            const receiver = peers[1 - i];
+            const stream = &streams[i];
+            try stream.fill(sender);
+            const frame = sender.transmitBuf(true);
+            const room = receiver.receiveBuf().len;
+            try expect(frame.len <= block + 11 and room <= block + 11);
+            if (frame.len != 0 and room != 0) {
+                if (stream.remaining == 0) {
+                    try expect(frame.len >= 11 and frame.len - 11 == mem.readInt(u16, frame[1..3], .big));
+                    kinds[frame[0]] = true;
+                } else try expect(frame.len == stream.remaining);
+                const n = @min(frame.len, room, choose(random, &.{ 1, 7, 93, 4096, block }));
+                stream.remaining = frame.len - n;
+                try expect(try feed(receiver, frame[0..n]) == 0);
+                sender.transmitted(n);
+            }
+            const sink = receiver.sinkBuf();
+            if (sink.len != 0) {
+                try expect(sink.len <= block and sink.len <= stream.bytes.len - stream.delivered);
+                const n = @min(sink.len, choose(random, &.{ 1, 37, 2048, block }));
+                try equal(stream.bytes[stream.delivered..][0..n], sink[0..n]);
+                receiver.consumed(n);
+                stream.delivered += n;
+            }
+        }
+        if (streams[0].delivered == input.len and streams[1].delivered == output.len and
+            client.transmitBuf(true).len == 0 and !client.ackNeeded() and
+            owner.transmitBuf(true).len == 0 and !owner.ackNeeded()) break;
+    } else {
+        std.debug.print("seed {d} stalled: delivered {d}/{d}\n", .{ seed, streams[0].delivered, streams[1].delivered });
+        return error.TestUnexpectedResult;
+    }
+    try expect(kinds[1] and kinds[2] and kinds[3] and kinds[8] and attachments > 1);
+    owner.exited(37);
+    const end = header(5, 1, input.len) ++ "\x25";
+    try send(owner, end);
+    try expect(try feed(client, end) == 0);
+    const receipt = header(6, 0, output.len);
+    try equal(&receipt, client.transmitBuf(true));
+    client.transmitted(10);
+    try expect(client.completion() == -1);
+    client.transmitted(1);
+    try expect(client.completion() == 37 and try feed(owner, &receipt) == 2);
+    std.debug.print("seed {d}: {d} cuts, {d} bytes, both journals wrapped\n", .{ seed, attachments - 1, input.len + output.len });
+}
+
+fn check(seed: u64, rounds: usize) !void {
+    var c: Client.Buffers = undefined;
+    const o = try std.heap.page_allocator.create(Owner.Buffers);
+    defer std.heap.page_allocator.destroy(o);
+    var client: Client = .{ .buffers = &c };
+    var owner: Owner = .{ .buffers = o };
+    try snapshots(&client, &owner);
+    client = .{ .buffers = &c };
+    owner = .{ .buffers = o };
+    try reject(&client);
+    try reject(&owner);
+    try cuts(&c);
+    try exitCuts(&c, o);
+    client = .{ .buffers = &c };
+    try records(&client, seed, 1024 * rounds);
+    for (0..rounds) |i| {
+        client = .{ .buffers = &c };
+        owner = .{ .buffers = o };
+        try replay(&client, &owner, seed +% i);
+    }
+}
+
+test "protocol snapshots, rejection, cuts, generated records and replay" {
+    try check(default_seed, 1);
+}
+
+pub fn main(init: std.process.Init) !void {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const rounds: usize = switch (args.len) {
+        1 => 1,
+        2 => if (mem.eql(u8, args[1], "--fuzz")) 16 else return error.InvalidArguments,
+        else => return error.InvalidArguments,
+    };
+    const seed = if (init.environ_map.get("ZZH_SEED")) |value|
+        try std.fmt.parseInt(u64, value, 0)
+    else
+        default_seed;
+    // Only failed oracle expectations count as detected mutations.
+    check(seed, rounds) catch |err| switch (err) {
+        error.TestUnexpectedResult, error.TestExpectedEqual => std.process.exit(42),
+        else => return err,
+    };
+}

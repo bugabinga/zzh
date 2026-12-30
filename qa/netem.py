@@ -212,7 +212,7 @@ if __name__ == "__main__":
             "unshare",
             "-Urn",
             sys.executable,
-            "-IB",
+            "-ISB",
             "-c",
             code,
             str(Path(__file__).resolve().parent),

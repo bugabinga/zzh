@@ -24,8 +24,8 @@ Linux helpers link musl statically; macOS and BSD helpers use system libraries.
 FreeBSD 14 and 15 have different libutil versions, so the owner resolves `forkpty` at runtime.
 Separate gzip streams let the client send one image directly without extracting an archive.
 The build rejects a combined compressed payload of 2 MB or more.
-In a Zig 0.17.1 build the 26 helpers totalled 624,093 bytes compressed.
-The first upload to Linux x86-64 was 25,246 bytes before SSH overhead.
+In a Zig 0.17.1 build the 26 helpers totalled 620,308 bytes compressed.
+The first upload to Linux x86-64 was 25,199 bytes before SSH overhead.
 
 ## Start once, attach many times
 
@@ -65,11 +65,12 @@ The retired Ghostty experiment is in Git at `c0b7088`.
 
 Treat OpenSSH as the transport, not the subject of the tests.
 Run `zig build --help` for the available steps.
-Use Linux, Python 3.11+ with assertions enabled and executable temporary space.
+Use Linux and executable temporary space.
+`fast` and `fuzz` need only Zig.
 
 **No SSH required.**
 `zig build fast` checks routing, compression, frame snapshots, rejection rules and journal wrap at 4 GiB.
-[Replay tests](qa/protocol.py) interrupt data and exit records at every byte boundary and compare both sinks with the original input streams.
+[Replay tests](src/protocol.zig) interrupt data and exit records at every byte boundary and compare both sinks with the original input streams.
 
 - `zig build fuzz` expands the run to 16 schedules and 16,384 compressed record cases.
   Set `ZZH_SEED` to replay a schedule (decimal or hex, default `0x7a7a68`).
@@ -98,16 +99,24 @@ The [platform matrix](qa/platforms.py) checks that each linked client contains t
 - Linux x86-64: native client and real SSH to the x86-64 helper.
   `zig build impaired` adds 40 ms delay and 1% loss per direction via an isolated KVM router.
   It needs Python 3.12+, QEMU, TAP, namespaces, iproute2, socat, cpio and an installed kernel with netem modules.
-- `python -B qa/platforms.py --cross` exercises 18 Linux client targets, including 17 under QEMU user emulation, with matching Linux helpers using the host kernel, shell and OpenSSH.
+- `zig build platforms -j4` exercises 18 Linux client targets, including 17 under QEMU user emulation, with matching Linux helpers using the host kernel, shell and OpenSSH.
   `zig build live-arm` runs the ARM64 helper via `qemu-aarch64` with the native client.
-- `zig build freebsd` checks the uploaded FreeBSD helper against the build artifact and verifies the same shell PID and PTY after an SSH kill in a FreeBSD 15.2 amd64 guest.
-  It needs KVM, QEMU, genisoimage, xz, loopback port 2222 and ≈3 GiB free in `/tmp` (636 MiB download).
-- Cross-linked clients only: macOS, FreeBSD, NetBSD, OpenBSD and Windows on x86-64 and ARM64.
-  A successful client link says nothing about a remote PTY on that OS.
+- `zig build freebsd` (amd64, KVM) and `zig build freebsd-arm` (ARM64, QEMU TCG) boot FreeBSD 15.2 guests.
+  Each checks both the uploaded helper and the guest-native client, killing SSH and checking PID, PTY, resize and exit status.
+  Allow ≈600 MiB download and 3 GiB temporary space per guest, QEMU, genisoimage, xz, loopback ports 2222/2223 and EDK2 firmware for ARM64.
+- NetBSD 10.2 and OpenBSD 8.0 on amd64: manual KVM checks of both roles.
+  OpenBSD needs the `dd` upload path because its `head` lacks `-c`.
+  Neither BSD was run on ARM64.
+- A Windows x86-64 client ran under Wine with a stand-in transport, not Windows OpenSSH.
+  Native Windows console recovery and macOS recovery are experimental.
 
-Other remote CPUs get plain SSH, not recovery.
+`zig build clients` writes all 28 clients to `zig-out/platforms`.
+[CI](.github/workflows/ci.yml) builds them on Linux and runs the Linux replay matrix on pushes and pull requests.
+Weekly and manual runs reuse those binaries for native Linux ARM64 and macOS recovery and Windows OpenSSH delegation.
+Cross-linking and plain SSH delegation are not recovery tests.
+
+Unrecognized remote ABIs use plain SSH when the bootstrap can run.
 The helper needs Unix PTYs and descriptor passing, so Windows is not a supported remote.
-The macOS, NetBSD, OpenBSD and FreeBSD ARM64 helpers are cross-linked only.
 A matching CPU does not guarantee a compatible OS version, loader or instruction set.
 
 For hands-on checks on x86-64 Arch, run `qa/workloads.sh setup` on the test host, then run that script through `zzh -t` with `vim`, `htop` or `doom`.
@@ -149,14 +158,15 @@ Resume requires the same host and account, a known host key and noninteractive a
 Password or touch prompts can prevent recovery even after a successful login.
 The server must let the helper survive logout.
 
-The remote needs `sh`, `od` (Linux), `gzip`, `head -c`, `stat`, PTYs, Unix sockets and an executable, account-owned `~/.cache/zzh` (0700).
+The remote needs `sh`, `od` (Linux), `gzip`, `dd`, `stat`, PTYs, Unix sockets and an executable, account-owned `~/.cache/zzh` (0700).
 A refused deployment can cost a second login, every time on a `noexec` cache.
 zzh never resubmits your command after sending it.
 
 ## Build and test
 
 On Linux x86-64 use Zig 0.17.1 and gzip.
-Tests use Python 3.11+ and executable temporary space.
+All Python must use only the standard library and zzh’s own modules.
+The build launches Python 3.11+ with `-ESB` to ignore Python environment overrides, skip site packages and avoid writing bytecode.
 No helper download or remote compiler is needed.
 The v0.0.0 prerelease predates this packaging change.
 

@@ -117,12 +117,19 @@ def policies(d):
     (cached,) = (d / "home/.cache/zzh").glob("h-*")
     owner = cached.read_bytes()
     cached.write_bytes(b"#!/bin/sh\nexit 127\n")
+    # Repair on systems like OpenBSD where head does not take -c.
+    head = d / "head"
+    head.write_text("#!/bin/sh\nexit 1\n")
+    head.chmod(0o700)
+    run.write_text(original.replace("PATH=", f"PATH={d}:"))
     with Session(d, "echo once >> repaired; echo READY; read x; echo back:$x") as app:
         app.read(b"READY")
         app.cut()
         app.send(b"yes\r")
         app.read(b"back:yes")
         app.finish()
+    run.write_text(original)
+    head.unlink()
     assert cached.read_bytes() == owner
     assert (d / "home/repaired").read_bytes() == b"once\n"
     print(
