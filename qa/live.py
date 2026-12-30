@@ -385,7 +385,8 @@ hup = {signal.SIGHUP}
 signal.pthread_sigmask(signal.SIG_BLOCK, hup)
 with open('release') as control:
  print('editing',flush=True)
- assert signal.sigtimedwait(hup, 10) is not None
+ signal.alarm(10)
+ signal.sigwait(hup)
  assert control.readline() == 'save\n'
 open('recover','x').close()"""
         with Session(d, "exec python3 -ISB -c " + shlex.quote(editor)) as app:
@@ -403,7 +404,7 @@ open('recover','x').close()"""
     blob = b"\x1b]52;c;eA==\x07\x1b_Gf=24,s=1,v=1;////\x1b\\" + "🦊界".encode()
     path = d / "home/events"
     path.write_bytes(b"")
-    with Session(d, "stty raw -echo; echo GO; exec tail -s .02 -f events") as app:
+    with Session(d, "stty raw -echo; echo GO; exec tail -f events") as app:
         app.read(b"GO\n")
         with path.open("ab", buffering=0) as f:
             for i, j in [
