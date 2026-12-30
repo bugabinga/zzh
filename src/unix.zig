@@ -180,7 +180,7 @@ pub fn hangup() void {
     _ = io.reapAll(ssh);
 }
 
-// Wait for one handshake byte, or just for time to pass. Queue input meanwhile,
+// Wait for one handshake byte, or without one for time or a key to pass. Queue input meanwhile,
 // even during authentication and backoff. Ctrl-] cancels only here; do not
 // steal an application key on a healthy link. Null: timeout or cancelled.
 pub fn wait(byte: ?*u8, timeout: i32) ?usize {
@@ -202,6 +202,7 @@ pub fn wait(byte: ?*u8, timeout: i32) ?usize {
         if (got == 0 or (got == 1 and buf[0] == 29)) return cancel();
         peer.sourced(got);
         if (peer.closing) return cancel();
+        if (byte == null) return 0;
     }
     return null;
 }

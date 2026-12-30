@@ -422,6 +422,16 @@ open('recover','x').close()"""
         "tail -f · cuts inside OSC 52, Kitty graphics and UTF-8 · byte-identical",
         flush=True,
     )
+    # A dead network says nothing. A frozen ssh cannot notice by keepalive, so
+    # only typing into the silence can bring the shell back.
+    with Session(d, "echo online; read x; echo back:$x") as app:
+        app.read(b"online")
+        app.freeze()
+        start = now()
+        app.send(b"typed\r")
+        app.read(b"back:typed")
+        print(f"silent link · typed input back after {now() - start:.1f} s", flush=True)
+        app.finish()
     with Session(d, "echo online; read x") as app:
         app.read(b"online")
         app.freeze()

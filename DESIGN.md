@@ -145,7 +145,9 @@ The helper supplies the PTY instead of sshd, so login messages, terminal modes, 
 
 ## When the link drops
 
-- **Wait:** SSH keepalives detect the loss.
+- **Wait:** if you type and hear nothing for 3 seconds, zzh reconnects.
+  Otherwise SSH keepalives detect the loss after about 12 seconds.
+  A program that ignores its input can cause one needless reconnect; nothing is lost.
   Retries stay silent to avoid interrupting terminal escape sequences.
   The client and helper each wait about 30 minutes from detecting the disconnect.
 - **Type:** zzh queues up to 64 KiB of input and 4 MiB of output.

@@ -85,6 +85,7 @@ pub fn Wire(comptime role: Role) type {
         sent: u64 = 0,
         reported: u64 = 0,
         synced: bool = false,
+        heard: bool = false, // set by any received byte, cleared by the caller
         greeting: bool = true,
         ack_at: i64 = 0,
         resize: bool = false,
@@ -171,6 +172,7 @@ pub fn Wire(comptime role: Role) type {
         // Fills window only for .resize. An .end means the peer is done.
         pub fn received(self: *Self, n: usize, window: *Window) Result {
             const incoming = &self.buffers.incoming;
+            self.heard = true;
             self.have += n;
             if (self.have < header) return .ok;
             self.want = header + @as(usize, mem.readInt(u16, incoming[1..3], .big));
@@ -231,7 +233,10 @@ pub fn Wire(comptime role: Role) type {
 
         fn bytes(self: *Self) void {
             const pos: usize = @intCast(self.sent % journal);
-            const len: usize = @intCast(@min(self.next - self.sent, block, journal - pos));
+            // Small client records keep receipts flowing on a slow uplink, so a
+            // long paste never looks like silence. Output prefers compression.
+            const limit = if (owner) block else 1024;
+            const len: usize = @intCast(@min(self.next - self.sent, limit, journal - pos));
             const data = self.buffers.log[pos..][0..len];
             const dest = self.buffers.outgoing[header..];
             if (if (owner) codec.encode(dest, data) else null) |n| {

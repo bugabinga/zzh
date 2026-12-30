@@ -10,6 +10,10 @@ pub const main = os.main;
 pub const std_options = os.std_options;
 
 const sync_ms = 12000;
+const silence_ms = 3000;
+// Input position that already cost a reconnect. A remote program that ignores
+// its input looks like a dead link; suspect the link only once for it.
+var suspected: ?u64 = null;
 var buffers: wire.Wire(.client).Buffers = undefined;
 pub var peer: wire.Wire(.client) = .{ .buffers = &buffers };
 var command: [65536]u8 = undefined;
@@ -93,7 +97,8 @@ const Retry = struct {
     delay: i32 = 250,
 
     fn wait(self: *Retry) void {
-        _ = os.wait(null, self.delay);
+        _ = os.wait(null, 250);
+        _ = os.wait(null, self.delay - 250); // a keypress ends this early
         self.delay = @min(8000, self.delay * 2);
     }
 };
@@ -101,10 +106,19 @@ const Retry = struct {
 fn connected() Event {
     peer.reconnect();
     measure();
-    const deadline = os.millis() + sync_ms;
+    var quiet = os.millis();
+    const deadline = quiet + sync_ms;
     while (!os.stopped()) {
         const event = os.pump(true, 500);
-        if (!peer.synced and os.millis() >= deadline) return .lost;
+        const now = os.millis();
+        if (!peer.synced and now >= deadline) return .lost;
+        // Typing into silence: act before ssh's keepalives notice, up to 12 s.
+        if (peer.heard or peer.base == peer.transmitted_end) quiet = now;
+        peer.heard = false;
+        if (peer.synced and now - quiet >= silence_ms and suspected != peer.base) {
+            suspected = peer.base;
+            return .lost;
+        }
         if (peer.completion() != null) return .end;
         if (peer.closing) return .eof;
         if (event != .ok) return event;
