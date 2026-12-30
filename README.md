@@ -35,13 +35,13 @@ zzh hands these logins to plain ssh, currently without telling you.
 | Your own escape character (`-e`, `EscapeChar`) | zzh only knows `~`. |
 | Logins as `git` or `aur` | Those services have no shell. |
 
-### Not possible, for security
+### Different, for security reasons or at a security cost
 
 | ssh can | zzh |
 |---|---|
 | Ask for a password, code or key touch | At first login, yes. Reconnecting happens unattended and needs a key that works without a prompt. |
 | Accept an unknown or changed host key | Never while reconnecting. With `UserKnownHostsFile /dev/null` it steps aside. |
-| Hide your typing rhythm from the network | Cannot: ssh only does this for a terminal it owns. The contents stay encrypted. |
+| Hide your typing rhythm from the network | Not built yet. ssh only does this for its own terminal sessions, and zzh uses it as a plain data pipe. What you type stays encrypted. |
 | End the session when the connection ends | **A lost connection is not a logout.** The shell and its programs stay for up to 24 hours, and whoever can log in to the account can return to them. Type `exit` when you are done. |
 
 ### Different, because zzh reconnects
