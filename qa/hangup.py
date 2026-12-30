@@ -14,7 +14,7 @@ from live import BIN, lab, until
 
 def trial(d, listener, action):
     flood = action != "idle"
-    command = "echo $$ >pid; echo READY; exec " + ("yes" if flood else "sleep 15")
+    command = "echo $$ >pid; " + ("exec yes READY" if flood else "echo READY; exec cat")
     argv = [str(BIN), "-tt", "-F", str(d / "cfg"), "lab", command]
     if not flood:
         argv = ["bash", "--noprofile", "--norc", "-ic", shlex.join(argv) + "; exit"]

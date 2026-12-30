@@ -29,7 +29,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "fast + live + compat");
     test_step.dependOn(fast);
     test_step.dependOn(gate(b, "live", "Cut SSH and verify the installed client's PTY and byte streams"));
-    test_step.dependOn(gate(b, "compat", "Compare real shell aliases with OpenSSH"));
+    test_step.dependOn(gate(b, "compat", "Check SSH delegation, fallback and alias recovery"));
     _ = gate(b, "hangup", "Check terminal closure over private TCP SSH");
     _ = gate(b, "bench", "Compare PTY streams with ssh and ssh -C");
     _ = gate(b, "impaired", "Test loss and delay via a private KVM router");

@@ -66,8 +66,9 @@ Use Linux, Python 3.11+ with assertions enabled and executable temporary space.
 Run as an ordinary user with `ssh`, `sshd` and `ssh-keygen` on `PATH`.
 The fixtures supply disposable keys and private homes.
 
-- `zig build test` adds `live` (PTY recovery, resize, exact bytes and nested sessions) and `compat` (aliases, delegation and forwarding).
-  The latter needs Bash, Nushell and strace.
+- `zig build test` adds `live` (PTY recovery, resize, exact bytes and nested sessions) and `compat` (aliases, delegation and deployment refusal).
+  `compat` checks the PID, arguments and streams handed to a stand-in `ssh`, then uses real OpenSSH for configuration, fallback and alias recovery.
+  It needs Bash and Nushell.
   Set `ZZH_CUTS` for more disconnects; process timing and packet loss are not deterministic.
 - `zig build coverage` measures native Linux C with Clang, llvm-profdata and llvm-cov, not Zig, Windows or the portable build.
 - `zig build hangup` exercises terminal loss over TCP; `zig build bench` reports byte-checked five-trial medians.

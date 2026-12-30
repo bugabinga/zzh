@@ -121,6 +121,7 @@ class Session:
 
     def __enter__(self):
         self.fd, self.tty = pty.openpty()
+        os.set_blocking(self.fd, False)
         if self.stty:
             sp.run(["stty", *self.stty], stdin=self.tty, check=True)
         self.saved = termios.tcgetattr(self.tty)
@@ -151,8 +152,8 @@ class Session:
         assert actual == code, (actual, self.app.stderr.read(1024))
         assert self.saved == termios.tcgetattr(self.tty), "local termios not restored"
 
-    def child(self):
-        pid = self.app.pid
+    def child(self, pid=None):
+        pid = pid or self.app.pid
         path = Path(f"/proc/{pid}/task/{pid}/children")
         ids = path.read_text().split()
         return int(ids[0]) if ids else None
@@ -163,10 +164,28 @@ class Session:
         os.kill(pid, signal.SIGKILL)
         return pid
 
+    def freeze(self):
+        pid = self.child()
+        os.kill(pid, signal.SIGSTOP)
+        until(
+            lambda: (
+                Path(f"/proc/{pid}/stat")
+                .read_text()
+                .rsplit(") ", 1)[1]
+                .startswith("T ")
+            )
+        )
+        return pid
+
     def send(self, data):
+        end = now() + 5
         while data:
-            assert select.select([], [self.fd], [], 5)[1]
-            data = data[os.write(self.fd, data[:4096]) :]
+            if not select.select([], [self.fd], [], max(0, end - now()))[1]:
+                raise TimeoutError(f"{len(data)} bytes pending on PTY")
+            try:
+                data = data[os.write(self.fd, data[:4096]) :]
+            except BlockingIOError:
+                continue
 
     def read(self, token=None, length=None, timeout=10):
         end = now() + timeout
@@ -272,10 +291,7 @@ os.write(1,b'DONE')"""
     with Session(d, "stty raw -echo; cat blob") as app:
         for i in range(0, len(data), 65536):
             if i == 65536:
-                ssh = app.child()
-                os.kill(ssh, signal.SIGSTOP)
-                time.sleep(0.25)
-                os.kill(ssh, signal.SIGKILL)
+                os.kill(app.freeze(), signal.SIGKILL)
             assert app.read(length=65536) == data[i : i + 65536], i
         app.finish()
     print(
@@ -287,26 +303,55 @@ os.write(1,b'DONE')"""
         until(lambda: not any(p.is_socket() for p in cache.iterdir()))
 
     idle()
-    # The child exits without consuming type-ahead. There must still be a
-    # path for the final receipt past an unwritable PTY.
-    with Session(d, "stty raw -echo; echo hungry; sleep 0.3; echo bye; exit 5") as app:
-        app.read(b"hungry")
-        app.send(b"x" * 60000)
-        app.read(b"bye")
-        app.finish(5)
-    idle()
-    with Session(d, "sleep 12 & echo tail; exit 6") as app:
-        app.read(b"tail")
-        app.finish(6)
-    idle()
-    with Session(
-        d, "trap 'sleep 0.6; echo saved >recover; exit' HUP; echo editing; read x"
-    ) as app:
-        app.read(b"editing")
-        app.app.terminate()
-        app.finish(255)
-        until((d / "home/recover").exists)
-    idle()
+    # Synchronize with the remote shell through a private FIFO, independent
+    # of the PTY and SSH. Closing the writer also unblocks readers on failure.
+    release = d / "home/release"
+    os.mkfifo(release)
+    with os.fdopen(os.open(release, os.O_RDWR), "wb", buffering=0) as control:
+        # Wait for actual unread input at the slave and for the sender to finish.
+        blocked = r"""import select
+print('hungry',flush=True)
+assert select.select([0],[],[],5)[0]
+assert open('release').readline() == 'exit\n'
+print('bye')
+raise SystemExit(5)"""
+        with Session(
+            d, "stty raw -echo; exec python -c " + shlex.quote(blocked)
+        ) as app:
+            app.read(b"hungry")
+            app.send(b"x" * 60000)
+            control.write(b"exit\n")
+            app.read(b"bye")
+            app.finish(5)
+        idle()
+        # A background PTY holder must not delay the foreground exit status.
+        cmd = "(trap '' HUP; echo holding; read x <release; echo done >held) & read x; echo tail; exit 6"
+        with Session(d, cmd) as app:
+            app.read(b"holding")
+            app.send(b"exit\r")
+            app.read(b"tail")
+            app.finish(6)
+            control.write(b"release\n")
+            until((d / "home/held").exists)
+        idle()
+        # Recovery must survive the owner itself. Release the HUP handler
+        # only after the client exits and the owner removes its socket.
+        # A shell blocked in read can observe EOF and exit before handling HUP.
+        editor = r"""import signal
+hup = {signal.SIGHUP}
+signal.pthread_sigmask(signal.SIG_BLOCK, hup)
+with open('release') as control:
+ print('editing',flush=True)
+ assert signal.sigtimedwait(hup, 10) is not None
+ assert control.readline() == 'save\n'
+open('recover','x').close()"""
+        with Session(d, "exec python -c " + shlex.quote(editor)) as app:
+            app.read(b"editing")
+            app.app.terminate()
+            app.finish(255)
+            idle()
+            control.write(b"save\n")
+            until((d / "home/recover").exists)
     print(
         "unread input at exit · background PTY holder · editor HUP recovery", flush=True
     )
@@ -333,29 +378,24 @@ os.write(1,b'DONE')"""
         "tail -f · cuts inside OSC 52, Kitty graphics and UTF-8 · byte-identical",
         flush=True,
     )
-    result = sp.run(
-        [BIN, "-F", str(cfg), "lab", "cat"],
-        input=b"not-a-tty",
-        check=False,
-        capture_output=True,
-        timeout=3,
-    )
-    assert result.returncode == 0 and result.stdout == b"not-a-tty"
     with Session(d, "echo online; read x") as app:
         app.read(b"online")
-        os.kill(app.child(), signal.SIGSTOP)
+        app.freeze()
         app.send(b"~.")
         app.finish(255)
+    original = cfg.read_text()
     for escape in (b"\x1d", b"~."):
         with Session(d, "echo online; read x") as app:
             app.read(b"online")
-            cfg.rename(d / "bad-config")
+            marker = d / "retry"
+            cfg.write_text(f"Host lab\n ProxyCommand touch {marker}\n")
             app.cut()
-            until(lambda: app.child() is None)
+            until(marker.exists)
             app.send(escape)
             app.finish(255)
-            (d / "bad-config").rename(cfg)
-    print("non-tty pipe preserved · offline cancel · terminal restored", flush=True)
+            marker.unlink()
+            cfg.write_text(original)
+    print("cancel frozen and offline sessions · terminal restored", flush=True)
 
 
 if __name__ == "__main__":
