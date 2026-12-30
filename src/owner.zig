@@ -7,7 +7,6 @@ const wire = @import("wire.zig");
 const posix = std.posix;
 const sys = io.sys;
 const mem = std.mem;
-const lease = 30 * 60 * 1000;
 pub const std_options = io.options;
 
 var buffers: wire.Wire(.owner).Buffers = undefined;
@@ -93,11 +92,11 @@ fn run(listener: i32, pty: i32, pid: i32) !void {
             .ok => {},
             .accept => {
                 attach(listener);
-                deadline = if (link.rx >= 0) 0 else io.millis() + lease;
+                deadline = if (link.rx >= 0) 0 else io.millis() + wire.patience_ms;
             },
             .invalid, .lost => {
                 drop();
-                deadline = io.millis() + lease;
+                deadline = io.millis() + wire.patience_ms;
             },
             .eof => io.close(&master),
             .end, .failure => return,

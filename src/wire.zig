@@ -7,6 +7,8 @@ const mem = std.mem;
 const codec = @import("block");
 const block = 16384;
 const header = 11;
+// How long both sides keep an interrupted session: a laptop closed overnight.
+pub const patience_ms = 24 * 60 * 60 * 1000;
 const Kind = enum(u8) { sync = 1, bytes, ack, resize, exit, finished, stop, compressed };
 pub const Window = extern struct {
     rows: u16,

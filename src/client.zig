@@ -121,23 +121,32 @@ const Retry = struct {
         const first = if (self.refused_at) |at| now - at > window else true;
         if (reason != .unreachable_host) self.refused_at = now;
         switch (reason) {
-            .denied => return self.pause(if (first) 60_000 else window),
-            .interrupted => if (!first) return self.pause(60_000),
+            .denied => {
+                _ = self.pause(if (first) 60_000 else window);
+                return;
+            },
+            .interrupted => if (!first) {
+                _ = self.pause(60_000);
+                return;
+            },
             .unreachable_host => {},
         }
-        self.pause(250);
-        _ = os.wait(null, self.delay - 250); // a keypress ends this early
+        // A keypress ends the rest of the wait.
+        if (!self.pause(250)) _ = os.wait(null, self.delay - 250);
         self.delay = @min(8000, self.delay * 2);
     }
 
-    // Typing cannot shorten this. Cancelling and the overall deadline can.
-    fn pause(self: *const Retry, ms: i64) void {
+    // Typing cannot shorten this, only cancelling and the overall deadline.
+    // Tells whether anyone typed.
+    fn pause(self: *const Retry, ms: i64) bool {
+        var typed = false;
         const until = @min(os.millis() + ms, self.deadline);
         while (!os.stopped()) {
             const left = until - os.millis();
-            if (left <= 0) return;
-            _ = os.wait(null, @intCast(left));
+            if (left <= 0) break;
+            if (os.wait(null, @intCast(left)) != null) typed = true;
         }
+        return typed;
     }
 };
 
@@ -211,7 +220,7 @@ fn session(id: *const [16]u8) ?u8 {
                 os.hangup();
                 attached = false;
                 if (retry.deadline == 0) {
-                    retry.deadline = os.millis() + 1800000;
+                    retry.deadline = os.millis() + wire.patience_ms;
                     if (!warned) os.report("reconnecting (Ctrl-] cancels during retry)", true);
                     warned = true;
                 } else retry.wait(.unreachable_host);

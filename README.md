@@ -14,6 +14,6 @@ Keep the terminal open and use a known host that accepts key login without a pro
 
 To keep typing `ssh`, use `alias ssh = zzh` in Nushell or `alias ssh=zzh` in Bash.
 Pipes, forwarding, shared connections and ordinary remote commands use plain OpenSSH without recovery.
-After about 30 minutes offline the helper closes the remote terminal.
+After 24 hours offline the helper closes the remote terminal.
 
 [Recovery limits and exceptions](DESIGN.md#keep-typing-ssh) · [MIT](LICENSE)

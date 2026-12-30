@@ -152,7 +152,7 @@ The helper supplies the PTY instead of sshd, so login messages, terminal modes, 
   Otherwise SSH keepalives detect the loss after about 12 seconds.
   A program that ignores its input can cause one needless reconnect; nothing is lost.
   Retries stay silent to avoid interrupting terminal escape sequences.
-  The client and helper each wait about 30 minutes from detecting the disconnect.
+  The client and helper each wait 24 hours from detecting the disconnect, so a laptop can sleep overnight.
   If the server refuses the login, zzh tries again after one minute, then every ten, because servers ban addresses that keep failing.
   If something accepts the connection and drops it, such as a forwarder whose server is restarting, the wait is one minute.
 - **Type:** zzh queues up to 64 KiB of input and 4 MiB of output.
@@ -160,7 +160,7 @@ The helper supplies the PTY instead of sshd, so login messages, terminal modes, 
 - **Quit:** press Enter then `~.` while input space remains.
   Type `~~` at line start for a literal tilde, or use `-e none` to disable escapes.
   During retry, Ctrl-] alone also cancels.
-  An offline quit cannot notify the helper; its timeout still applies.
+  An offline quit cannot notify the helper: the remote shell and its programs keep running until the 24 hours are over.
 
 Resume requires the same host and account, a known host key and noninteractive authentication.
 Password or touch prompts can prevent recovery even after a successful login.
@@ -185,7 +185,7 @@ No helper download or remote compiler is needed.
 
 Builds share `zig-out/bin`; use `-p` for a separate prefix or rerun `zig build` to restore the default client.
 
-To release, set the version in `build.zig.zon`, push, then push an annotated tag with the release notes: `git tag -a v0.0.3 && git push origin v0.0.3`.
+To release, set the version in `build.zig.zon`, push, then push an annotated tag with the release notes: `git tag -a v0.0.4 && git push origin v0.0.4`.
 CI repeats every check and publishes only the binaries it tested.
 Native macOS runs alongside without holding the release, so run it on `trunk` first: `gh workflow run ci.yml`.
 The BSD guests are not part of CI; run them first too.
