@@ -127,24 +127,46 @@ static int offline(int fd, int timeout) {
                 return 0;
             }
             sourced(k);
+            if (disconnect_requested()) {
+                stop = 1;
+                return 0;
+            }
         }
     }
 }
 
+// A forced command may answer in place of the bootstrap. Return its output
+// and status once, not a second invocation of an unknown command.
+#define NO_PROTOCOL (-3)
 static int handshake(int fd, bool resume) {
-    char last[10] = {0};
+    char banner[4096];
     bool sent = false;
     int64_t until = millis() + (resume ? 12000 : 120000);
-    for (int i = 0; i < 4096 && !stop; i++) {
+    for (size_t i = 0; !stop; i++) {
+        if (i == sizeof(banner)) {
+            // Preserve a partial marker split across two chunks.
+            if (!resume && !sent && !transfer(1, banner, i - 9, true))
+                return 0;
+            memmove(banner, banner + i - 9, 9);
+            i = 9;
+        }
         int64_t left = until - millis();
         if (left <= 0)
             return 0;
         if (!offline(fd, (int)left))
             return 0;
-        memmove(last, last + 1, 9);
-        if (read(fd, last + 9, 1) != 1)
+        ssize_t got = read(fd, banner + i, 1);
+        if (!got && !resume && !sent) {
+            if (!transfer(1, banner, i, true))
+                return 0;
+            return NO_PROTOCOL;
+        }
+        if (got != 1)
             return 0;
-        if (!resume && !sent && !memcmp(last, "ZZH1:skip\n", 10))
+        if (i < 9)
+            continue;
+        const char *last = banner + i - 9;
+        if (!resume && !memcmp(last, "ZZH1:skip\n", 10))
             return STOCK_ONLY;
         if (!memcmp(last, "ZZH1:gone\n", 10))
             return -1;
@@ -161,11 +183,22 @@ static int handshake(int fd, bool resume) {
             snprintf(term, sizeof(term), "%s",
                      (getenv("TERM") && *getenv("TERM")) ? getenv("TERM") : "xterm-256color");
             snprintf(color, sizeof(color), "%s", getenv("COLORTERM") ? getenv("COLORTERM") : "");
+            if (tcgetattr(0, &original))
+                return 0;
+            const cc_t *cc = original.c_cc;
+            struct tty_modes modes = {
+                1,          _POSIX_VDISABLE, 0,         !!(original.c_iflag & IXON),
+                cc[VERASE], cc[VINTR],       cc[VKILL], cc[VEOF],
+                cc[VSUSP]};
+#ifdef IUTF8
+            modes.utf8 = !!(original.c_iflag & IUTF8);
+#endif
             uint32_t len = strlen(command);
             struct winsize initial = size;
             uint32_t wire_len = len;
             config_order(&initial, &wire_len);
             return transfer(fd, &initial, sizeof(initial), true) &&
+                   transfer(fd, &modes, sizeof(modes), true) &&
                    transfer(fd, term, sizeof(term), true) &&
                    transfer(fd, color, sizeof(color), true) &&
                    transfer(fd, &wire_len, sizeof(wire_len), true) &&
@@ -185,7 +218,7 @@ static void geometry(void) {
 
 static int session_loop(void) {
     struct link channel = {-1, -1, 0};
-    int status = 255, input = 0;
+    int status = 255;
     bool resume = false;
     int64_t retry_until = 0, sync_until = 0;
     int backoff = 250;
@@ -200,6 +233,14 @@ static int session_loop(void) {
                 break;
             channel = (struct link){fd, fd, 0};
             int ok = handshake(fd, resume);
+            if (ok == NO_PROTOCOL) {
+                close(fd);
+                int result;
+                while (waitpid(ssh, &result, 0) < 0)
+                    if (errno != EINTR || stop)
+                        return 255;
+                return WIFEXITED(result) ? WEXITSTATUS(result) : 255;
+            }
             if (ok != 1 || nonblock(fd)) {
                 hangup(&channel);
                 if (ok == STOCK_ONLY && !stop)
@@ -211,9 +252,7 @@ static int session_loop(void) {
                     backoff *= 2;
                 continue;
             }
-            if (!resume && isatty(0)) {
-                if (tcgetattr(0, &original))
-                    break;
+            if (!resume) {
                 struct termios t = original;
                 cfmakeraw(&t);
                 if (tcsetattr(0, TCSANOW, &t))
@@ -227,7 +266,7 @@ static int session_loop(void) {
         }
         if (resized)
             geometry();
-        enum result r = pump(&channel, input, 1, -1, 500);
+        enum result r = pump(&channel, 0, 1, -1, 500);
         if (!peer_synced() && millis() >= sync_until)
             r = LOST;
         if (peer_synced()) {
@@ -240,23 +279,11 @@ static int session_loop(void) {
             normal = true;
             break;
         }
-        if (r == LOCAL_ERROR) {
+        if (disconnect_requested() || r == LOCAL_ERROR || r == LOCAL_EOF) {
             stop = 1;
             break;
         }
-        if (r == LOCAL_EOF) {
-            if (raw) {
-                stop = 1;
-                break;
-            }
-            // /dev/null with a command: canonical EOF, not a byte-stream half close.
-            char *p;
-            if (source_buf(&p)) {
-                *p = 4;
-                sourced(1);
-            }
-            input = -1;
-        } else if (r == LOST) {
+        if (r == LOST) {
             hangup(&channel);
             if (!retry_until) {
                 retry_until = millis() + 1800000;
@@ -354,11 +381,16 @@ static bool shell_config(char **argv) {
             for (size_t i = 0; i < sizeof(features) / sizeof(*features); i++)
                 if (!strncmp(line, features[i], strlen(features[i])))
                     ok = false;
-            if ((!strncmp(line, "sessiontype ", 12) && strcmp(line, "sessiontype default")) ||
+            if (!strcmp(line, "escapechar ~"))
+                enable_escapes();
+            if (!strcmp(line, "userknownhostsfile /dev/null") ||
+                !strcmp(line, "userknownhostsfile none") ||
+                (!strncmp(line, "sessiontype ", 12) && strcmp(line, "sessiontype default")) ||
                 !strcmp(line, "stdinnull yes") || !strcmp(line, "forkafterauthentication yes") ||
                 !strcmp(line, "forwardx11 yes") ||
                 (!strncmp(line, "forwardagent ", 13) && strcmp(line, "forwardagent no")) ||
-                (!strncmp(line, "escapechar ", 11) && strcmp(line, "escapechar ~")))
+                (!strncmp(line, "escapechar ", 11) && strcmp(line, "escapechar ~") &&
+                 strcmp(line, "escapechar none")))
                 ok = false;
         }
         if (ferror(f))
@@ -383,8 +415,6 @@ int main(int argc, char **argv) {
     close(rng);
     for (int i = 0; i < 16; i++)
         snprintf(session + 2 * i, 3, "%02x", id[i]);
-    if (!*command)
-        login_escapes();
     load_images();
     struct sigaction action = {.sa_handler = signal_event};
     sigaction(SIGWINCH, &action, NULL);

@@ -21,6 +21,12 @@ extern void sourced(size_t), consumed(size_t), transmitted(size_t);
 extern int received(size_t, struct winsize *), completion(void);
 extern bool ack_needed(void), peer_synced(void);
 
+// Only byte-sized values cross ABIs. A zero first byte requests PTY defaults.
+struct tty_modes {
+    uint8_t present, disabled, utf8, ixon, erase, intr, kill, eof, susp;
+};
+_Static_assert(sizeof(struct tty_modes) == 9, "unexpected tty mode padding");
+
 // The bootstrap predates framed records and uses little-endian fields.
 static inline void config_order(struct winsize *w, uint32_t *len) {
     _Static_assert(sizeof(*w) == 8, "unexpected winsize layout");

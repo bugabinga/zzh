@@ -1,4 +1,4 @@
-"""Differential SSH gate. No emulated SSH server and no session-mode fallback."""
+"""Compare stock SSH with delegated calls, refusal and live PTY recovery."""
 
 import json
 import os
@@ -238,6 +238,43 @@ def exercise(d):
     assert not (d / "home/.cache/zzh").exists(), "compatibility mode deployed a helper"
 
 
+def policies(d):
+    run = d / "run"
+    original = run.read_text()
+    run.write_text(
+        f"cd {d}/home; echo forced >> calls; head -c 6000 /dev/zero; echo greeting; exit 1\n"
+    )
+    with Session(d, "not-run") as app:
+        assert app.read(b"greeting") == bytes(6000) + b"greeting"
+        app.finish(1)
+    assert (d / "home/calls").read_bytes() == b"forced\n"
+
+    # Fail after upload, before submission. Only the stock invocation may run it.
+    for tool, status in [("gzip", 1), ("chmod", 0)]:
+        # A successful chmod without execute permission models a noexec cache.
+        stub = d / tool
+        stub.write_text(f"#!/bin/sh\nexit {status}\n")
+        stub.chmod(0o700)
+        run.write_text(original.replace("PATH=", f"PATH={d}:"))
+        with Session(d, "echo once >> calls; echo fallback") as app:
+            app.read(b"fallback")
+            app.finish()
+        stub.unlink()
+    assert (d / "home/calls").read_bytes() == b"forced\nonce\nonce\n"
+    run.write_text(original.replace("PATH=", "TMPDIR=/tmp PATH="))
+    cmd = 'test "$TMPDIR" = /tmp && test "$SSH_TTY" = "$(tty)" && stty -a; kill -9 $$'
+    with Session(d, cmd, stty=("erase", "^H", "iutf8", "-ixon")) as app:
+        modes = app.read(b"-ixon")
+        assert b"erase = ^H" in modes, modes
+        assert b" iutf8" in app.read(b"iutf8"), modes
+        app.finish(255)
+    run.write_text(original)
+    print(
+        "forced command once · failed upload · SSH_TTY · TMPDIR · tty modes · signal exit",
+        flush=True,
+    )
+
+
 def interactive(d):
     # Use the user's exact alias with no command and no zzh-specific switches.
     # Do not let a real login shell source unrelated profiles in this fixture.
@@ -336,4 +373,5 @@ if __name__ == "__main__":
     trace()
     with lab() as directory:
         exercise(directory)
+        policies(directory)
         interactive(directory)

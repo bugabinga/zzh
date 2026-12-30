@@ -125,7 +125,7 @@ static void run(int listener, int master) {
             }
         }
         if (!child && master < 0)
-            exited(WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
+            exited(WIFEXITED(status) ? WEXITSTATUS(status) : 255);
         enum result r = pump(&channel, child ? master : -1, child ? master : -1, listener, 500);
         switch (r) {
         case OK:
@@ -153,7 +153,12 @@ quit:
     drop();
 }
 
-static int owner(int listener, struct winsize *w, char *cmd, const char *term, const char *color) {
+static cc_t control(const struct tty_modes *modes, uint8_t c) {
+    return c == modes->disabled ? _POSIX_VDISABLE : c;
+}
+
+static int owner(int listener, struct winsize *w, const struct tty_modes *modes, char *cmd,
+                 const char *term, const char *color) {
     // Do not call setsid before forkpty. Cosmo opens the slave without
     // O_NOCTTY, which would give it to the owner rather than the shell.
     int master;
@@ -169,12 +174,34 @@ static int owner(int listener, struct winsize *w, char *cmd, const char *term, c
     }
     if (!child) {
         close(listener);
+        if (modes->present) {
+            struct termios t;
+            if (tcgetattr(0, &t))
+                _exit(126);
+            t.c_iflag = (t.c_iflag & ~IXON) | (modes->ixon ? IXON : 0);
+#ifdef IUTF8
+            t.c_iflag = (t.c_iflag & ~IUTF8) | (modes->utf8 ? IUTF8 : 0);
+#endif
+            t.c_cc[VERASE] = control(modes, modes->erase);
+            t.c_cc[VINTR] = control(modes, modes->intr);
+            t.c_cc[VKILL] = control(modes, modes->kill);
+            t.c_cc[VEOF] = control(modes, modes->eof);
+            t.c_cc[VSUSP] = control(modes, modes->susp);
+            if (tcsetattr(0, TCSANOW, &t))
+                _exit(126);
+        }
+        setenv("SSH_TTY", name, 1);
         const char *home = getenv("HOME"), *shell = getenv("SHELL");
         if (!home || chdir(home))
             _exit(126);
         if (!shell || !*shell)
             shell = "/bin/sh";
-        unsetenv("TMPDIR");
+        const char *tmp = getenv("ZZH_TMPDIR");
+        if (tmp)
+            setenv("TMPDIR", tmp, 1);
+        else
+            unsetenv("TMPDIR");
+        unsetenv("ZZH_TMPDIR");
         const char *mask = getenv("ZZH_UMASK");
         if (mask)
             umask(strtoul(mask, NULL, 8) & 0777);
@@ -243,10 +270,12 @@ int main(int argc, char **argv) {
         return 69;
     // Command contents never pass through the bootstrap shell.
     struct winsize w;
+    struct tty_modes modes;
     char term[128], color[64];
     uint32_t len;
-    if (!transfer(0, &w, sizeof(w), false) || !transfer(0, term, sizeof(term), false) ||
-        !transfer(0, color, sizeof(color), false) || !transfer(0, &len, sizeof(len), false))
+    if (!transfer(0, &w, sizeof(w), false) || !transfer(0, &modes, sizeof(modes), false) ||
+        !transfer(0, term, sizeof(term), false) || !transfer(0, color, sizeof(color), false) ||
+        !transfer(0, &len, sizeof(len), false))
         return 70;
     config_order(&w, &len);
     if (len > 65536 || !*term || term[127] || color[63])
@@ -260,7 +289,7 @@ int main(int argc, char **argv) {
         return 72;
     int worker = fork();
     if (!worker) {
-        int code = owner(s, &w, cmd, term, color);
+        int code = owner(s, &w, &modes, cmd, term, color);
         unlink(address.sun_path);
         return code;
     }

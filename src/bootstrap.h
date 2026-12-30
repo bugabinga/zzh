@@ -1,10 +1,11 @@
 #pragma once
 #include <stdbool.h>
 #include <stdio.h>
+#include <string.h>
 
 // Only a positive refusal *before* command submission permits a stock retry.
 #define STOCK_ONLY (-2)
-#include <string.h>
+
 extern size_t bundle(size_t, const unsigned char **, char *);
 struct payload {
     const char *request;
@@ -48,11 +49,13 @@ static inline int bootstrap(char *script, size_t capacity, const char *session, 
         "mkdir -p \"$d\" 2>/dev/null || skip; if test -L \"$d\"; then skip; fi; cd \"$d\" || skip; "
         "mode=$(stat -c %%u:%%a . 2>/dev/null || stat -f %%u:%%Lp .) || skip; "
         "test \"$mode\" = \"$(id -u):700\" || skip; test -w . || skip; "
+        "if test \"${TMPDIR+x}\"; then export ZZH_TMPDIR=\"$TMPDIR\"; else unset ZZH_TMPDIR; fi; "
         "export TMPDIR=\"$PWD\"; "
         "if test -x \"$f\"; then :; else "
-        "echo ZZH1:$request; t=incoming-$$; trap \"rm -f $t $t.gz\" EXIT; "
+        "echo ZZH1:$request; t=incoming-$$; trap \"rm -f $t $t.gz; echo ZZH1:skip\" EXIT; "
         "head -c $n >$t.gz; test $(wc -c <$t.gz) -eq $n; "
-        "gzip -dc $t.gz >$t; chmod 700 $t; mv -f $t \"$f\"; rm -f $t.gz; trap - EXIT; fi; "
+        "gzip -dc $t.gz >$t; chmod 700 $t; test -x $t; mv -f $t \"$f\"; rm -f $t.gz; trap - EXIT; "
+        "fi; "
         "set -- %s %s; "
 #ifndef ZZH_NATIVE_OWNER
         "if test $request = send; then exec /bin/sh \"$PWD/$f\" \"$@\"; fi; "

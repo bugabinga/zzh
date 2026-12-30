@@ -110,17 +110,18 @@ def until(fn, seconds=5):
 
 
 class Session:
-    def __init__(self, d, cmd, *, argv=None, env=None):
+    def __init__(self, d, cmd, *, argv=None, env=None, stty=()):
         self.argv = argv or [BIN, "-tt", "-F", d / "cfg", "lab", cmd]
         self.env = env or os.environ
-        self.d = d
-        self.cmd = cmd
+        self.stty = stty
         self.pending = b""
         self.total = 0
         self.killed = set()
 
     def __enter__(self):
         self.fd, self.tty = pty.openpty()
+        if self.stty:
+            sp.run(["stty", *self.stty], stdin=self.tty, check=True)
         self.saved = termios.tcgetattr(self.tty)
         termios.tcsetwinsize(self.tty, (36, 112))
         self.app = sp.Popen(
@@ -229,7 +230,11 @@ while left:
   n=os.write(1,data); left-=n; data=data[n:]
 os.write(1,b'DONE')"""
     start = now()
-    with Session(d, "stty raw -echo; exec python -c " + shlex.quote(code)) as app:
+    cmd = "stty raw -echo; exec python -c " + shlex.quote(code)
+    # Binary data can contain SSH's line-start ~. and ~~ escapes.
+    with Session(
+        d, None, argv=[BIN, "-e", "none", "-tt", "-F", cfg, "lab", cmd]
+    ) as app:
         assert app.read(length=2) == b"GO"
         for i in range(rounds):
             data = i.to_bytes(4) + os.urandom(4092)
@@ -336,12 +341,18 @@ os.write(1,b'DONE')"""
     assert result.returncode == 0 and result.stdout == b"not-a-tty"
     with Session(d, "echo online; read x") as app:
         app.read(b"online")
-        cfg.rename(d / "bad-config")
-        app.cut()
-        until(lambda: app.child() is None)
-        app.send(b"\x1d")
+        os.kill(app.child(), signal.SIGSTOP)
+        app.send(b"~.")
         app.finish(255)
-        (d / "bad-config").rename(cfg)
+    for escape in (b"\x1d", b"~."):
+        with Session(d, "echo online; read x") as app:
+            app.read(b"online")
+            cfg.rename(d / "bad-config")
+            app.cut()
+            until(lambda: app.child() is None)
+            app.send(escape)
+            app.finish(255)
+            (d / "bad-config").rename(cfg)
     print("non-tty pipe preserved · offline cancel · terminal restored", flush=True)
 
 

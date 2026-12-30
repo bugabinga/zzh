@@ -441,6 +441,10 @@ static int fill(HANDLE pipe, bool want_input, int timeout) {
                 return 0;
             }
             sourced(got);
+            if (disconnect_requested()) {
+                stop = 1;
+                return 0;
+            }
         } else {
             chan_harvest(&rxio);
             if (rxio.failed || !rxio.bytes)
@@ -465,7 +469,7 @@ static int handshake(HANDLE rx, HANDLE tx, bool resume) {
         chan_clear(&rxio);
         memmove(last, last + 1, 9);
         last[9] = (char)rx_byte;
-        if (!resume && !sent && !memcmp(last, "ZZH1:skip\n", 10))
+        if (!resume && !memcmp(last, "ZZH1:skip\n", 10))
             return STOCK_ONLY;
         if (!memcmp(last, "ZZH1:gone\n", 10))
             return -1;
@@ -484,7 +488,9 @@ static int handshake(HANDLE rx, HANDLE tx, bool resume) {
                      (getenv("TERM") && *getenv("TERM")) ? getenv("TERM") : "xterm-256color");
             snprintf(color, sizeof(color), "%s", getenv("COLORTERM") ? getenv("COLORTERM") : "");
             uint32_t len = (uint32_t)strlen(command);
-            return transfer(tx, &size, sizeof(size)) && transfer(tx, term, sizeof(term)) &&
+            const char defaults[9] = {0};
+            return transfer(tx, &size, sizeof(size)) && transfer(tx, defaults, sizeof(defaults)) &&
+                   transfer(tx, term, sizeof(term)) &&
                    transfer(tx, color, sizeof(color)) && transfer(tx, &len, sizeof(len)) &&
                    transfer(tx, command, len);
         }
@@ -586,7 +592,6 @@ static enum result pump(struct link *link, bool want_input, int timeout) {
         if (link->ack_at && link->ack_at > now && link->ack_at - now < timeout)
             timeout = (int)(link->ack_at - now);
     }
-    // A redirected stdin behaves like /dev/null: EOF on the first read.
     if (want_input && !console_of(con_in))
         return LOCAL_EOF;
     if (!r) {
@@ -675,7 +680,7 @@ static enum result pump(struct link *link, bool want_input, int timeout) {
 static int session_loop(void) {
     struct link channel = {NULL, NULL, 0};
     int status = 255;
-    bool resume = false, want_input = true;
+    bool resume = false;
     int64_t retry_until = 0, sync_until = 0;
     int backoff = 250;
     bool normal = false, warned = false;
@@ -698,7 +703,7 @@ static int session_loop(void) {
                     backoff *= 2;
                 continue;
             }
-            if (!resume && console_of(con_in) && !(raw = enter_raw()))
+            if (!resume && !(raw = enter_raw()))
                 break;
             sync_until = millis() + 12000;
             resume = true;
@@ -707,7 +712,7 @@ static int session_loop(void) {
         }
         if (resized())
             geometry();
-        enum result r = pump(&channel, want_input, 500);
+        enum result r = pump(&channel, true, 500);
         if (!peer_synced() && millis() >= sync_until)
             r = LOST;
         if (peer_synced()) {
@@ -720,22 +725,11 @@ static int session_loop(void) {
             normal = true;
             break;
         }
-        if (r == LOCAL_ERROR) {
+        if (disconnect_requested() || r == LOCAL_ERROR || r == LOCAL_EOF) {
             stop = 1;
             break;
         }
-        if (r == LOCAL_EOF) {
-            if (raw) {
-                stop = 1;
-                break;
-            }
-            char *p;
-            if (source_buf(&p)) {
-                *p = 4;
-                sourced(1);
-            }
-            want_input = false;
-        } else if (r == LOST) {
+        if (r == LOST) {
             hangup(&channel);
             if (!retry_until) {
                 retry_until = millis() + 1800000;
@@ -796,8 +790,7 @@ int main(int argc, char **argv) {
         return 1;
     for (int i = 0; i < 16; i++)
         snprintf(session + 2 * i, 3, "%02x", id[i]);
-    if (!*command)
-        login_escapes();
+    enable_escapes();
     load_images();
     chan_init(&rxio);
     chan_init(&txio);

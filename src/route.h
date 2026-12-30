@@ -3,7 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-extern void login_escapes(void);
+extern void enable_escapes(void);
+extern bool disconnect_requested(void);
 int stock_ssh(int argc, char **argv);
 
 // Recognize only the interactive subset we can transport. This is not a
@@ -23,6 +24,14 @@ static bool terminal_request(int argc, char **argv) {
             tty = true;
             continue;
         }
+#ifndef _WIN32
+        if (!strcmp(arg, "-enone"))
+            continue;
+        if (!strcmp(arg, "-e") && i < argc && !strcmp(argv[i], "none")) {
+            i++;
+            continue;
+        }
+#endif
         options[count++] = arg;
         for (const char *p = arg + 1; *p; ++p) {
             if (strchr("46aCkqx", *p))

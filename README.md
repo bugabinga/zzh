@@ -1,132 +1,113 @@
 # zzh
 
-An interactive SSH client that keeps a remote PTY alive when the connection drops.
-Use your existing terminal and OpenSSH configuration.
-No remote installation, privileged service, public listener or additional port.
-
-## One SSH command line
-
-`alias ssh = zzh` in Nushell or `alias ssh=zzh` in Bash selects the same executable.
-Keep the original `ssh` on PATH; do not replace it or install a symlink named `ssh`.
-
-| Invocation | Behavior |
-|---|---|
-| `ssh host` on a terminal | Reconnecting login when eligible |
-| `ssh -t host vim` | Reconnecting PTY when eligible |
-| `ssh host command`, stdin pipe, redirected stdout | Stock SSH with unchanged arguments |
-| `ssh -G`, `-V`, `-Q`, `-T`, `-N`, `-s`, `-O`, forwarding or unknown switches | Stock SSH |
-
-On POSIX, delegated operations use `execvp`, retaining the PID, streams and exit semantics.
-No wrapper-specific option is reserved.
-For interactive candidates zzh asks `ssh -G` about effective settings such as `RequestTTY`, `RemoteCommand`, forwarding and connection sharing, and defers to SSH for incompatible configurations.
-That inspection can evaluate `Match exec` an extra time.
-A preflight refusal, such as an unsafe cache directory, can require a second login; it falls back only before submitting the user command.
-After submission zzh never starts a replacement shell to retry a lost connection.
-Use `^ssh` in Nushell or `command ssh` in Bash to force stock behavior.
-
-This is command-line compatibility, not indistinguishable session behavior.
-The reconnecting path uses a helper-owned PTY, not the SSH server’s PTY.
-For login shells it recognizes line-start `~.` to disconnect and `~~` to send a literal tilde, not the full OpenSSH escape menu.
-Hosts with forced commands, unusual shell startup output or restricted environments may need plain SSH.
-
-**Alpha:** keep the same client and terminal open.
-The remote lease lasts 30 minutes from detected disconnect, not indefinitely.
-There is no session picker, crash recovery or reattachment from another machine.
+Lose the connection, not the shell.
 
 ```text
 zig build
 zig-out/bin/zzh user@host
-zig-out/bin/zzh -t -F my-config lab 'exec vim notes.txt'
 ```
 
-The first eligible login uploads a compressed helper if it is missing from the account’s private `~/.cache/zzh` directory.
-Subsequent connections reuse it, including reconnects to the same host and account.
-The default client chooses a payload on the remote host before upload.
-It sends only the selected image: a two-ISA Cosmopolitan executable (approximately 168 kB compressed) or a native FreeBSD amd64/arm64 executable (approximately 6.6 kB compressed).
-FreeBSD needs its native PTY implementation; launching an APE there was not sufficient.
-Use a native build below for other CPUs or to minimize deployment size.
+OpenSSH logs you in.
+zzh uploads a small PTY owner on the first visit and reconnects to that same process after a cut.
+No root, daemon install, new port or terminal emulator.
 
-## Requirements and failure modes
+**Alpha.** Keep this client and terminal open.
+Closing the terminal is not detach.
+A new invocation starts a new session.
 
-- Build machine tested: Linux x86-64, Zig 0.17.1 and gzip.
-  The default build also needs sh, curl, unzip, GNU coreutils and find for a pinned, SHA-256 checked Cosmocc 5.1.0 download (444 MB, cached).
-  A target-specific native owner skips that download.
-- Client: OpenSSH `ssh` and an interactive terminal.
-  Options such as `-4`, `-6`, `-C`, `-F`, `-i`, `-J`, `-l`, `-o` and `-p` can be used before the destination.
-  As with ssh, command words are joined with spaces and interpreted by the remote shell.
-  Pipes, binary streams and forwarding-only commands use the original client automatically.
-- Remote: an account allowed to execute commands, `/bin/sh`, basic Unix utilities including `stat`, `head -c` and gzip, PTYs, Unix sockets and an executable local cache directory owned by the account (mode 0700).
-  Hosts that kill all processes at logout can also kill zzh.
-  Trust the account and its home directory as you would with SSH.
-- Automatic resume uses batch authentication and strict host-key checking.
-  Save the host key first and use a key or agent that does not require interaction.
-  A fresh login may prompt; retries cannot.
-  Switching backends behind a load balancer will not move the PTY.
-- A disconnect can initially look like a frozen terminal.
-  The client requests SSH keepalives every three seconds and retries with backoff.
-  During retry authentication or backoff, press Ctrl-] alone to cancel when input buffer space is available.
-  While connected the key belongs to the application.
-  An offline cancellation cannot notify the owner: the lease still applies.
-- Up to 64 KiB of client input and 4 MiB of remote output are journaled.
-  Full journals apply backpressure rather than silently deleting output or repeating keystrokes.
-  Large backlogs replay in order; there is no predictive echo, screen skipping or datagram transport.
-  Reconnection cannot undo a remote side effect or guarantee command startup after an interrupted login.
+## Keep typing `ssh`
 
-## Target selection
+Put `zig-out/bin` on `PATH` and use `alias ssh = zzh` in Nushell or `alias ssh=zzh` in Bash.
+Keep the real `ssh` on `PATH` too.
+Never rename or symlink zzh to `ssh`.
 
-`-Dtarget` selects the local client.
-`-Dremote` selects a **single** remote CPU instead of the default automatic selection.
-`-Dremote-os` selects its OS, Linux by default.
-The remote needs no Zig compiler or installed zzh package.
-Examples built on Linux:
+| On a terminal | Who handles it? |
+|---|---|
+| `ssh host` | zzh login if eligible |
+| `ssh -t host vim notes.txt` | zzh PTY if eligible |
+| `ssh host uptime`, pipes, redirected output | OpenSSH |
+| `ssh -T`, `-N`, `-s`, `-O`, `-G`, forwarding flags, unknown options | OpenSSH |
+| `^ssh host` in Nu or `command ssh host` in Bash | Explicit bypass |
+
+On POSIX, zzh checks interactive candidates with `ssh -G` and delegates incompatible settings such as `RemoteCommand`, agent forwarding or multiplexing.
+That check can run `Match exec` twice.
+Delegation passes the original arguments to OpenSSH.
+Reconnection uses `ssh -T` and a helper-owned PTY instead of sshd’s PTY.
+Expect differences in login messages, terminal modes, session accounting and escapes.
+Forced-command accounts may reject the bootstrap instead of greeting you, or wait up to two minutes without showing a menu.
+Use the bypass there: retrying an unknown forced command could run it twice.
+
+## What survives a cut?
+
+- Same shell, running programs and terminal state.
+  The client queues 64 KiB of input and the owner queues 4 MiB of output.
+  Full queues apply backpressure, not frame skipping.
+- SSH keepalives detect a dead link.
+  Retries are silent on the terminal so they cannot corrupt a partial escape sequence.
+  Both sides give up after about 30 minutes offline.
+- Press Enter then `~.` to quit, or type `~~` at line start for a literal tilde.
+  POSIX `-e none` disables those escapes.
+  During retry, Ctrl-] alone also cancels while input space remains.
+  An offline quit cannot notify the owner; its lease still applies.
+
+Resume needs a known host key and noninteractive authentication, typically an agent.
+A password, touch prompt or changed backend can make a successful login impossible to resume.
+The server must allow background processes to survive disconnects.
+
+The remote needs a Unix shell, `sh`, `gzip`, `head -c`, `stat`, PTYs, Unix sockets and an executable, account-owned `~/.cache/zzh` (0700).
+A cache refusal may cause a second login **before** command submission.
+On a `noexec` cache this costs an upload and a second login on every visit.
+Once submitted, commands are never resubmitted to recover a connection.
+
+## Build
+
+Tested on Linux x86-64 with Zig 0.17.1 and gzip.
+`zig build` also uses sh, curl, unzip, flock, GNU coreutils and find to fetch and verify Cosmocc 5.1.0 once (444 MB).
+Only the matching helper crosses SSH: ≈168 kB for the x86-64 + ARM64 Cosmopolitan executable or ≈7 kB for native FreeBSD.
 
 ```text
+zig build test -Dremote=x86_64
 zig build -Dtarget=aarch64-linux-musl
-zig build -Dremote=riscv64
 zig build -Dremote=x86_64 -Dremote-os=freebsd
-zig build -Dtarget=aarch64-macos -Dremote=aarch64 -Dremote-os=macos
-zig build -Dtarget=x86_64-windows-gnu
 ```
 
-| Platform | Client | Remote owner | Evidence |
-|---|---|---|---|
-| Linux x86-64 | yes | APE or static ELF | Native SSH, interactive apps, repeated disconnects, impaired TCP |
-| Linux ARM64 | yes | APE or static ELF | QEMU user-mode client and owner; APE via ARM64 loader |
-| Other Linux targets below | yes | static ELF | QEMU user-mode SSH and PTY recovery |
-| FreeBSD | cross-linked | native | Default Linux client → FreeBSD 15.2 amd64 KVM guest: native helper selected, same PTY and PID after SSH kill, clean exit; ARM64 linked only |
-| macOS, NetBSD, OpenBSD | cross-linked | cross-linked | x86-64 and ARM64 builds only |
-| Windows | cross-linked | no native owner | x86-64 and ARM64 builds; not runtime certified |
+`-Dtarget` selects the local client.
+`-Dremote` embeds **one** native CPU instead of automatic selection, skipping Cosmocc entirely.
+`-Dremote-os` defaults to Linux.
+Use the first command for a fast, offline Linux x86-64 development loop.
+Run `zig build` again to install the multi-platform client.
 
-Linux static builds tested with `qa/platforms.py`: `x86_64`, `x86`, `arm`, `armeb`, `aarch64`, `aarch64_be`, `riscv32`, `riscv64`, `powerpc`, `powerpc64`, `powerpc64le`, `mips`, `mipsel`, `mips64`, `mips64el`, `s390x`, `loongarch64`, `hexagon`.
-QEMU tests run both zzh endpoints against a Linux host kernel, host shell and real host OpenSSH, not 18 physical machines or distribution installs.
-The ARM64 APE test substitutes the loader, not the helper.
-Do not infer native boot support for every OS from APE headers.
-In particular the APE loader on Apple Silicon can require a local C compiler; prefer the native macOS owner.
-On Windows delegation uses a child process rather than POSIX `exec`.
-The experimental enhanced path uses Windows OpenSSH and a VT console, does not inspect effective config, and delegates explicit `-o` to SSH.
-A Wine fixture checked initial protocol exchange, not ConPTY, native authentication or a complete interactive session.
-
-## Verification
-
-Run as an ordinary user on Linux with Python, OpenSSH client/server, executable temporary space and the dependencies for each gate.
-The SSH fixtures use disposable keys, a pinned host key and a private home.
-
-| Command | Gate |
+| Platform | Evidence |
 |---|---|
-| `zig build compat` | Real Bash and Nushell aliases, `strace` of delegation, stock SSH comparisons, forwarding, multiplexing and same-PID shell after a cut |
-| `zig build live` | Codec bounds, installed client, cold/warm deployment, resize, exact bytes, interrupted SSH, nested sessions, exit and cleanup |
-| `zig build live-arm` | Same production gate using QEMU ARM64 and the default fat helper |
-| `zig build hangup` | 60 native Linux terminal closure and signal cases with a loopback TCP sshd |
-| `zig build impaired` | 40 ms delay and 1% loss per direction via an isolated KVM netem router; requires socat, QEMU, TAP, namespaces and installed kernel modules |
-| `zig build bench` | Byte-checked PTY comparisons with ssh and ssh -C; five-trial medians including setup |
-| `python -B qa/platforms.py --cross` | Static Linux pairs plus mixed-endian trials and desktop cross-links; requires corresponding QEMU user binaries |
-| `zig build test` | Production live gate plus the separate cross-ISA Ghostty experiment and clean loopback trials |
+| Linux x86-64 | Native client and owner, real OpenSSH |
+| Other Linux CPUs | [ABI matrix](qa/platforms.py): QEMU user-mode clients and owners, host kernel, shell and SSH |
+| FreeBSD | Linux → FreeBSD 15.2 amd64 KVM guest, automatic native owner, same PID and PTY after a cut; ARM64 owner and both clients linked only |
+| macOS, NetBSD, OpenBSD | x86-64 and ARM64 cross-links only; Apple Silicon’s APE loader may need a compiler |
+| Windows | Experimental x86-64 and ARM64 client builds, no Windows owner or native runtime certification |
 
-For a FreeBSD runtime check, run `qa/freebsd-guest.sh up` on Linux with KVM, QEMU, genisoimage, Python and pexpect.
-It downloads the official FreeBSD amd64 image (≈636 MiB) and starts a private guest with loopback-only SSH forwarding.
-Run `python -B qa/freebsd-drive.py zig-out/bin/zzh WORK_DIR` with the printed work directory.
-The test requires a native FreeBSD ELF, a replacement SSH process, an unchanged shell PID, PTY and cache entry, and no remaining owner or socket.
-Always run `qa/freebsd-guest.sh down` for cleanup.
+Windows needs a VT console and system OpenSSH.
+It delegates explicit `-o` but does not check effective configuration; use stock SSH for configured forwarding or remote commands.
 
-Set `ZZH_CUTS` to change the number of forced disconnects in the live test.
-See [design](DESIGN.md), [interactive workloads](qa/workloads/README.md) and [the Ghostty research fixture](PROOF.md).
+## Change it
+
+Start with [the delivery invariant](DESIGN.md).
+Run tests as an ordinary Linux user with Python 3.11+, executable temporary space and OpenSSH client and server on `PATH`.
+`zig build test` also needs Bash, Nushell and strace.
+The tests supply disposable keys, host configuration and home directories.
+
+| Command | What it proves |
+|---|---|
+| `zig build test` | Wire validation + codec bounds + `live` + `compat` |
+| `zig build live` | Cold/warm upload, resize, SSH kills, exact replay, nested sessions, terminal restoration; set `ZZH_CUTS` for more cuts |
+| `zig build compat` | Real Bash and Nushell aliases, `strace`, stock SSH comparisons, forwarding, multiplexing and recovery |
+| `zig build hangup` | 60 terminal closure and signal cases over loopback TCP |
+| `zig build bench` | Five-trial medians with byte checks and OpenSSH counters |
+| `zig build live-arm` | Default ARM64 payload via `qemu-aarch64` and the APE loader |
+| `python -B qa/platforms.py --cross` | Static Linux pairs, mixed endianness and desktop links; needs QEMU user binaries |
+| `zig build impaired` | 40 ms delay and 1% loss each way via a private KVM router; needs Python 3.12+, TAP, namespaces, iproute2, socat, cpio and an installed kernel with netem modules |
+| `zig build freebsd` | Cold boot, login, SSH kill, same shell, cleanup; needs KVM, QEMU, genisoimage, xz, loopback port 2222 and ≈3 GiB free in `/tmp` (636 MiB download) |
+
+For hands-on testing on x86-64 Arch, run `qa/workloads.sh setup` on the test host.
+Run the script through `zzh -t` with `vim`, `htop` or `doom`, then `qa/workloads.sh clean`.
+Vim and htop follow the local pacman database and require its readable keyring.
+The soundless Doom engine and Freedoom data use pinned hashes.

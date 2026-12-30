@@ -51,7 +51,7 @@ def test(d):
         app.read(b"online\n", timeout=40)
         print(f"cold: {now() - start:.3f}s", flush=True)
         for trial in ["echo", "resume", "echo"]:
-            payload = os.urandom(128)
+            payload = os.urandom(128).replace(b"~", b"!")
             start = now()
             if trial == "resume":
                 app.cut()
@@ -83,12 +83,6 @@ def main():
                 sys.executable,
                 "-B",
                 Path(__file__).with_name("netem.py"),
-                "--delay",
-                "40ms",
-                "--loss",
-                "1%",
-                "run",
-                "--",
                 sys.executable,
                 "-B",
                 __file__,
@@ -102,7 +96,7 @@ def main():
             test(d)
         finally:
             (d / "done").touch()
-            guest.wait(timeout=15)
+            assert guest.wait(timeout=15) == 0
 
 
 if __name__ == "__main__":

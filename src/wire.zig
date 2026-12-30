@@ -62,21 +62,24 @@ export fn set_size(value: *const Window) void {
     resize = size.rows != 0;
 }
 
-// A login shell recognizes SSH's line-start ~. and ~~ across arbitrary
+// An interactive PTY recognizes SSH's line-start ~. and ~~ across arbitrary
 // read boundaries. Keep a pending tilde outside the committed journal.
-var login = false;
+var escapes = false;
 var line_start = true;
 var tilde = false;
 var keys: [block]u8 = undefined;
-export fn login_escapes() void {
-    login = true;
+export fn enable_escapes() void {
+    escapes = true;
+}
+export fn disconnect_requested() bool {
+    return closing;
 }
 
 // C borrows these slices for exactly one read/write. Completion is reported
 // separately because even a writable PTY can accept just one byte.
 export fn source_buf(p: *[*]u8) usize {
     const space = journal - (next - base);
-    if (!owner and login) {
+    if (!owner and escapes) {
         p.* = &keys;
         return @intCast(@min(space - @as(u64, @intFromBool(tilde)), block));
     }
@@ -89,7 +92,7 @@ fn key(c: u8) void {
     next += 1;
 }
 export fn sourced(n: usize) void {
-    if (owner or !login) {
+    if (owner or !escapes) {
         next += n;
         return;
     }
@@ -133,47 +136,46 @@ export fn received(n: usize, window: *Window) c_int {
     const kind = std.enums.fromInt(Kind, incoming[0]) orelse return -1;
     if ((kind == .sync) == synced or ack < base or ack > next) return -1;
     if (synced and ack > sent) return -1;
-    switch (kind) {
-        .resize, .finished, .stop => if (!owner) return -1,
-        .exit => if (owner) return -1,
-        else => {},
-    }
-    if (kind == .finished and (!final_sent or ack != next)) return -1;
-    base = ack;
     const data = incoming[header..want];
-    have = 0;
-    want = header;
+    // Validate the entire record before committing a persistent receipt.
     switch (kind) {
         .sync => {
+            if (data.len != 0) return -1;
             sent = ack;
             synced = true;
         },
-        .ack => {},
+        .ack => if (data.len != 0) return -1,
         .bytes => {
             if (data.len == 0) return -1;
             ready = data;
-            return 0;
         },
         .compressed => {
             if (owner) return -1;
-            const decoded_len = codec.decode(&decoded, data) orelse return -1;
-            ready = decoded[0..decoded_len];
-            return 0;
+            const len = codec.decode(&decoded, data) orelse return -1;
+            ready = decoded[0..len];
         },
         .resize => {
-            if (data.len != 8) return -1;
-            inline for (@typeInfo(Window).@"struct".field_names, 0..) |field, i| @field(window, field) = mem.readInt(u16, data[i * 2 ..][0..2], .big);
-            return 1;
+            if (!owner or data.len != 8) return -1;
+            inline for (@typeInfo(Window).@"struct".field_names, 0..) |field, i| {
+                @field(window, field) = mem.readInt(u16, data[i * 2 ..][0..2], .big);
+            }
         },
         .exit => {
-            if (data.len != 1) return -1;
+            if (owner or data.len != 1) return -1;
             status = data[0];
             finished = true;
-            return 0;
         },
-        .finished, .stop => return if (data.len == 0) 2 else -1,
+        .finished => if (!owner or data.len != 0 or !final_sent or ack != next) return -1,
+        .stop => if (!owner or data.len != 0) return -1,
     }
-    return if (data.len == 0) 0 else -1;
+    base = ack;
+    have = 0;
+    want = header;
+    return switch (kind) {
+        .resize => 1,
+        .finished, .stop => 2,
+        else => 0,
+    };
 }
 
 fn frame(kind: Kind, len: usize) void {
@@ -237,4 +239,20 @@ export fn completion() c_int {
     if (finished) return status;
     if (closing) return 255;
     return -1;
+}
+
+test "malformed sync cannot retire journal bytes before the next attachment" {
+    const testing = std.testing;
+    var window: Window = undefined;
+    next = 1;
+    defer next = 0;
+    reconnect();
+    // A sync cannot carry data, even if its receipt falls inside the journal.
+    incoming[0..12].* = .{ 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 'x' };
+    try testing.expectEqual(-1, received(12, &window));
+    reconnect();
+    incoming[2] = 0;
+    incoming[10] = 0;
+    try testing.expectEqual(0, received(header, &window));
+    try testing.expectEqual(0, base);
 }
