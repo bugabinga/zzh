@@ -23,10 +23,11 @@ macOS and the BSDs promise a stable interface only through their own libc, so th
 Windows keeps [its console and overlapped pipe code](src/win32.c) in C until it can be tested on a native console.
 
 Every client carries the same set of native helpers, built from one source tree.
+OpenBSD builds [opt out of branch-target enforcement](src/openbsd.zig), because Zig emits no landing pads.
 Shells inherit the limits, umask and signals that stock SSH would give them; `compat` compares the two.
 Separate gzip streams let the client send one image directly without extracting an archive.
 The build rejects a combined compressed payload of 2 MB or more.
-In a Zig 0.17.1 build the 26 helpers totalled 238,231 bytes compressed.
+In a Zig 0.17.1 build the 26 helpers totalled 238,232 bytes compressed.
 The first upload to Linux x86-64 was 7,993 bytes before SSH overhead.
 
 ## Start once, attach many times
@@ -102,10 +103,12 @@ The [platform matrix](qa/platforms.py) checks that each linked client contains t
   Each checks both the uploaded helper and the guest-native client, killing SSH and checking PID, PTY, resize and exit status.
   Allow ≈600 MiB download and 3 GiB temporary space per guest, QEMU, genisoimage, xz, loopback ports 2222/2223 and EDK2 firmware for ARM64.
 - NetBSD 10.2 and OpenBSD 8.0 on amd64: manual KVM checks of both roles.
+  No OpenBSD check has run on a CPU that enforces branch targets.
   OpenBSD needs the `dd` upload path because its `head` lacks `-c`.
   Neither BSD was run on ARM64.
 - A Windows x86-64 client ran under Wine with a stand-in transport, not Windows OpenSSH.
-  Native Windows console recovery and macOS recovery are experimental.
+  Native Windows console recovery is experimental.
+- macOS 15 on Intel and Apple Silicon: both roles recover on GitHub's native runners over loopback TCP.
 
 `zig build clients` writes all 28 clients to `zig-out/platforms`.
 [CI](.github/workflows/ci.yml) builds them on Linux and runs the Linux replay matrix on pushes and pull requests.

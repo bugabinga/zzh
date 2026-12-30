@@ -66,7 +66,7 @@ jobs:
         run: |
           export ZZH_BIN="$PWD/clients/${{ matrix.client }}"
           chmod +x "$ZZH_BIN"
-          python3 -ESB qa/live.py --recovery
+          python3 -ESB qa/live.py
       - name: Check Windows OpenSSH delegation only
         if: runner.os == 'Windows'
         run: |

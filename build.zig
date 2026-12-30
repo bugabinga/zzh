@@ -9,10 +9,11 @@ pub fn build(b: *std.Build) void {
     for (targets, &images) |entry, *image| {
         const os, const arch, _ = entry;
         const gzip = b.addSystemCommand(&.{ "gzip", "-nc9" });
-        gzip.addArtifactArg2(program(b, "owner", remote(b, os, arch)), .{});
+        gzip.addFileArg2(finished(b, program(b, "owner", remote(b, os, arch))), .{});
         image.* = gzip.captureStdOut(.{});
     }
-    b.installArtifact(nativeClient(b, target, images));
+    const name = if (target.result.os.tag == .windows) "zzh.exe" else "zzh";
+    b.getInstallStep().dependOn(&b.addInstallBinFile(nativeClient(b, target, images), name).step);
     const fast = b.step("fast", "Routing, codec and deterministic replay without SSH");
     const test_step = b.step("test", "fast + live + compat");
     test_step.dependOn(fast);
@@ -63,16 +64,24 @@ fn program(b: *std.Build, name: []const u8, target: std.Build.ResolvedTarget) *s
     return exe;
 }
 
-fn nativeClient(b: *std.Build, target: std.Build.ResolvedTarget, images: Bundle) *std.Build.Step.Compile {
+fn finished(b: *std.Build, exe: *std.Build.Step.Compile) std.Build.LazyPath {
+    if (exe.root_module.resolved_target.?.result.os.tag != .openbsd) return exe.getEmittedBin();
+    const mark = b.addRunArtifact(b.addExecutable(.{ .name = "openbsd", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/openbsd.zig"),
+        .target = b.graph.host,
+    }) }));
+    mark.addArtifactArg2(exe, .{});
+    return mark.addOutputFileArg2(exe.name, .{});
+}
+
+fn nativeClient(b: *std.Build, target: std.Build.ResolvedTarget, images: Bundle) std.Build.LazyPath {
     const exe = program(b, "client", target);
-    exe.name = "zzh";
-    exe.out_filename = if (target.result.os.tag == .windows) "zzh.exe" else "zzh";
     for (images, 0..) |image, i| exe.root_module.addAnonymousImport(b.fmt("owner{d}.gz", .{i}), .{ .root_source_file = image });
     if (target.result.os.tag == .windows) {
         exe.root_module.addCSourceFile(.{ .file = b.path("src/win32.c"), .flags = &.{ "-Wall", "-Wextra", "-Werror" } });
         exe.root_module.linkSystemLibrary("bcrypt", .{});
     }
-    return exe;
+    return finished(b, exe);
 }
 
 fn remote(b: *std.Build, os: std.Target.Os.Tag, arch: std.Target.Cpu.Arch) std.Build.ResolvedTarget {
@@ -115,7 +124,7 @@ fn platforms(b: *std.Build, images: Bundle) void {
             const guest = installed(b, "freebsd");
             guest.addArg(@tagName(arch));
             guest.addFileArg2(images[i], .{});
-            guest.addArtifactArg2(exe, .{});
+            guest.addFileArg2(exe, .{});
             b.step(if (arch == .aarch64) "freebsd-arm" else "freebsd", "Recover both SSH roles in a FreeBSD VM (≈600 MiB download)").dependOn(&guest.step);
         }
     }
@@ -125,13 +134,13 @@ fn platforms(b: *std.Build, images: Bundle) void {
     b.step("platforms", "Compare client payloads and exercise Linux pairs under QEMU").dependOn(&run.step);
 }
 
-fn addPlatform(b: *std.Build, clients: *std.Build.Step, run: *std.Build.Step.Run, images: Bundle, target: std.Build.ResolvedTarget) *std.Build.Step.Compile {
+fn addPlatform(b: *std.Build, clients: *std.Build.Step, run: *std.Build.Step.Run, images: Bundle, target: std.Build.ResolvedTarget) std.Build.LazyPath {
     const os = target.result.os.tag;
     const name = b.fmt("{s}-{s}", .{ @tagName(target.result.cpu.arch), @tagName(os) });
     const exe = nativeClient(b, target, images);
-    clients.dependOn(&b.addInstallFile(exe.getEmittedBin(), b.fmt("platforms/{s}{s}", .{ name, if (os == .windows) ".exe" else "" })).step);
+    clients.dependOn(&b.addInstallFile(exe, b.fmt("platforms/{s}{s}", .{ name, if (os == .windows) ".exe" else "" })).step);
     run.addArg(name);
-    run.addArtifactArg2(exe, .{});
+    run.addFileArg2(exe, .{});
     return exe;
 }
 

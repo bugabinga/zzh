@@ -7,6 +7,7 @@ import select
 import shlex
 import shutil
 import signal
+import socket
 import subprocess as sp
 import sys
 import tempfile
@@ -71,8 +72,28 @@ exec env -i HOME={home} SHELL=/bin/sh USER="$(id -un)" PATH=/usr/bin:/bin LANG=C
                 )
             )
         # ProxyCommand gives each connection a private sshd over stdio. No port.
+        # macOS audits every login by peer address, so it needs loopback TCP.
+        sshd = shutil.which("sshd")
+        proxy = f"{sshd} -i -f {d}/server"
+        server = None
+        if sys.platform == "darwin":
+            with socket.create_server(("127.0.0.1", 0)) as free:
+                port = free.getsockname()[1]
+            address = f"-oListenAddress=127.0.0.1:{port}"
+            server = sp.Popen(
+                [sshd, "-D", "-f", d / "server", "-oPidFile=none", address]
+            )
+            proxy = f"nc 127.0.0.1 {port}"
+            until(
+                lambda: (
+                    sp.run(
+                        ["nc", "-z", *proxy.split()[1:]], check=False, stderr=sp.DEVNULL
+                    ).returncode
+                    == 0
+                )
+            )
         (d / "cfg").write_text(f"""Host lab
- ProxyCommand {shutil.which("sshd")} -i -f {d}/server
+ ProxyCommand {proxy}
  UserKnownHostsFile {d}/known
  GlobalKnownHostsFile none
  IdentityFile {d}/id
@@ -94,6 +115,9 @@ exec env -i HOME={home} SHELL=/bin/sh USER="$(id -un)" PATH=/usr/bin:/bin LANG=C
             yield d
         finally:
             BIN = saved
+            if server:
+                server.terminate()
+                server.wait()
             # Never signal unrelated sessions, even if a test failed.
             for path in Path("/proc").glob("[0-9]*/cmdline"):
                 try:
@@ -157,7 +181,10 @@ class Session:
     def finish(self, code=0):
         actual = self.app.wait(timeout=8)
         assert actual == code, (actual, self.app.stderr.read(1024))
-        assert self.saved == termios.tcgetattr(self.tty), "local termios not restored"
+        restored = termios.tcgetattr(self.tty)
+        if sys.platform == "darwin":
+            restored[3] &= ~0x20000000  # PENDIN: set for anyone leaving raw mode
+        assert self.saved == restored, "local termios not restored"
 
     def child(self, pid=None):
         pid = pid or self.app.pid
@@ -180,14 +207,8 @@ class Session:
     def freeze(self):
         pid = self.child()
         os.kill(pid, signal.SIGSTOP)
-        until(
-            lambda: (
-                Path(f"/proc/{pid}/stat")
-                .read_text()
-                .rsplit(") ", 1)[1]
-                .startswith("T ")
-            )
-        )
+        state = ["ps", "-o", "stat=", "-p", str(pid)]
+        until(lambda: sp.check_output(state).startswith(b"T"))
         return pid
 
     def send(self, data):
