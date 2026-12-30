@@ -251,7 +251,7 @@ while left:
   n=os.write(1,data); left-=n; data=data[n:]
 os.write(1,b'DONE')"""
     start = now()
-    cmd = "stty raw -echo; exec python -c " + shlex.quote(code)
+    cmd = "stty raw -echo; exec python3 -c " + shlex.quote(code)
     # Binary data can contain SSH's line-start ~. and ~~ escapes.
     with Session(
         d, None, argv=[BIN, "-e", "none", "-tt", "-F", cfg, "lab", cmd]
@@ -316,7 +316,7 @@ assert open('release').readline() == 'exit\n'
 print('bye')
 raise SystemExit(5)"""
         with Session(
-            d, "stty raw -echo; exec python -c " + shlex.quote(blocked)
+            d, "stty raw -echo; exec python3 -c " + shlex.quote(blocked)
         ) as app:
             app.read(b"hungry")
             app.send(b"x" * 60000)
@@ -345,7 +345,7 @@ with open('release') as control:
  assert signal.sigtimedwait(hup, 10) is not None
  assert control.readline() == 'save\n'
 open('recover','x').close()"""
-        with Session(d, "exec python -c " + shlex.quote(editor)) as app:
+        with Session(d, "exec python3 -c " + shlex.quote(editor)) as app:
             app.read(b"editing")
             app.app.terminate()
             app.finish(255)

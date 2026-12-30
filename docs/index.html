@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>zzh · Keep your SSH shell when Wi-Fi drops</title>
+<meta name="description" content="Run zzh user@host to reconnect to the same remote shell after a network outage. Uses OpenSSH. No root or extra port.">
+<link rel="stylesheet" href="nugu.css">
+<style>
+  body { max-width: 66rem; margin: auto; padding: 0 5vw; background:var(--nugu-content-backdrop); color:var(--nugu-content-normal); font: 1.15rem/1.5 system-ui,sans-serif }
+  header,footer { display:flex; align-items:center; justify-content:space-between; padding:1.2rem 0; font:1rem monospace }
+  header { border-bottom:2px solid }
+  strong { font:bold 2rem monospace; letter-spacing:-.08em }
+  a { color:inherit; text-underline-offset:.2em }
+  a:hover,strong,span { color:var(--nugu-content-accent) }
+  h1 { font-size:clamp(1.95rem,9.5vw,5.9rem); line-height:1; letter-spacing:-.065em; margin:.8em 0 .45em }
+  section { display:grid; grid-template-columns: 2fr 3fr; align-items:center; gap:4%; padding-bottom:3rem }
+  p { margin:0 0 1em }
+  code,pre { font:1em/1.6 monospace }
+  code { overflow-wrap:anywhere }
+  section a { font-weight:700; color:var(--nugu-content-accent) }
+  img { width:100%; height:auto }
+  article { border-top:2px solid; padding:2rem 0 1rem; max-width:45rem }
+  h2 { font-size:1.6rem; letter-spacing:-.04em; margin:0 0 1rem }
+  pre { background:var(--nugu-ui-backdrop); padding:1em; white-space:pre-wrap; overflow-wrap:anywhere }
+  footer { border-top:2px solid }
+  @media(max-width:48rem){section{display:block;padding-bottom:1.6rem} body{font-size:1rem} img{margin-top:1.5rem} pre{font-size:.875rem}}
+</style>
+</head>
+<body>
+<header><strong>zzh</strong><a href="https://github.com/bugabinga/zzh">Source on GitHub</a></header>
+<main>
+<h1>Lose the connection.<br><span>Keep the shell.</span></h1>
+<section aria-label="How zzh reconnects">
+  <div>
+    <p>Run <code>zzh user@host</code> and open Vim.
+    If Wi-Fi drops, zzh reconnects you to the same editor with your unsaved changes.</p>
+    <a href="https://github.com/bugabinga/zzh/releases/download/v0.0.0/zzh-0.0.0-linux-x86_64.tar.gz">Download the Linux x86-64 client</a><br>v0.0.0 · prerelease · tar.gz
+  </div>
+  <img src="connection.svg" width="640" height="192" alt="A new SSH connection after a Wi-Fi outage reaches the same remote shell, PID 1545.">
+</section>
+<article>
+  <h2>Check that your shell survived</h2>
+  <p>Pick a Linux server where OpenSSH can log in without a prompt.
+  On your computer, extract the archive and run:</p>
+  <pre>./zzh user@host</pre>
+  <p>Agent forwarding and connection sharing put you back on plain SSH without recovery.
+  To disable both for this login:</p>
+  <pre>./zzh -a -oControlPath=none user@host</pre>
+  <p>In Bash or Zsh on the server, run <code>echo $$</code>, turn Wi-Fi off for a minute, then turn it back on.
+  Run <code>echo $$</code> again.
+  The process ID should be the same.</p>
+  <p>zzh uses your OpenSSH client to upload a small helper on first login.
+  The helper keeps the remote terminal open and buffers output without root, a new port or a preinstalled service.</p>
+  <h2>Keep this window open</h2>
+  <p>zzh retries silently.
+  After about 30 minutes offline the helper closes the remote terminal, so you may lose unsaved work.
+  While offline, zzh queues what you type, so don’t retype a command just because the screen stopped moving.
+  If you close the terminal, you can’t reattach.</p>
+  <p><a href="https://github.com/bugabinga/zzh/blob/trunk/DESIGN.md#keep-typing-ssh">Shell aliases, exceptions and recovery limits</a></p>
+</article>
+</main>
+<footer>Oliver Jan Krylow <a href="https://github.com/bugabinga/zzh/blob/trunk/LICENSE">MIT license</a></footer>
+</body>
+</html>
