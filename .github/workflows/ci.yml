@@ -48,13 +48,11 @@ jobs:
       matrix:
         include:
           - {os: ubuntu-24.04-arm, client: aarch64-linux}
-          - {os: macos-15, client: aarch64-macos}
-          - {os: macos-15-intel, client: x86_64-macos}
           - {os: windows-2025, client: x86_64-windows.exe}
           - {os: windows-11-arm, client: aarch64-windows.exe}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
-    steps:
+    steps: &native
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -73,6 +71,19 @@ jobs:
         run: |
           $config = & './clients/${{ matrix.client }}' -G -p 2222 example.invalid
           if ($LASTEXITCODE -ne 0 -or $config -notcontains 'port 2222') { throw 'SSH delegation failed' }
+  # Mac runners can queue for hours. They check every release but never hold it.
+  macos:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: macos-15, client: aarch64-macos}
+          - {os: macos-15-intel, client: x86_64-macos}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps: *native
   # Pushing an annotated version tag publishes the binaries tested above.
   # Its message becomes the release notes.
   release:
