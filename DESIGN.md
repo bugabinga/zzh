@@ -184,6 +184,6 @@ No helper download or remote compiler is needed.
 
 Builds share `zig-out/bin`; use `-p` for a separate prefix or rerun `zig build` to restore the default client.
 
-To release, set the version in `build.zig.zon`, push, then push an annotated tag with the release notes: `git tag -a v0.0.2 && git push origin v0.0.2`.
+To release, set the version in `build.zig.zon`, push, then push an annotated tag with the release notes: `git tag -a v0.0.3 && git push origin v0.0.3`.
 CI repeats every check, including native macOS, and publishes only the binaries it tested.
 The BSD guests are not part of CI; run them first.

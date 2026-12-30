@@ -54,7 +54,8 @@ pub fn report(comptime text: [:0]const u8, quiet: bool) void {
 pub fn stock(_: []Arg) u8 {
     return @truncate(@as(c_uint, @bitCast(c.stock_ssh())));
 }
-pub fn config(_: []const Arg, _: Arg) ?routing.Config {
+pub fn config(_: []const Arg, host: Arg) ?routing.Config {
+    if (std.mem.cutScalar(u8, std.mem.span(host), '@')) |login| if (routing.shellless(login[0])) return null;
     return .{ .tty = true, .escapes = true };
 }
 pub fn setup(id: *[16]u8) u8 {

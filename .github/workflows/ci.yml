@@ -98,5 +98,5 @@ jobs:
         run: |
           python3 -ESB qa/release.py "${GITHUB_REF_NAME#v}" clients "$(dirname "$(realpath "$(mise which zig)")")/lib" dist
           gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha |
-            xargs -I{} gh api "repos/$GITHUB_REPOSITORY/git/tags/{}" --jq .message >notes
+            xargs -I{} gh api "repos/$GITHUB_REPOSITORY/git/tags/{}" --jq .message | sed '/^-----BEGIN .*SIGNATURE-----$/,$d' >notes
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "zzh ${GITHUB_REF_NAME#v}" --notes-file notes dist/*

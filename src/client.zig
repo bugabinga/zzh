@@ -95,51 +95,49 @@ fn handshake(resuming: bool, helper: *?*const bundle.Image) Reply {
 const Failure = enum { unreachable_host, interrupted, denied };
 var printed: [65536]u8 = undefined;
 
-// Why ssh could not resume. Unknown reasons count as unreachable.
+// Why ssh could not resume. Only a known network failure may retry freely.
 fn failure() Failure {
     const text = os.diagnostics(&printed);
     // Order matters: a dead jump host also reports the target as closed.
     inline for (.{
         .{ Failure.denied, .{ "Permission denied", "Too many authentication failures", "verification failed", "Not allowed at this time" } },
-        .{ Failure.unreachable_host, .{ "connect to host", "resolve hostname", "connect failed", "kex_exchange_identification" } },
-        .{ Failure.interrupted, .{ "closed by", "reset by" } },
+        .{ Failure.unreachable_host, .{ "connect to host", "resolve hostname", "connect failed", "timed out", "kex_exchange_identification" } },
     }) |row| inline for (row[1]) |phrase|
         if (std.mem.find(u8, text, phrase) != null) return row[0];
-    return .unreachable_host;
+    return .interrupted;
 }
 
 const Retry = struct {
     deadline: i64 = 0,
     delay: i32 = 250,
-    refusals: u8 = 0,
-    refused_at: i64 = 0,
+    refused_at: ?i64 = null,
 
     // Banning tools commonly block an address for 3 to 5 refusals in 10 minutes.
     // Attempts that never reach the server are free; refusals get two at most.
     // A closed connection may be either, say sshd restarting behind a forwarder.
     fn wait(self: *Retry, reason: Failure) void {
         const window = 600_000;
-        if (reason != .unreachable_host) {
-            const now = os.millis();
-            if (now - self.refused_at > window) self.refusals = 0;
-            self.refused_at = now;
-            self.refusals += 1;
-            const first = self.refusals == 1;
-            const pause: i64 = switch (reason) {
-                .unreachable_host => unreachable,
-                .interrupted => if (first) 0 else 60_000,
-                .denied => if (first) 60_000 else window,
-            };
-            while (!os.stopped()) {
-                const left = now + pause - os.millis();
-                if (left <= 0) break;
-                _ = os.wait(null, @intCast(left));
-            }
-            if (pause != 0) return;
+        const now = os.millis();
+        const first = if (self.refused_at) |at| now - at > window else true;
+        if (reason != .unreachable_host) self.refused_at = now;
+        switch (reason) {
+            .denied => return self.pause(if (first) 60_000 else window),
+            .interrupted => if (!first) return self.pause(60_000),
+            .unreachable_host => {},
         }
-        _ = os.wait(null, 250);
+        self.pause(250);
         _ = os.wait(null, self.delay - 250); // a keypress ends this early
         self.delay = @min(8000, self.delay * 2);
+    }
+
+    // Typing cannot shorten this. Cancelling and the overall deadline can.
+    fn pause(self: *const Retry, ms: i64) void {
+        const until = @min(os.millis() + ms, self.deadline);
+        while (!os.stopped()) {
+            const left = until - os.millis();
+            if (left <= 0) return;
+            _ = os.wait(null, @intCast(left));
+        }
     }
 };
 
@@ -153,7 +151,8 @@ fn connected() Event {
         const now = os.millis();
         if (!peer.synced and now >= deadline) return .lost;
         // Typing into silence: act before ssh's keepalives notice, up to 12 s.
-        if (peer.heard or peer.base == peer.transmitted_end) quiet = now;
+        // Output the local terminal has not taken blocks receipts behind it.
+        if (peer.heard or peer.base == peer.transmitted_end or peer.sinkBuf().len != 0) quiet = now;
         peer.heard = false;
         if (peer.synced and now - quiet >= silence_ms and suspected != peer.base) {
             suspected = peer.base;
@@ -187,10 +186,8 @@ fn session(id: *const [16]u8) ?u8 {
         if (reply != .ready or !os.nonblock()) {
             os.hangup();
             attached = false;
-            if (reply == .refused) {
-                if (!resuming and !os.stopped()) return null;
-                helper = null; // the cache changed: check everything again
-            }
+            if (reply == .refused and !resuming and !os.stopped()) return null;
+            helper = null; // whatever failed, let the next attempt check everything
             if (reply == .gone or !resuming) break;
             retry.wait(failure());
             continue;

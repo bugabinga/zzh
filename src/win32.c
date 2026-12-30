@@ -52,7 +52,7 @@ static UINT in_cp, out_cp;
 static bool in_saved, out_saved, cp_saved;
 static bool raw;
 static HANDLE proc, thread;
-static HANDLE errors; // what a reconnecting ssh printed
+static HANDLE errors; // file holding what a reconnecting ssh printed
 static const char prog[] = "zzh";
 static void say(const char *text) { fprintf(stderr, "%s: %s\n", prog, text); }
 static struct link channel;
@@ -215,15 +215,28 @@ bool os_spawn(const char *exe, char *line, bool resume) {
     HANDLE err = NULL, quiet = INVALID_HANDLE_VALUE;
     SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
     // Never splice diagnostic text into an interrupted VT sequence. Keep it to
-    // learn why a reconnect failed.
+    // learn why a reconnect failed. A file cannot fill up and stall ssh.
     if (errors)
         CloseHandle(errors);
     errors = NULL;
-    if (resume && !CreatePipe(&errors, &quiet, &sa, 65536))
-        errors = NULL, quiet = INVALID_HANDLE_VALUE;
-    HANDLE source = quiet != INVALID_HANDLE_VALUE
-                        ? quiet
-                        : (con_err && con_err != INVALID_HANDLE_VALUE ? con_err : NULL);
+    char dir[MAX_PATH], path[MAX_PATH];
+    if (resume && GetTempPathA(sizeof dir, dir) && GetTempFileNameA(dir, "zzh", 0, path)) {
+        HANDLE file = CreateFileA(path, GENERIC_READ | GENERIC_WRITE | DELETE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &sa,
+                                  CREATE_ALWAYS,
+                                  FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+        if (file != INVALID_HANDLE_VALUE)
+            errors = file;
+        else
+            DeleteFileA(path);
+    }
+    if (resume && !errors)
+        quiet = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                            OPEN_EXISTING, 0, NULL);
+    HANDLE source = errors                         ? errors
+                    : quiet != INVALID_HANDLE_VALUE ? quiet
+                    : con_err != INVALID_HANDLE_VALUE ? con_err
+                                                      : NULL;
     if (!source)
         source = quiet = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
                                      OPEN_EXISTING, 0, NULL);
@@ -282,9 +295,11 @@ bool os_spawn(const char *exe, char *line, bool resume) {
 }
 
 size_t os_errors(char *buf, size_t n) {
-    DWORD ready = 0, got = 0;
-    if (errors && PeekNamedPipe(errors, NULL, 0, NULL, &ready, NULL) && ready)
-        ReadFile(errors, buf, ready < n ? ready : (DWORD)n, &got, NULL);
+    DWORD got = 0, wrote;
+    if (errors && SetFilePointer(errors, 0, NULL, FILE_BEGIN) == 0)
+        ReadFile(errors, buf, (DWORD)n, &got, NULL);
+    if (got && !console_of(con_err))
+        WriteFile(con_err, buf, got, &wrote, NULL);
     return got;
 }
 
@@ -369,6 +384,8 @@ int os_wait(unsigned char *byte, int timeout) {
                 stop = 1;
                 return 0;
             }
+            if (!byte)
+                return 0;
         } else {
             chan_harvest(&rxio);
         }

@@ -5,6 +5,8 @@ import re
 import shutil
 import signal
 import subprocess as sp
+import termios
+import time
 from pathlib import Path
 
 from live import BIN, Session, lab, until
@@ -150,8 +152,10 @@ def policies(d):
     run.write_text(original.replace("PATH=", f"PATH={d}:"))
     with Session(d, "echo once >> repaired; echo READY; read x; echo back:$x") as app:
         app.read(b"READY")
-        # Reconnects skip these checks, unless the cached helper vanished.
+        # Reconnects skip these checks, until the cached helper stops working.
         cached.unlink()
+        cached.write_text("#!/nonexistent\n")
+        cached.chmod(0o700)
         app.cut()
         app.send(b"yes\r")
         app.read(b"back:yes")
@@ -164,6 +168,42 @@ def policies(d):
         "forced command once · failed upload · SSH_TTY · TMPDIR · tty modes · signal exit",
         flush=True,
     )
+
+
+def patience(d):
+    # Typed keys, a paused terminal or an ssh without explanations must not
+    # turn into needless logins: servers ban addresses for those.
+    cfg = d / "cfg"
+    original = cfg.read_text()
+    proxy = original.split("ProxyCommand ")[1].splitlines()[0]
+    (d / "counted").write_text(f"echo >>{d}/attempts\nexec {proxy}\n")
+    counted = original.replace(proxy, f"/bin/sh {d}/counted")
+    cfg.write_text(counted + " LogLevel QUIET\n")
+    with Session(d, "echo online; read x") as app:
+        app.read(b"online")
+        (d / "id").rename(d / "locked")
+        app.cut()
+        for _ in range(30):
+            time.sleep(0.1)
+            app.send(b"k")
+        app.send(b"\r~.")
+        app.finish(255)
+        (d / "locked").rename(d / "id")
+    assert (d / "attempts").read_text() == "\n" * 3, "login, then two refusals"
+    (d / "attempts").unlink()
+    cfg.write_text(counted)
+    reply = "while :; do head -c 1 >/dev/null; echo hi; done"
+    with Session(d, f"stty raw -echo; echo online; {reply}") as app:
+        app.read(b"online")
+        termios.tcflow(app.tty, termios.TCOOFF)
+        app.send(b"1")
+        time.sleep(1)
+        app.send(b"2")  # its receipt waits behind output nobody takes
+        time.sleep(4)
+        termios.tcflow(app.tty, termios.TCOON)
+    assert (d / "attempts").read_text() == "\n", "paused output is not a dead link"
+    cfg.write_text(original)
+    print("no needless logins while typing or paused", flush=True)
 
 
 def interactive(d):
@@ -234,3 +274,5 @@ if __name__ == "__main__":
         inheritance(directory)
         policies(directory)
         interactive(directory)
+    with lab() as directory:
+        patience(directory)

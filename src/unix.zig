@@ -154,6 +154,7 @@ pub fn connect(route: *const routing.Route, script: routing.Arg, resuming: bool)
     if (!io.ok(sys.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &pair))) return false;
     // Never splice diagnostic text into an interrupted VT sequence. Keep it to
     // learn why a reconnect failed; a full pipe drops text, never stalls ssh.
+    io.close(&errors);
     var log: [2]i32 = .{ -1, -1 };
     if (resuming and io.ok(sys.pipe(&log))) for (log) |fd| io.nonblock(fd) catch {};
     ssh = io.fork() catch -1;
@@ -168,7 +169,6 @@ pub fn connect(route: *const routing.Route, script: routing.Arg, resuming: bool)
     }
     io.close(&pair[1]);
     io.close(&log[1]);
-    io.close(&errors);
     errors = log[0];
     channel = pair[0];
     if (ssh < 0) io.close(&channel);
@@ -240,7 +240,7 @@ pub fn diagnostics(buf: []u8) []const u8 {
         if (got == 0) break;
         used += got;
     }
-    if (!isatty(2)) io.writeAll(2, buf[0..used]) catch {};
+    if (!isatty(2)) _ = send(2, buf[0..used]);
     return buf[0..used];
 }
 pub fn exitStatus() u8 {

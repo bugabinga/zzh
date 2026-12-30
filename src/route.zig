@@ -106,6 +106,11 @@ pub fn parse(args: []const Arg, storage: *[65536]u8) ?Route {
     return .{ .host = host, .command = text.buffered(), .options = options, .count = count };
 }
 
+// Git services offer no shell and refuse our bootstrap.
+pub fn shellless(user: []const u8) bool {
+    return among(user, &.{ "git", "aur" });
+}
+
 // Effective settings from `ssh -G`, not the user's ssh_config syntax.
 pub const Config = struct {
     tty: bool = false,
@@ -123,8 +128,7 @@ pub const Config = struct {
                 if (!config.escapes and !mem.eql(u8, value, "none")) return null;
             }
             if (among(key, &.{ "remotecommand", "localcommand", "controlpath", "localforward", "remoteforward", "dynamicforward" }) or
-                // Git services offer no shell and refuse our bootstrap.
-                (mem.eql(u8, key, "user") and among(value, &.{ "git", "aur" })) or
+                (mem.eql(u8, key, "user") and shellless(value)) or
                 (mem.eql(u8, key, "sessiontype") and !mem.eql(u8, value, "default")) or
                 (mem.eql(u8, key, "forwardagent") and !mem.eql(u8, value, "no")) or
                 (mem.eql(u8, key, "userknownhostsfile") and among(value, &.{ "/dev/null", "none" })) or
