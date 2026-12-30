@@ -127,6 +127,9 @@ VALUES = {
     "VersionAddendum": ["none", "hello there"],
     "WarnWeakCrypto": [*FLAG, "no-pq-kex"],
     "XAuthLocation": ["/usr/bin/xauth"],
+    # Vendor patches: Debian, Apple.
+    "GSSAPIKexAlgorithms": ["gss-group14-sha256-"],
+    "UseKeychain": FLAG,
     "AddKeysToAgent": [*FLAG, "ask", "1h"],
     **dict.fromkeys(
         [
@@ -141,6 +144,9 @@ VALUES = {
             "VisualHostKey",
             "HashKnownHosts",
             "TCPKeepAlive",
+            "GSSAPIKeyExchange",
+            "GSSAPIRenewalForcesRekey",
+            "GSSAPITrustDns",
             "CanonicalizeFallbackLocal",
             "CheckHostIP",
             "ClearAllForwardings",
@@ -312,9 +318,16 @@ def main(count, seed):
         os.environ["HOME"] = str(d)
         # A new ssh may bring settings that a reconnect breaks. Decide each one.
         known = {name.lower() for name in VALUES} | {"host"}
-        new = {key for key, _ in meaning(["-F", "none", "target"])} - known
+        new = {key.lower() for key, _ in meaning(["-F", "none", "target"])} - known
         if new:
             sys.exit(f"ssh knows settings this test does not: {', '.join(sorted(new))}")
+        # Versions and vendors differ. Do not waste cases on what this ssh rejects.
+        for name in [*VALUES]:
+            if (
+                meaning(["-F", "none", "-o", f"{name}={VALUES[name][-1]}", "target"])
+                is None
+            ):
+                del VALUES[name]
         seen = Counter()
         for i in range(count):
             lines, args = generate(random.Random(f"{seed}-{i}"))
@@ -324,7 +337,9 @@ def main(count, seed):
                 config = "\n".join(lines)
                 sys.exit(f"seed {seed}-{i}: {result}\nssh {args}\n{config}")
             seen[result] += 1
-    print(f"{count} configs, {seen.pop('reconnects')} reconnect. Plain ssh because of:")
+    print(
+        f"{len(VALUES)} settings of this ssh, {count} configs, {seen.pop('reconnects')} reconnect. Plain ssh because of:"
+    )
     print("  " + ", ".join(f"{key[7:]} {n}" for key, n in seen.most_common()))
 
 
