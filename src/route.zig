@@ -9,6 +9,8 @@ const testing = std.testing;
 pub const Arg = [*:0]const u8;
 pub const max_options = 100;
 pub const transport_args = max_options + 16;
+// Why the last parse left the login to ssh. Empty: nothing the user would miss.
+pub var because: []const u8 = "";
 
 fn eq(arg: Arg, text: []const u8) bool {
     return mem.eql(u8, mem.span(arg), text);
@@ -26,14 +28,15 @@ pub const Route = struct {
     count: usize,
 
     // OpenSSH uses the first value per setting: transport requirements precede
-    // user options; noninteractive pinned retries are forced only on resume.
-    pub fn transport(self: *const Route, out: *[transport_args]?Arg, exe: Arg, script: Arg, resuming: bool) usize {
+    // user options. A silent retry must not prompt or trust a new host key.
+    pub fn transport(self: *const Route, out: *[transport_args]?Arg, exe: Arg, script: Arg, silent: bool) usize {
         var n: usize = 0;
-        emit(out, &n, &.{ exe, "-T", "-e", "none", "-oRemoteCommand=none" });
+        // A terminal session, so that ssh hides the rhythm of typing.
+        emit(out, &n, &.{ exe, "-tt", "-e", "none", "-oRemoteCommand=none" });
         // Windows OpenSSH rejects multiplexing options.
         if (!windows) emit(out, &n, &.{ "-oControlPath=none", "-oControlMaster=no" });
         emit(out, &n, &.{ "-oServerAliveInterval=3", "-oServerAliveCountMax=3" });
-        if (resuming) emit(out, &n, &.{
+        if (silent) emit(out, &n, &.{
             "-oBatchMode=yes", "-oConnectTimeout=5", "-oStrictHostKeyChecking=yes",
         });
         emit(out, &n, self.options[0..self.count]);
@@ -78,7 +81,10 @@ pub fn parse(args: []const Arg, storage: *[65536]u8) ?Route {
         while (arg[p] != 0) : (p += 1) {
             const c = arg[p];
             if (mem.indexOfScalar(u8, "46aCkqx", c) != null) continue;
-            if (mem.indexOfScalar(u8, "BbcFIiJlmopP", c) == null) return null;
+            if (mem.indexOfScalar(u8, "BbcDFIiJLlmopP", c) == null) {
+                if (mem.indexOfScalar(u8, "AKMRSXYevw", c) != null) because = mem.span(arg);
+                return null;
+            }
             var value: Arg = arg + p + 1;
             if (value[0] == 0) {
                 if (i == args.len) return null;
@@ -106,11 +112,6 @@ pub fn parse(args: []const Arg, storage: *[65536]u8) ?Route {
     return .{ .host = host, .command = text.buffered(), .options = options, .count = count };
 }
 
-// Git services offer no shell and refuse our bootstrap.
-pub fn shellless(user: []const u8) bool {
-    return among(user, &.{ "git", "aur" });
-}
-
 // Effective settings from `ssh -G`, not the user's ssh_config syntax.
 pub const Config = struct {
     tty: bool = false,
@@ -121,22 +122,24 @@ pub const Config = struct {
         var config: Config = .{};
         var lines = mem.tokenizeScalar(u8, text, '\n');
         while (lines.next()) |line| {
+            because = line;
             const key, const value = mem.cutScalar(u8, line, ' ') orelse return null;
             if (mem.eql(u8, key, "requesttty")) config.tty = among(value, &.{ "auto", "true", "force", "yes" });
             if (mem.eql(u8, key, "escapechar")) {
                 config.escapes = mem.eql(u8, value, "~");
                 if (!config.escapes and !mem.eql(u8, value, "none")) return null;
             }
-            if (among(key, &.{ "remotecommand", "localcommand", "controlpath", "localforward", "remoteforward", "dynamicforward" }) or
-                (mem.eql(u8, key, "user") and shellless(value)) or
+            if (among(key, &.{ "remotecommand", "localcommand", "remoteforward" }) or
                 (mem.eql(u8, key, "sessiontype") and !mem.eql(u8, value, "default")) or
                 (mem.eql(u8, key, "forwardagent") and !mem.eql(u8, value, "no")) or
                 (mem.eql(u8, key, "channeltimeout") and !mem.eql(u8, value, "none")) or // an idle logout we would undo
+                (mem.eql(u8, key, "updatehostkeys") and mem.eql(u8, value, "ask")) or // it would ask in mid-session
                 (mem.eql(u8, key, "tunnel") and !among(value, &.{ "no", "false" })) or
                 (mem.eql(u8, key, "userknownhostsfile") and among(value, &.{ "/dev/null", "none" })) or
                 (mem.eql(u8, value, "yes") and among(key, &.{ "stdinnull", "forkafterauthentication", "forwardx11", "gssapidelegatecredentials" })))
                 return null;
         }
+        because = "";
         return config;
     }
 };
@@ -151,7 +154,7 @@ fn seq(rest: *[]const ?Arg, want: []const []const u8) !void {
 }
 
 fn head(rest: *[]const ?Arg, resuming: bool) !void {
-    try seq(rest, &.{ "ssh", "-T", "-e", "none", "-oRemoteCommand=none" });
+    try seq(rest, &.{ "ssh", "-tt", "-e", "none", "-oRemoteCommand=none" });
     if (!windows) try seq(rest, &.{ "-oControlPath=none", "-oControlMaster=no" });
     try seq(rest, &.{ "-oServerAliveInterval=3", "-oServerAliveCountMax=3" });
     if (resuming) try seq(rest, &.{ "-oBatchMode=yes", "-oConnectTimeout=5", "-oStrictHostKeyChecking=yes" });
@@ -174,7 +177,7 @@ test "delegation, quoting, option and command boundaries" {
         &.{ "host", "echo" }, &.{ "-tt", "host", "-N" }, &.{ "-F", "-", "host" },
         &.{"-p"},             &.{"--"},                  &.{""},
     }) |args| try testing.expect(parse(args, &storage) == null);
-    for ("AGKLMNOQRSTVWXYfgnsvw") |c| {
+    for ("AGKMNOQRSTVWXYfgnsvw") |c| {
         const opt: [2:0]u8 = .{ '-', c };
         try testing.expect(parse(&.{ &opt, "host" }, &storage) == null);
     }
@@ -244,8 +247,12 @@ test "config opts in only on an effective tty and owned escapes" {
         \\controlmaster false
         \\port 22
         \\tunnel false
+        \\updatehostkeys true
         \\channeltimeout none
-        \\user gitta
+        \\user git
+        \\controlpath /tmp/mux
+        \\localforward 8080 localhost:80
+        \\dynamicforward 1080
         \\
     ;
     try testing.expectEqual(Config{ .tty = true, .escapes = true }, Config.parse(accepted));
@@ -260,14 +267,9 @@ test "config opts in only on an effective tty and owned escapes" {
         "requesttty", // no value
         "requesttty\tauto",
         "escapechar ^]",
-        "user git",
-        "user aur",
         "remotecommand echo hi",
         "localcommand x",
-        "controlpath /tmp/mux",
-        "localforward 8080 localhost:80",
         "remoteforward 8080 localhost:80",
-        "dynamicforward 1080",
         "sessiontype subprocess",
         "forwardagent yes",
         "userknownhostsfile /dev/null",
@@ -277,6 +279,7 @@ test "config opts in only on an effective tty and owned escapes" {
         "forwardx11 yes",
         "gssapidelegatecredentials yes",
         "tunnel point-to-point",
+        "updatehostkeys ask",
         "channeltimeout session=5m",
     }) |line| try testing.expectEqual(null, Config.parse(accepted ++ line ++ "\n"));
 }

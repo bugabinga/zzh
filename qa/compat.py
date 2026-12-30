@@ -28,7 +28,7 @@ exit 37
         ["-V"],
         ["-G", "lab"],
         ["-s", "lab", "sftp"],
-        ["-L", "1234:host:80", "lab"],
+        ["-R", "1234:host:80", "lab"],
         ["-S", "a b", "-O", "exit", "lab"],
         ["-Z", "lab"],
         ["lab", "printf", "'%s'", "'a b $c; !'"],
@@ -76,7 +76,7 @@ def configured(d):
     dump = sp.check_output(["ssh", "-G", "-F", d / "cfg", "lab"], stderr=sp.DEVNULL)
     names = range((65536 + 200 - len(dump)) // len("sendenv V0000\n"))
     huge = "SendEnv=" + " ".join(f"V{i:04}" for i in names)
-    for option in ["ForwardAgent=yes", "EscapeChar=^]", f"ControlPath={d}/mux", huge]:
+    for option in ["ForwardAgent=yes", "EscapeChar=^]", "RemoteForward=1 h:1", huge]:
         argv = [BIN, "-F", d / "cfg", "-tt", "-o", option, "lab", "echo delegated"]
         with Session(d, None, argv=argv) as app:
             app.read(b"delegated")
@@ -183,10 +183,12 @@ def patience(d):
         app.read(b"online")
         (d / "id").rename(d / "locked")
         app.cut()
-        for _ in range(30):
-            time.sleep(0.1)
-            app.send(b"k")
-        app.send(b"\r~.")
+        try:
+            for _ in range(30):
+                time.sleep(0.1)
+                app.send(b"k")
+        except OSError:
+            pass  # it has ended
         app.finish(255)
         (d / "locked").rename(d / "id")
     assert (d / "attempts").read_text() == "\n" * 3, "login, then two refusals"

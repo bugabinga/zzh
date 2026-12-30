@@ -5,6 +5,7 @@ const io = @import("io.zig");
 const routing = @import("route.zig");
 const wire = @import("wire.zig");
 const posix = std.posix;
+const linux = @import("builtin").os.tag == .linux;
 const sys = io.sys;
 const mem = std.mem;
 pub const std_options = io.options;
@@ -18,7 +19,7 @@ var stop: bool = false;
 var resized: bool = false;
 var ssh: i32 = -1;
 var channel: i32 = -1;
-var errors: i32 = -1; // what a reconnecting ssh printed
+var errors: i32 = -1; // what ssh prints
 var original: ?posix.termios = null;
 var raw_mode = false;
 var inherited_pipe: ?posix.Sigaction = null;
@@ -50,15 +51,16 @@ pub fn getenv(key: []const u8) ?[]const u8 {
     return environ.getPosix(key);
 }
 
-pub fn report(comptime text: []const u8, quiet: bool) void {
-    if (!quiet or !isatty(2)) io.writeAll(2, "zzh: " ++ text ++ "\n") catch {};
+pub fn report(text: [:0]const u8, where: enum { always, terminal, log }) void {
+    if (where != .always and isatty(2) != (where == .terminal)) return;
+    for ([_][]const u8{ if (text[0] == '\r') "" else "zzh: ", text, "\n" }) |part| io.writeAll(2, part) catch {};
 }
 
 // The delegated path must not reinterpret even one SSH option. A shell alias
 // is expanded before exec; PATH lookup here cannot re-expand it.
 pub fn stock(args: []routing.Arg) u8 {
     if (args.len == 0 or mem.eql(u8, mem.span(args[0]), "ssh")) {
-        report("keep the original ssh executable on PATH; use a shell alias, not a symlink named ssh", false);
+        report("keep the original ssh executable on PATH; use a shell alias, not a symlink named ssh", .always);
         return 126;
     }
     restorePipe();
@@ -86,7 +88,7 @@ fn exec(args: [*:null]const ?[*:0]const u8) u8 {
             },
         }
     }
-    if (status == 127) report("ssh: not found on PATH", false) else report("ssh: cannot execute", false);
+    if (status == 127) report("ssh: not found on PATH", .always) else report("ssh: cannot execute", .always);
     return status;
 }
 
@@ -148,22 +150,24 @@ pub fn setup(id: *[16]u8) u8 {
     return 0;
 }
 
-pub fn connect(route: *const routing.Route, script: routing.Arg, resuming: bool) bool {
+pub fn connect(route: *const routing.Route, script: routing.Arg, silent: bool) bool {
     var args: [routing.transport_args]?routing.Arg = undefined;
-    _ = route.transport(&args, "ssh", script, resuming);
+    _ = route.transport(&args, "ssh", script, silent);
     var pair: [2]i32 = undefined;
     if (!io.ok(sys.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &pair))) return false;
-    // Never splice diagnostic text into an interrupted VT sequence. Keep it to
-    // learn why a reconnect failed; a full pipe drops text, never stalls ssh.
+    // Text from ssh reaches the terminal only while no program owns the screen.
+    // A full pipe drops text, never stalls ssh.
     io.close(&errors);
     var log: [2]i32 = .{ -1, -1 };
-    if (resuming and io.ok(sys.pipe(&log))) for (log) |fd| io.nonblock(fd) catch {};
+    if (io.ok(sys.pipe(&log))) for (log) |fd| io.nonblock(fd) catch {};
     ssh = io.fork() catch -1;
     if (ssh == 0) {
         for (0..2) |fd| redirect(pair[1], @intCast(fd));
         for (&pair) |*fd| io.close(fd);
-        if (log[1] >= 0) redirect(log[1], 2) else if (resuming) discard(2);
+        if (log[1] >= 0) redirect(log[1], 2) else if (raw_mode) discard(2);
         for (&log) |*fd| io.close(fd);
+        // Should zzh be killed, ssh must not linger. Elsewhere the owner notices.
+        if (linux) _ = sys.prctl(@backingInt(posix.PR.SET_PDEATHSIG), @backingInt(posix.SIG.TERM), 0, 0, 0);
         io.signal(.HUP, posix.SIG.IGN); // Keep the channel open to deliver stop on terminal loss.
         restorePipe();
         io.exit(exec(@ptrCast(&args)));
@@ -176,10 +180,23 @@ pub fn connect(route: *const routing.Route, script: routing.Arg, resuming: bool)
     return ssh > 0;
 }
 
+// Pass on what ssh says, unless a program owns the screen.
+fn relay() void {
+    if (raw_mode and isatty(2)) return;
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const got = io.check(sys.read(errors, &buf, buf.len)) catch |err|
+            if (err == error.Interrupted) continue else return;
+        if (got == 0) return io.close(&errors);
+        if (!send(2, buf[0..got])) return;
+    }
+}
+
 pub fn hangup() void {
     io.close(&channel);
     if (ssh <= 0) return;
     defer ssh = -1;
+    defer if (!raw_mode) relay();
     _ = sys.kill(ssh, .TERM);
     for (0..20) |_| {
         if (io.reap(ssh, false) catch null != null) return;
@@ -199,13 +216,16 @@ pub fn wait(byte: ?*u8, timeout: i32) ?usize {
         var fds = [_]posix.pollfd{
             .{ .fd = if (byte != null) channel else -1, .events = posix.POLL.IN, .revents = 0 },
             .{ .fd = if (raw_mode and buf.len != 0) 0 else -1, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = if (raw_mode) -1 else errors, .events = posix.POLL.IN, .revents = 0 },
         };
         const left = end - millis();
         if (left <= 0) return null;
         const n = io.poll(&fds, @intCast(left)) catch |err|
             if (err == error.Interrupted) continue else return null;
         if (n == 0) return null;
+        if (fds[2].revents != 0) relay();
         if (fds[0].revents != 0) return io.check(sys.read(channel, @ptrCast(byte.?), 1)) catch null;
+        if (fds[1].revents == 0) continue;
         const got = io.check(sys.read(0, buf.ptr, buf.len)) catch |err|
             if (io.retry(err)) continue else 0;
         if (got == 0 or (got == 1 and buf[0] == 29)) return cancel();
@@ -261,6 +281,7 @@ pub fn diagnostics(buf: []u8) []const u8 {
 }
 pub fn exitStatus() u8 {
     io.close(&channel);
+    defer relay();
     while (true) return (io.reap(ssh, true) catch |err|
         if (err == error.Interrupted and !stopped()) continue else null) orelse 255;
 }
@@ -293,6 +314,12 @@ pub fn raw() bool {
     return raw_mode;
 }
 
+// Give the terminal back, to ssh's questions or to the user.
+pub fn cooked() void {
+    if (raw_mode) while (posix.errno(sys.tcsetattr(0, .NOW, &original.?)) == .INTR) {};
+    raw_mode = false;
+}
+
 pub fn geometry() ?wire.Window {
     @atomicStore(bool, &resized, false, .monotonic);
     var size: wire.Window = undefined;
@@ -305,7 +332,7 @@ pub fn pump(active: bool, timeout: i32) io.Event {
 }
 
 pub fn finish(drain: bool) void {
-    if (raw_mode) while (posix.errno(sys.tcsetattr(0, .NOW, &original.?)) == .INTR) {};
+    cooked();
     // Let OpenSSH flush the exit acknowledgement before reaping it.
     if (drain) {
         _ = sys.shutdown(channel, posix.SHUT.WR);

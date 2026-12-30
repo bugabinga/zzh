@@ -73,8 +73,10 @@ fn indexed(marker: []const u8, prefix: []const u8) ?*const Image {
 // A reconnect skips every check the first login already made.
 pub fn script(buf: []u8, id: []const u8, resuming: bool, known: ?*const Image, offer: bool) ![:0]const u8 {
     var out = std.Io.Writer.fixed(buf);
+    // Our bytes must pass the ssh server's terminal untouched.
+    try out.writeAll("exec sh -c 'if test -t 0 && ! stty raw -echo; then echo ZZH1:skip; exit; fi; ");
     if (known) |image| {
-        try out.print("exec sh -c 'cd \"$HOME/.cache/zzh\" && f=h-{x:0>16} && test -x $f || {{ echo ZZH1:skip; exit; }}; ", .{image.version()});
+        try out.print("cd \"$HOME/.cache/zzh\" && f=h-{x:0>16} && test -x $f || {{ echo ZZH1:skip; exit; }}; ", .{image.version()});
     } else try prepare(&out);
     // Name abandoned sessions and let the client pick one. Its owner decides
     // whether we get it; if not, carry on with a new shell.
@@ -86,7 +88,7 @@ pub fn script(buf: []u8, id: []const u8, resuming: bool, known: ?*const Image, o
 
 // A warm start needs no extra round trip.
 fn prepare(out: *std.Io.Writer) !void {
-    try out.writeAll("exec sh -c 'set -eu; skip() { echo ZZH1:skip; exit 0; }; " ++
+    try out.writeAll("set -eu; skip() { echo ZZH1:skip; exit 0; }; " ++
         "os=$(uname -s) || skip; case $os in " ++
         "Linux) set -- $(od -An -N20 -tu1 /bin/sh 2>/dev/null); test $# = 20 || skip; abi=$5:$6:${19}:${20};; " ++
         "NetBSD) abi=$os:$(uname -p);; *) abi=$os:$(uname -m);; esac; case $abi in ");

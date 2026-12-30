@@ -9,6 +9,9 @@ const block = 16384;
 const header = 11;
 // How long both sides keep an interrupted session: a laptop closed overnight.
 pub const patience_ms = 24 * 60 * 60 * 1000;
+// A client says something at least this often. Without a word for four times as
+// long the owner counts it as gone: a dead laptop sends no goodbye.
+pub const heartbeat_ms = 5000;
 const Kind = enum(u8) { sync = 1, bytes, ack, resize, exit, finished, stop, compressed };
 pub const Window = extern struct {
     rows: u16,
@@ -90,6 +93,7 @@ pub fn Wire(comptime role: Role) type {
         heard: bool = false, // set by any received byte, cleared by the caller
         greeting: bool = true,
         ack_at: i64 = 0,
+        spoke_at: i64 = 0,
         resize: bool = false,
         finished: bool = false,
         final_sent: bool = false,
@@ -278,10 +282,13 @@ pub fn Wire(comptime role: Role) type {
         // idle connection without delaying the caller's own earlier deadline.
         pub fn pollTransmit(self: *Self, now: i64, timeout: *i32) []const u8 {
             if (self.ack_at == 0 and self.ackNeeded()) self.ack_at = now + 15;
+            const beat = !owner and now - self.spoke_at >= heartbeat_ms;
             const buf = self.transmitBuf(self.ack_at != 0 and now >= self.ack_at);
+            if (beat and self.synced and buf.len == 0 and !self.final_sent) self.frame(.ack, 0);
+            if (self.pending.len != 0) self.spoke_at = now;
             if (!self.ackNeeded()) self.ack_at = 0;
             if (self.ack_at > now and self.ack_at - now < timeout.*) timeout.* = @intCast(self.ack_at - now);
-            return buf;
+            return self.pending;
         }
         pub fn transmitted(self: *Self, n: usize) void {
             self.pending = self.pending[n..];
@@ -380,6 +387,20 @@ test "a delayed receipt bounds sleep, but cannot outlive its attachment" {
     const p = w.pollTransmit(118, &timeout);
     try std.testing.expectEqual(header, p.len);
     try std.testing.expectEqual(@backingInt(Kind.ack), p[0]);
+}
+
+test "an idle client keeps saying it is there, an idle owner does not" {
+    inline for (.{ Role.client, Role.owner }) |role| {
+        const buffers = try std.testing.allocator.create(Wire(role).Buffers);
+        defer std.testing.allocator.destroy(buffers);
+        var w: Wire(role) = .{ .buffers = buffers, .greeting = false, .synced = true, .spoke_at = 1000 };
+        var timeout: i32 = 500;
+        try std.testing.expectEqual(0, w.pollTransmit(1000 + heartbeat_ms - 1, &timeout).len);
+        const beat = w.pollTransmit(1000 + heartbeat_ms, &timeout).len;
+        try std.testing.expectEqual(if (role == .client) header else 0, beat);
+        w.transmitted(beat);
+        try std.testing.expectEqual(0, w.pollTransmit(1000 + heartbeat_ms + 1, &timeout).len);
+    }
 }
 
 test "startup is byte aligned and big endian, with bounded command and environment" {

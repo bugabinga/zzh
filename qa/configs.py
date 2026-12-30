@@ -24,8 +24,8 @@ UNSAFE = {
     "forwardagent": lambda v: v != "no",
     "sessiontype": lambda v: v != "default",
     "channeltimeout": lambda v: v != "none",
+    "updatehostkeys": lambda v: v == "ask",
     "tunnel": lambda v: v not in ("no", "false"),
-    "user": lambda v: v in ("git", "aur"),
     "escapechar": lambda v: v not in ("~", "none"),
     "requesttty": lambda v: v in ("no", "false"),
     "userknownhostsfile": lambda v: v in ("/dev/null", "none"),
@@ -39,14 +39,7 @@ UNSAFE = {
         lambda v: v == "yes",
     ),
     **dict.fromkeys(
-        [
-            "remotecommand",
-            "localcommand",
-            "controlpath",
-            "localforward",
-            "remoteforward",
-            "dynamicforward",
-        ],
+        ["remotecommand", "localcommand", "remoteforward"],
         lambda v: v != "none",
     ),
 }
@@ -202,6 +195,8 @@ def generate(r):
                 ["-enone"],
                 ["-e", "^B"],
                 ["-L", "1:h:1"],
+                ["-D", "1080"],
+                ["-R", "1080"],
                 ["-T"],
                 ["-v"],
                 ["-N"],
@@ -236,7 +231,7 @@ def reason(args, settings):
     if at is None:
         return "no host"
     # Not worth telling "-A" from "-A -a", or "-e ^B" from "-e none -e ^B".
-    if switches := {"-A", "-L", "-N", "-T", "-v", "^B"} & {*args[:at]}:
+    if switches := {"-A", "-R", "-N", "-T", "-v", "^B"} & {*args[:at]}:
         return min(switches)
     command = args[at + 1 :]
     if command and (command[0].startswith("-") or not {"-t", "-tt"} & {*args[:at]}):
@@ -273,10 +268,6 @@ def verdict(d, tty, lines, args):
         return "took over a login that ssh rejects"
     if why := reason(args, wanted):
         return f"took over despite {why}"
-    # ssh asks about new host keys only on its own terminal.
-    wanted = [
-        (k, "false" if (k, v) == ("updatehostkeys", "ask") else v) for k, v in wanted
-    ]
     keep = [[p for p in side if p[0] not in PINNED] for side in (wanted, got)]
     if keep[0] != keep[1]:
         return f"changed {set(keep[0]) ^ set(keep[1])}"

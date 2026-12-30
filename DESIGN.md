@@ -1,7 +1,7 @@
 # How zzh keeps a shell alive
 
 ```text
-terminal ↔ zzh ↔ ssh -T ↔ owner ↔ PTY ↔ shell
+terminal ↔ zzh ↔ ssh -tt ↔ owner ↔ PTY ↔ shell
                   ↑ replace only this connection
 ```
 
@@ -24,6 +24,7 @@ Windows keeps [its console and overlapped pipe code](src/win32.c) in C until it 
 
 Every client carries the same set of native helpers, built from one source tree.
 OpenBSD builds [opt out of branch-target enforcement](src/openbsd.zig), because Zig emits no landing pads.
+ssh runs a terminal session (`-tt`) so that it hides the rhythm of typing; the bootstrap sets that terminal to raw, and the owner gives the shell another one.
 Shells inherit the limits, umask and signals that stock SSH would give them; `compat` compares the two.
 Separate gzip streams let the client send one image directly without extracting an archive.
 The build rejects a combined compressed payload of 2 MB or more.
@@ -149,8 +150,6 @@ Ordinary remote commands, pipes, redirected output, forwarding switches and unkn
 On POSIX, zzh asks `ssh -G` about interactive candidates and defers to OpenSSH for settings such as agent forwarding, connection sharing or `RemoteCommand`.
 This can evaluate `Match exec` twice.
 
-Logins as `git` or `aur` go straight to OpenSSH, because those services have no shell.
-The Windows client only recognizes `git@host` and `aur@host`.
 Without a shell, a server may refuse the script, hide its greeting or wait up to two minutes without showing a menu.
 What differs from ssh, and why, is listed for users under [known limitations](README.md#known-limitations).
 Update that list with every change to [routing](src/route.zig).
@@ -162,8 +161,8 @@ Update that list with every change to [routing](src/route.zig).
   A program that ignores its input can cause one needless reconnect; nothing is lost.
   Retries stay silent to avoid interrupting terminal escape sequences.
   The client and helper each wait 24 hours from detecting the disconnect, so a laptop can sleep overnight.
-  If the server refuses the login, zzh tries again after one minute, then every ten, because servers ban addresses that keep failing.
-  If something accepts the connection and drops it, such as a forwarder whose server is restarting, the wait is one minute.
+  Only attempts that never reached a server are repeated, because servers ban addresses that keep failing.
+  If a server answers but refuses, ssh gets one visible attempt in which it may ask or explain; then zzh ends and the shell waits on the server.
 - **Type:** zzh queues up to 64 KiB of input and 4 MiB of output.
   A full queue pauses its producer until space returns.
 - **Quit:** press Enter then `~.` while input space remains.
@@ -174,7 +173,7 @@ Update that list with every change to [routing](src/route.zig).
   zzh asks before starting a new shell: `a session you left 9 h ago is still running here. Return to it? [Y/n]`.
   Programs redraw at the new size; press Enter if a shell shows no prompt.
   Output from while you were away and mouse mode are gone.
-  A crash the server has not noticed yet, up to two hours by default, is not offered.
+  The client says something every 5 seconds; after 20 seconds of silence the helper counts it as gone.
   Anyone who logs in to the same account sees the question. Windows clients never ask.
 
 Resume requires the same host and account, a known host key and noninteractive authentication.

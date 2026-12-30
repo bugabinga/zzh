@@ -21,7 +21,8 @@ const c = struct {
     extern fn os_geometry(*wire.Window) void;
     extern fn os_pump(bool, c_int) c_int;
     extern fn os_finish(bool) void;
-    extern fn os_report(Arg, bool) void;
+    extern fn os_report(Arg, c_int) void;
+    extern fn os_cooked() void;
     extern fn os_raw() bool;
     extern fn os_stopped() bool;
     extern fn os_millis() i64;
@@ -36,6 +37,7 @@ pub const stopped = c.os_stopped;
 pub const millis = c.os_millis;
 pub const hangup = c.os_hangup;
 pub const finish = c.os_finish;
+pub const cooked = c.os_cooked;
 var exe: Arg = undefined;
 
 // The C runtime already split the command line. std leaves a C main alone.
@@ -49,25 +51,24 @@ comptime {
 pub fn getenv(key: [*:0]const u8) ?[]const u8 {
     return std.mem.span(c.getenv(key) orelse return null);
 }
-pub fn report(comptime text: [:0]const u8, quiet: bool) void {
-    c.os_report(text, quiet);
+pub fn report(text: [:0]const u8, where: enum { always, terminal, log }) void {
+    c.os_report(text, @backingInt(where));
 }
 pub fn stock(_: []Arg) u8 {
     return @truncate(@as(c_uint, @bitCast(c.stock_ssh())));
 }
-pub fn config(_: []const Arg, host: Arg) ?routing.Config {
-    if (std.mem.cutScalar(u8, std.mem.span(host), '@')) |login| if (routing.shellless(login[0])) return null;
+pub fn config(_: []const Arg, _: Arg) ?routing.Config {
     return .{ .tty = true, .escapes = true };
 }
 pub fn setup(id: *[16]u8) u8 {
     return @intCast(c.os_setup(id, &exe));
 }
-pub fn connect(route: *const routing.Route, script: Arg, resuming: bool) bool {
+pub fn connect(route: *const routing.Route, script: Arg, silent: bool) bool {
     var args: [routing.transport_args]?Arg = undefined;
-    const count = route.transport(&args, exe, script, resuming);
+    const count = route.transport(&args, exe, script, silent);
     var line: [32768]u8 = undefined;
     const cmd = routing.windowsLine(&line, args[0..count]) catch return false;
-    return c.os_spawn(exe, cmd.ptr, resuming);
+    return c.os_spawn(exe, cmd.ptr, silent);
 }
 pub fn wait(byte: ?*u8, timeout: i32) ?usize {
     return std.math.cast(usize, c.os_wait(byte, timeout));

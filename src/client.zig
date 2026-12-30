@@ -21,8 +21,8 @@ var route: routing.Route = undefined;
 
 pub fn run(args: []routing.Arg) u8 {
     if (args.len < 2 or !os.tty()) return os.stock(args);
-    route = routing.parse(args[1..], &command) orelse return os.stock(args);
-    const config = os.config(args, route.host) orelse return os.stock(args);
+    route = routing.parse(args[1..], &command) orelse return aside(args);
+    const config = os.config(args, route.host) orelse return aside(args);
     if (!config.tty) return os.stock(args);
     peer.escapes = config.escapes;
     peer.setSize(.{ .rows = 24, .cols = 80, .x = 0, .y = 0 });
@@ -31,6 +31,14 @@ pub fn run(args: []routing.Arg) u8 {
     if (err != 0) return err;
     // Only an explicit refusal before submission permits a stock SSH retry.
     return session(&id) orelse os.stock(args);
+}
+
+// Whoever typed zzh expects to reconnect.
+fn aside(args: []routing.Arg) u8 {
+    var buf: [160]u8 = undefined;
+    const why = routing.because[0..@min(routing.because.len, 80)];
+    if (why.len != 0) os.report(std.fmt.bufPrintSentinel(&buf, "plain ssh, because of {s}. No reconnect.", .{why}, 0) catch "plain ssh", .terminal);
+    return os.stock(args);
 }
 
 fn measure() void {
@@ -52,7 +60,7 @@ fn submit() bool {
     return os.write(std.mem.asBytes(&header)) and os.write(route.command);
 }
 
-const Reply = enum { ready, failed, refused, gone, forced };
+const Reply = enum { ready, failed, late, refused, gone, forced };
 const Old = struct { id: [32]u8, minutes: u32 };
 
 // Newest first, one question each. Only abandoned sessions get here.
@@ -69,11 +77,11 @@ fn choose(old: []Old) ?*const [32]u8 {
     return null;
 }
 
-fn handshake(resuming: bool, offer: bool, helper: *?*const bundle.Image) Reply {
+fn handshake(resuming: bool, silent: bool, offer: bool, helper: *?*const bundle.Image) Reply {
     var banner: [4096]u8 = undefined;
     var used: usize = 0;
     var ours = false; // our script answered, not a forced command
-    var deadline = os.millis() + @as(i64, if (resuming) sync_ms else 120000);
+    var deadline = os.millis() + @as(i64, if (silent) sync_ms else 120000);
     var old: [8]Old = undefined;
     var found: usize = 0;
     var returning = false;
@@ -88,8 +96,8 @@ fn handshake(resuming: bool, offer: bool, helper: *?*const bundle.Image) Reply {
             used = keep;
         }
         const left = deadline - os.millis();
-        if (left <= 0) return .failed;
-        const got = os.wait(&banner[used], @intCast(left)) orelse return .failed;
+        if (left <= 0) return .late;
+        const got = os.wait(&banner[used], @intCast(left)) orelse return if (os.millis() < deadline) .failed else .late;
         if (got == 0) return if (passthrough and os.output(banner[0..used])) .forced else .failed;
         used += 1;
         if (used < 10) continue;
@@ -129,41 +137,24 @@ fn handshake(resuming: bool, offer: bool, helper: *?*const bundle.Image) Reply {
     return .failed;
 }
 
-const Failure = enum { unreachable_host, interrupted, denied };
 var printed: [65536]u8 = undefined;
 
-// Why ssh could not resume. Only a known network failure may retry freely.
-fn failure() Failure {
+// Did ssh fail before it reached a server? A dead jump host counts, although it
+// also reports the target as closed. Anything else is the server's answer.
+fn unreachable_host() bool {
     const text = os.diagnostics(&printed);
-    // Order matters: a dead jump host also reports the target as closed.
-    inline for (.{
-        .{ Failure.denied, .{ "Permission denied", "Too many authentication failures", "verification failed", "Not allowed at this time" } },
-        .{ Failure.unreachable_host, .{ "connect to host", "resolve hostname", "connect failed", "timed out" } },
-    }) |row| inline for (row[1]) |phrase|
-        if (std.mem.find(u8, text, phrase) != null) return row[0];
-    return .interrupted;
+    inline for (.{ "connect to host", "resolve hostname", "connect failed", "timed out" }) |phrase|
+        if (std.mem.find(u8, text, phrase) != null) return true;
+    return false;
 }
 
 const Retry = struct {
-    deadline: i64 = 0,
     delay: i32 = 250,
-    refused_at: ?i64 = null,
     typed: u64 = 0, // input position when the last attempt began
 
-    // Banning tools commonly block an address for 3 to 5 refusals in 10 minutes.
-    // Attempts that never reach the server are free; refusals get two at most.
-    // A closed connection may be either, say sshd restarting behind a forwarder.
-    fn wait(self: *Retry, reason: Failure) void {
-        const window = 600_000;
-        const now = os.millis();
-        const first = if (self.refused_at) |at| now - at > window else true;
-        if (reason != .unreachable_host) self.refused_at = now;
-        switch (reason) {
-            .denied => return self.pause(if (first) 60_000 else window),
-            .interrupted => if (!first) return self.pause(60_000),
-            .unreachable_host => {},
-        }
-        self.pause(250);
+    fn wait(self: *Retry) void {
+        const until = os.millis() + 250; // even while someone types
+        while (!os.stopped() and os.millis() < until) _ = os.wait(null, @intCast(@max(0, until - os.millis())));
         // Typing, even during the attempt, asks for the next one right away.
         // Input that still waits keeps the pauses short.
         const longest: i32 = if (peer.next != peer.base) 2000 else 8000;
@@ -171,27 +162,29 @@ const Retry = struct {
         self.typed = peer.next;
         self.delay = @min(8000, self.delay * 2);
     }
-
-    // Typing cannot shorten this, only cancelling and the overall deadline.
-    fn pause(self: *const Retry, ms: i64) void {
-        const until = @min(os.millis() + ms, self.deadline);
-        while (!os.stopped()) {
-            const left = until - os.millis();
-            if (left <= 0) return;
-            _ = os.wait(null, @intCast(left));
-        }
-    }
 };
 
-fn connected() Event {
+fn connected(prompted: bool) Event {
     peer.reconnect();
     measure();
+    // Questions from ssh have overwritten the screen. A smaller size, held for
+    // a moment, makes the program redraw.
+    var redraw: ?i64 = if (prompted) os.millis() + 300 else null;
+    if (prompted) {
+        var size = peer.size;
+        size.cols -|= 1;
+        peer.setSize(size);
+    }
     var quiet = os.millis();
     const deadline = quiet + sync_ms;
     while (!os.stopped()) {
         const event = os.pump(true, 500);
         const now = os.millis();
         if (!peer.synced and now >= deadline) return .lost;
+        if (redraw) |at| if (now >= at) {
+            measure();
+            redraw = null;
+        };
         // Typing into silence: act before ssh's keepalives notice, up to 12 s.
         // Output the local terminal has not taken blocks receipts behind it.
         if (peer.heard or peer.base == peer.transmitted_end or peer.sinkBuf().len != 0) quiet = now;
@@ -213,31 +206,45 @@ fn session(id: *const [16]u8) ?u8 {
     var helper: ?*const bundle.Image = null;
     measure();
     var retry: Retry = .{};
+    var give_up: ?i64 = null;
     var resuming = false;
+    var asking = false; // the server refused a silent login: let ssh ask
     var warned = false;
     var attached = false;
     var closing = false;
     var status: ?u8 = null;
     while (!os.stopped()) {
-        if (retry.deadline != 0 and os.millis() >= retry.deadline) break;
+        if (give_up) |at| if (os.millis() >= at) break;
         const offer = !resuming and os.can_ask and route.command.len == 0;
+        const silent = resuming and !asking;
         const script = bundle.script(&buf, &name, resuming, helper, offer) catch break;
-        if (!os.connect(&route, script.ptr, resuming)) break;
+        if (!os.connect(&route, script.ptr, silent)) break;
         attached = true;
-        const reply = handshake(resuming, offer, &helper);
+        const reply = handshake(resuming, silent, offer, &helper);
         if (reply == .forced) return os.exitStatus();
         if (reply != .ready or !os.nonblock()) {
             os.hangup();
             attached = false;
             if (reply == .refused and !resuming and !os.stopped()) return null;
             helper = null; // whatever failed, let the next attempt check everything
-            if (reply == .gone or !resuming) break;
-            retry.wait(failure());
+            if (reply == .gone) asking = false;
+            if (reply == .gone or !silent) break;
+            if (reply == .late or unreachable_host()) {
+                retry.wait();
+                continue;
+            }
+            // One visible attempt, like typing ssh again. It may ask for a
+            // password or explain itself. Never a loop: servers ban for that.
+            os.cooked();
+            os.report("\r\nzzh: the server refused to reconnect. Trying again with ssh asking:", .always);
+            asking = true;
             continue;
         }
-        if (!resuming and !os.raw()) break;
+        if (!silent and !os.raw()) break;
         resuming = true;
-        switch (connected()) {
+        const prompted = asking;
+        asking = false;
+        switch (connected(prompted)) {
             .end => {
                 status = peer.completion();
                 break;
@@ -248,16 +255,16 @@ fn session(id: *const [16]u8) ?u8 {
             },
             .lost => {
                 if (peer.synced) {
-                    retry.deadline = 0;
+                    give_up = null;
                     retry.delay = 250;
                 } else helper = null; // it started but never spoke
                 os.hangup();
                 attached = false;
-                if (retry.deadline == 0) {
-                    retry.deadline = os.millis() + wire.patience_ms;
-                    if (!warned) os.report("reconnecting (Ctrl-] cancels during retry)", true);
+                if (give_up == null) {
+                    give_up = os.millis() + wire.patience_ms;
+                    if (!warned) os.report("reconnecting (Ctrl-] cancels during retry)", .log);
                     warned = true;
-                } else retry.wait(.unreachable_host);
+                } else retry.wait();
             },
             .invalid => break,
             .ok, .accept => unreachable,
@@ -271,6 +278,9 @@ fn session(id: *const [16]u8) ?u8 {
             if (os.pump(false, 20) != .ok) break;
     }
     os.finish(attached and peer.completion() != null);
-    if (status == null and !closing) os.report("session ended or unavailable", false);
+    if (status == null and !closing) os.report(if (asking)
+        "your shell keeps running on the server for up to 24 hours. Log in again to return to it."
+    else
+        "session ended or unavailable", .always);
     return status orelse 255;
 }

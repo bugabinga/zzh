@@ -203,7 +203,7 @@ void os_hangup(void) {
     }
 }
 
-bool os_spawn(const char *exe, char *line, bool resume) {
+bool os_spawn(const char *exe, char *line, bool silent) {
     HANDLE ours_rx = NULL, ours_tx = NULL, child_in = NULL, child_out = NULL;
     if (!pipe_pair(&ours_rx, &child_out, false) || !pipe_pair(&ours_tx, &child_in, true)) {
         if (ours_rx) {
@@ -220,7 +220,7 @@ bool os_spawn(const char *exe, char *line, bool resume) {
         CloseHandle(errors);
     errors = NULL;
     char dir[MAX_PATH], path[MAX_PATH];
-    if (resume && GetTempPathA(sizeof dir, dir) && GetTempFileNameA(dir, "zzh", 0, path)) {
+    if (silent && GetTempPathA(sizeof dir, dir) && GetTempFileNameA(dir, "zzh", 0, path)) {
         HANDLE file = CreateFileA(path, GENERIC_READ | GENERIC_WRITE | DELETE,
                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &sa,
                                   CREATE_ALWAYS,
@@ -230,7 +230,7 @@ bool os_spawn(const char *exe, char *line, bool resume) {
         else
             DeleteFileA(path);
     }
-    if (resume && !errors)
+    if (silent && !errors)
         quiet = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
                             OPEN_EXISTING, 0, NULL);
     HANDLE source = errors                         ? errors
@@ -393,9 +393,11 @@ int os_wait(unsigned char *byte, int timeout) {
 }
 
 bool os_stopped(void) { return stop != 0; }
-void os_report(const char *msg, bool quiet) {
-    if (!quiet || !console_of(con_err))
-        say(msg);
+// 0 always, 1 only on a console, 2 only into a log.
+void os_report(const char *msg, int where) {
+    if (where && console_of(con_err) != (where == 1))
+        return;
+    fprintf(stderr, "%s%s\n", *msg == '\r' ? "" : "zzh: ", msg);
 }
 void os_geometry(struct winsize *out) {
     CONSOLE_SCREEN_BUFFER_INFO info;
@@ -566,6 +568,10 @@ enum result os_pump(bool want_input, int timeout) {
 }
 
 bool os_raw(void) { return raw = enter_raw(); }
+void os_cooked(void) {
+    leave_raw();
+    raw = false;
+}
 void os_finish(bool drain) {
     leave_raw();
     // Let OpenSSH flush the exit acknowledgement before reaping it.

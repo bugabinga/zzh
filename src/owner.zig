@@ -105,6 +105,7 @@ fn run(listener: i32, pty: i32, pid: i32) !void {
     for ([_]i32{ master, 0, 1 }) |fd| try io.nonblock(fd);
     var status: u8 = 0;
     var tail: usize = 0;
+    var heard_at = io.millis();
     while (left_at == null or io.millis() - left_at.? < wire.patience_ms) {
         if (child) |c| if (io.reap(c, false) catch null) |code| {
             status = code;
@@ -125,7 +126,12 @@ fn run(listener: i32, pty: i32, pid: i32) !void {
         }
         if (child == null and master < 0) peer.status = status;
         const end = if (child != null) master else -1;
-        switch (io.pump(&peer, link, end, end, listener, 500)) {
+        const event = io.pump(&peer, link, end, end, listener, 500);
+        const now = io.millis();
+        if (peer.heard or link.rx < 0) heard_at = now;
+        peer.heard = false;
+        if (now - heard_at > 4 * wire.heartbeat_ms) drop();
+        switch (event) {
             .ok => {},
             .accept => attach(listener, end) catch {},
             .invalid, .lost => drop(),

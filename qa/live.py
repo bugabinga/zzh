@@ -449,23 +449,52 @@ open('recover','x').close()"""
             app.finish(255)
             marker.unlink()
             cfg.write_text(original)
-    # Repeated refusals get an address banned. A locked key earns one attempt
-    # per minute at most, and cancelling must still work meanwhile.
+    # Repeated refusals get an address banned. A refused reconnect earns one more
+    # attempt in which ssh may ask and explain, then zzh ends as ssh would.
     attempts = d / "attempts"
     proxy = original.split("ProxyCommand ")[1].splitlines()[0]
     (d / "counted").write_text(f"echo >>{attempts}\nexec {proxy}\n")
-    cfg.write_text(original.replace(proxy, f"/bin/sh {d}/counted"))
+    counted = original.replace(proxy, f"/bin/sh {d}/counted")
+    cfg.write_text(counted)
     with Session(d, "echo online; read x") as app:
         app.read(b"online")
         (d / "id").rename(d / "locked")
         app.cut()
-        time.sleep(3)
-        app.send(b"~.")
         app.finish(255)
+        said = app.app.stderr.read()
+        assert b"Permission denied" in said and b"Log in again to return" in said, said
         (d / "locked").rename(d / "id")
-    assert attempts.read_text() == "\n\n", "first login, then one refused retry"
+    assert attempts.read_text() == "\n\n\n", "login, silent refusal, visible refusal"
+    # The same, but ssh gets its answer: back in the same shell.
+    sp.run(
+        ["ssh-keygen", "-q", "-p", "-P", "", "-N", "secret", "-f", d / "id"],
+        check=True,
+        stdout=sp.DEVNULL,
+    )
+    ask = d / "ask"
+    ask.write_text(f"#!/bin/sh\necho >>{d}/asked\necho secret\n")
+    ask.chmod(0o700)
+    cfg.write_text(original.replace(" BatchMode yes\n", ""))
+    env = dict(os.environ, SSH_ASKPASS=str(ask), SSH_ASKPASS_REQUIRE="force")
+    with Session(
+        d, "echo online; read x; sleep .7; echo back:$x:$(stty size)", env=env
+    ) as app:
+        app.read(b"online")
+        app.cut()
+        app.send(b"typed\r")
+        app.read(b"back:typed:36 112")
+        app.finish()
+    assert (d / "asked").read_text() == "\n\n", "asked at login and once more"
+    sp.run(
+        ["ssh-keygen", "-q", "-p", "-P", "secret", "-N", "", "-f", d / "id"],
+        check=True,
+        stdout=sp.DEVNULL,
+    )
     cfg.write_text(original)
-    print("cancel frozen and offline sessions · terminal restored", flush=True)
+    print(
+        "cancel offline · refused: ssh asks once, then ends · terminal restored",
+        flush=True,
+    )
 
 
 def return_to_abandoned(d):
@@ -486,7 +515,8 @@ def return_to_abandoned(d):
     def abandon(app):
         app.app.kill()
         app.app.wait()
-        time.sleep(0.5)
+        # Only Linux takes ssh down with its parent. Else silence tells.
+        time.sleep(0.5 if sys.platform == "linux" else 25)
 
     def shell(app, kept=b""):
         app.kept = kept
