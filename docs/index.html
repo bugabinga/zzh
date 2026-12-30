@@ -14,17 +14,36 @@
   a { color:inherit; text-underline-offset:.2em }
   a:hover,strong,span { color:var(--nugu-content-accent) }
   h1 { font-size:clamp(1.95rem,9.5vw,5.9rem); line-height:1; letter-spacing:-.065em; margin:.8em 0 .45em }
-  section { display:grid; grid-template-columns: 2fr 3fr; align-items:center; gap:4%; padding-bottom:3rem }
+  section { display:grid; grid-template-columns: 2fr 3fr; gap:4%; padding-bottom:3rem }
   p { margin:0 0 1em }
   code,pre { font:1em/1.6 monospace }
   code { overflow-wrap:anywhere }
   section a { font-weight:700; color:var(--nugu-content-accent) }
   img { width:100%; height:auto }
+  figure { margin:0 }
+  figure p { margin:0 0 .6em }
+  .term { border:2px solid; font:1rem/1.5 monospace }
+  .term b { display:block; padding:.4em .8em; border-bottom:2px solid; font-weight:400 }
+  .screen { position:relative; height:7.5em; margin:.6em .8em }
+  .screen pre,.screen textarea { position:absolute; inset:0; margin:0; padding:0; border:0; background:none; font:inherit; white-space:pre-wrap; overflow-wrap:anywhere; overflow:hidden }
+  .screen textarea { width:100%; resize:none; color:transparent; caret-color:var(--nugu-content-accent); outline:0 }
+  .term:focus-within { outline:2px solid var(--nugu-content-accent); outline-offset:3px }
+  .down textarea { caret-color:transparent }
+  .down .screen pre { opacity:.65 }
+  .wire { display:flex; align-items:center; gap:.8em; font:1rem monospace; margin:.9em 0 }
+  .wire::before,.wire::after { content:""; flex:1; border-top:3px solid }
+  .down + .wire { color:var(--nugu-info) }
+  .down + .wire::before,.down + .wire::after { border-top-style:dotted }
+  button { font:700 1rem/1.5 system-ui,sans-serif; padding:.5em 1em; border:0; background:var(--nugu-content-accent); color:var(--nugu-content-backdrop); cursor:pointer }
+  button:focus-visible { outline:2px solid; outline-offset:3px }
+  figcaption { margin-top:.8em; min-height:3em }
+  small { font-size:1rem; margin-left:.8em; color:var(--nugu-content-minor) }
+  [hidden] { display:none }
   article { border-top:2px solid; padding:2rem 0 1rem; max-width:45rem }
   h2 { font-size:1.6rem; letter-spacing:-.04em; margin:0 0 1rem }
   pre { background:var(--nugu-ui-backdrop); padding:1em; white-space:pre-wrap; overflow-wrap:anywhere }
   footer { border-top:2px solid }
-  @media(max-width:48rem){section{display:block;padding-bottom:1.6rem} body{font-size:1rem} img{margin-top:1.5rem} pre{font-size:.875rem}}
+  @media(max-width:48rem){section{display:block;padding-bottom:1.6rem} body{font-size:1rem} img,figure{margin-top:1.5rem} pre{font-size:.875rem}}
 </style>
 </head>
 <body>
@@ -37,7 +56,19 @@
     If Wi-Fi drops, zzh reconnects you to the same editor with your unsaved changes.</p>
     <a href="https://github.com/bugabinga/zzh/releases/latest">Download zzh</a><br>Linux, macOS, BSD and Windows
   </div>
-  <img src="connection.svg" width="640" height="192" alt="A new SSH connection after a Wi-Fi outage reaches the same remote shell, PID 1545.">
+  <noscript><img src="connection.svg" width="640" height="192" alt="A new SSH connection after a Wi-Fi outage reaches the same remote shell, PID 1545."></noscript>
+  <figure id="demo" hidden>
+    <p>Try it. Simulated: nothing you type is sent.</p>
+    <div class="term">
+      <b>server · vim notes.txt · PID 1545</b>
+      <div class="screen"><pre aria-hidden="true"></pre><textarea aria-label="Practice editor" spellcheck="false" autocapitalize="off" autocomplete="off">Type here, cut the connection,
+keep typing: </textarea></div>
+    </div>
+    <div class="wire">SSH</div>
+    <button type="button">Cut the connection</button>
+    <small>Or your real Wi-Fi.</small>
+    <figcaption role="status"></figcaption>
+  </figure>
 </section>
 <article>
   <h2>Check that your shell survived</h2>
@@ -61,5 +92,45 @@
 </article>
 </main>
 <footer>Oliver Jan Krylow <a href="https://github.com/bugabinga/zzh/blob/trunk/LICENSE">MIT license</a></footer>
+<script>
+  const demo = document.getElementById('demo'), at = s => demo.querySelector(s);
+  const term = at('.term'), screen = at('pre'), keys = at('textarea'), wire = at('.wire'), button = at('button'), status = at('figcaption');
+  let down = false, waiting = 0, back;
+  // The screen only follows the keyboard while connected. That is the whole trick.
+  const show = () => { if (!down) { screen.textContent = keys.value; screen.scrollTop = keys.scrollTop; } };
+  const count = () => waiting === 1 ? '1 keystroke' : waiting + ' keystrokes';
+  function cut(real) {
+    clearTimeout(back);
+    if (!down) waiting = 0;
+    down = true;
+    term.classList.add('down');
+    wire.textContent = 'no connection';
+    button.textContent = 'Bring it back';
+    status.textContent = (real ? 'That was your real Wi-Fi. ' : '') + 'The screen froze. Keep typing.';
+  }
+  function restore() {
+    if (!down) return;
+    status.textContent = 'Reconnecting…';
+    clearTimeout(back);
+    back = setTimeout(() => {
+      down = false;
+      term.classList.remove('down');
+      show();
+      wire.textContent = 'new SSH';
+      button.textContent = 'Cut the connection';
+      status.textContent = 'Same editor, same PID. ' + (waiting ? count() + ' arrived.' : 'Nothing was lost.');
+    }, 700);
+  }
+  keys.addEventListener('input', () => {
+    if (down) { waiting++; status.textContent = 'The screen froze. ' + count() + ' waiting.'; }
+    show();
+  });
+  keys.addEventListener('scroll', show);
+  button.addEventListener('click', () => { down ? restore() : cut(); keys.focus(); });
+  addEventListener('offline', () => cut(true));
+  addEventListener('online', restore);
+  demo.hidden = false;
+  show();
+</script>
 </body>
 </html>
