@@ -224,6 +224,12 @@ def exercise(d):
         with Session(d, None, argv=[BIN, *flags, *options, "lab"]) as s:
             s.read(b"configured")
             s.finish()
+    for option in ["ForwardAgent=yes", "EscapeChar=^]", f"ControlPath={d}/mux"]:
+        argv = [BIN, *flags, "-tt", "-o", option, "lab", "echo delegated"]
+        with Session(d, None, argv=argv) as app:
+            app.read(b"delegated")
+            app.finish()
+        assert not (d / "home/.cache/zzh").exists(), option
     identity(cfg)
     channels(d)
     # Refusing a deployment before any command is sent must not break SSH

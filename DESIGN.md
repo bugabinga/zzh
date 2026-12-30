@@ -1,56 +1,90 @@
-# Interactive terminal transport
+# How zzh keeps a shell alive
 
-`src/route.h` recognizes a narrow subset of terminal invocations without modifying argv.
-The POSIX client checks the resolved configuration before opting in.
-`src/ssh.c` gives everything else to the original SSH client, including future options the router does not know.
+```text
+terminal ↔ zzh ↔ ssh -T ↔ owner ↔ PTY ↔ shell
+                  ↑ replace only this connection
+```
 
-For eligible sessions, `src/client.c` or `src/win32.c` starts system OpenSSH without an SSH PTY.
-`src/bootstrap.h` sends a cache key and a fresh random session ID, never the command in the deployment script.
-The remote bootstrap selects one of three independently hashed payloads by OS and CPU.
-FreeBSD amd64 and arm64 use native owners because the APE loader ran on FreeBSD 15.2 but Cosmopolitan could not allocate its PTY.
-On a cache miss the bootstrap requests only that image; the client never uploads the whole bundle.
-The helper and initial terminal configuration travel over the authenticated channel.
-The owner uses `forkpty` and retains the master across SSH connections.
-A new attachment passes SSH descriptors via `SCM_RIGHTS` to the same owner instead of relaying another copy of the data.
-The session socket is private to the remote account, not a network service.
+[Routing](src/route.h) recognizes interactive requests without changing the original arguments.
+[OpenSSH](src/ssh.c) handles everything else.
+The [POSIX client](src/client.c) checks effective configuration before opting in.
+On resume, both clients put batch authentication and strict host-key checking before user options so those settings take precedence.
+The [Windows client](src/win32.c) requires a VT console and system OpenSSH, delegates explicit `-o` and does not inspect effective settings.
+Use stock SSH there for configured forwarding or remote commands.
 
-## Delivery invariant
+## Start once, attach many times
 
-Each direction has an independent bounded journal, with 64-bit monotonically increasing byte positions.
-A record carries its kind, payload size and the opposite direction’s cumulative sink offset.
-Advance that offset only for successful writes, including short writes, not successful network reads.
-A closed PTY is exceptional: discard residual type-ahead to reach the final receipt.
-After a lost link, discard incomplete frames, exchange offsets and replay starting at the first unconsumed byte.
-The old SSH transport may lose an ACK without causing a command to be typed twice.
-A receipt must never go backwards or exceed the last fully transmitted record, even on a fresh attachment.
-Queued input is not evidence that the peer could have received it.
-[Protocol checks](qa/protocol.py) split records, interrupt the exit handshake and compare both sinks with the original streams.
-A local terminal driver accepting bytes does not prove they were displayed; a remote PTY accepting keys does not prove the application acted on them.
+1. The [bootstrap](src/bootstrap.h) picks a helper by OS and CPU and requests its compressed image only on a cache miss.
+   The script contains a random session ID, not the user command.
+   Only an explicit refusal before submission permits a stock SSH retry.
+2. The [owner](src/owner.c) receives the terminal settings and command through SSH and keeps the PTY master open.
+   Fork a non-leader → `forkpty` → detach the owner with `setsid`.
+   Reversing the order can give the owner the controlling terminal instead of the shell under [Cosmopolitan](https://github.com/jart/cosmopolitan/blob/5.1.0/libc/calls/openpty.c).
+3. A replacement SSH connection passes its descriptors to the owner via `SCM_RIGHTS` on a private Unix socket.
+   No relay or public listener is needed.
+   Resume never starts a replacement shell.
 
-`src/wire.zig` owns framing, resize, exit and journal state.
-The owner is built with that module as the root; the client imports it from `bundle.zig`.
-The bootstrap uses little-endian configuration fields; all framed integers are big-endian.
-`src/block.zig` compresses individual output blocks using literal runs and backreferences only if shorter than raw bytes.
-Independent blocks avoid carrying a dictionary over a disconnect.
-As with SSH compression, encrypted lengths can reveal redundancy; do not treat compression as hiding secret-dependent lengths.
+## Replay rules
 
-## Why not ship the emulator?
+[The wire engine](src/wire.zig) runs in both processes.
+Each direction has a bounded journal with 64-bit byte offsets.
+Each record carries a kind, payload length and cumulative receipt for the opposite direction.
+Bootstrap integers are little-endian; framed integers are big-endian.
 
-A live physical terminal already owns scrollback, modes, partial escape strings, graphics and replies.
-Replaying only missing bytes preserves that state without reconstructing it or inserting status text into an interrupted sequence.
-This deliberately trades arbitrary reattachment and stale-frame deletion for transparency and a smaller owner.
-The retired Ghostty experiment is preserved in Git at `c0b7088`.
+- Advance delivery by successful **sink writes**, not network reads.
+  A PTY accepting keys does not prove a program acted on them.
+- Validate the entire record before retiring bytes.
+  Reject receipts below the previous receipt or beyond the last fully transmitted record.
+- On reconnect, discard partial records, exchange delivered offsets and replay the missing suffix.
+  A lost receipt must not repeat a keystroke.
+- After PTY closure, discard undeliverable type-ahead so the exit handshake can finish.
+  The client reports the exit status only after writing the final receipt.
 
-## Build and PTY traps
+[Compression](src/block.zig) uses independent output blocks only when smaller than raw bytes.
+No dictionary crosses a disconnect; encrypted lengths can still reveal repetition.
+The local terminal retains scrollback, graphics and partial escape sequences, so zzh needs neither a screen replica nor a redraw.
+The retired Ghostty experiment is in Git at `c0b7088`.
 
-Cosmocc compiles `owner.c` against its own libc and links the freestanding Zig objects for both CPUs.
-Keep `.aarch64/helper.o` beside `helper.o`, reserve ARM x18/x28 and disable the red zone.
-Run the uploaded APE via `/bin/sh` with an absolute path and a private executable `TMPDIR`.
-Otherwise a host’s `MZ` handler can launch Wine instead.
+## Verification
 
-The first native PTY probe passed directly and died under `ssh -T`.
-`setsid` + `strace` reproduced `openat(... /dev/pts/..., O_RDWR)` → child `TIOCSCTTY = EPERM` → parent `SIGHUP`.
-[Cosmo openpty](https://github.com/jart/cosmopolitan/blob/5.1.0/libc/calls/openpty.c#L49-L76) and [forkpty](https://github.com/jart/cosmopolitan/blob/5.1.0/third_party/musl/forkpty.c#L40-L87) make the ordering material.
-Fork a non-leader → create PTY → detach owner with `setsid`.
-The child must actually read `/dev/tty`; `isatty` alone would have missed it.
-`setsid` does not escape a login cgroup or a host policy that kills processes on logout.
+Treat OpenSSH as the transport, not the subject of the tests.
+Run `zig build --help` for the available steps.
+Use Linux, Python 3.11+ with assertions enabled and executable temporary space.
+
+**No SSH required.**
+`zig build fast` checks routing, compression, frame snapshots, rejection rules and journal wrap at 4 GiB.
+[Replay tests](qa/protocol.py) interrupt data and exit records at every byte boundary and compare both sinks with the original input streams.
+
+- `zig build fuzz` expands the run to 16 schedules and 16,384 compressed record cases.
+  Set `ZZH_SEED` to replay a schedule (decimal or hex, default `0x7a7a68`).
+- `zig build fast --fuzz=100000` runs Zig’s coverage-guided codec search instead of relying on fixed cases alone.
+  Its results depend on the local corpus.
+- `zig build mutate` checks [deliberate faults](qa/mutate.py) against a passing baseline.
+  Only assertion failures count as detections, never crashes, timeouts or build errors.
+
+**Real SSH.**
+Run as an ordinary user with `ssh`, `sshd` and `ssh-keygen` on `PATH`.
+The fixtures supply disposable keys and private homes.
+
+- `zig build test` adds `live` (PTY recovery, resize, exact bytes and nested sessions) and `compat` (aliases, delegation and forwarding).
+  The latter needs Bash, Nushell and strace.
+  Set `ZZH_CUTS` for more disconnects; process timing and packet loss are not deterministic.
+- `zig build coverage` measures native Linux C with Clang, llvm-profdata and llvm-cov, not Zig, Windows or the portable build.
+- `zig build hangup` exercises terminal loss over TCP; `zig build bench` reports byte-checked five-trial medians.
+
+## Platform evidence
+
+- Linux x86-64: native client and owner.
+  `zig build impaired` adds 40 ms delay and 1% loss per direction via an isolated KVM router.
+  It needs Python 3.12+, QEMU, TAP, namespaces, iproute2, socat, cpio and an installed kernel with netem modules.
+- Other Linux CPUs: `python -B qa/platforms.py --cross` exercises [static pairs](qa/platforms.py) and mixed endianness using QEMU user binaries, the host kernel, shell and OpenSSH.
+  `zig build live-arm` runs the portable payload through `qemu-aarch64` and the ARM64 APE loader.
+- FreeBSD: `zig build freebsd` checks the same shell PID and PTY after an SSH kill in a FreeBSD 15.2 amd64 guest.
+  It needs KVM, QEMU, genisoimage, xz, loopback port 2222 and ≈3 GiB free in `/tmp` (636 MiB download).
+  The portable helper could start there but could not allocate a PTY, so the default bundle includes native FreeBSD helpers.
+- Cross-linked only: FreeBSD ARM64 owner, both FreeBSD clients, macOS, NetBSD, OpenBSD and the Windows client (x86-64 and ARM64).
+  Windows has no owner; Apple Silicon’s portable loader may need a compiler.
+
+For hands-on checks on x86-64 Arch, run `qa/workloads.sh setup` on the test host, then run that script through `zzh -t` with `vim`, `htop` or `doom`.
+Finish with `qa/workloads.sh clean`.
+Vim and htop use the local pacman database and readable keyring; Doom and Freedoom use pinned hashes.

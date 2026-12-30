@@ -20,6 +20,20 @@ int main(void) {
     assert(count == 3 && !strcmp(options[0], "-F") && !strcmp(options[1], "a b") &&
            !strcmp(options[2], "-p2222"));
     assert(!strcmp(host, "user@host") && !strcmp(command, "printf '%s' 'a b'"));
+    char *transport[TRANSPORT_ARGS];
+    int n = transport_args(transport, "ssh", "bootstrap", false);
+    assert(!transport[n] && !strcmp(transport[n - 2], host) &&
+           !strcmp(transport[n - 1], "bootstrap"));
+    assert(ROUTE("-oStrictHostKeyChecking=no", "host"));
+    n = transport_args(transport, "ssh", "bootstrap", true);
+    int strict = n, override = n;
+    for (int i = 0; i < n; i++) {
+        if (!strcmp(transport[i], "-oStrictHostKeyChecking=yes"))
+            strict = i;
+        if (!strcmp(transport[i], "-oStrictHostKeyChecking=no"))
+            override = i;
+    }
+    assert(strict < override && override < n);
     assert(!ROUTE("host", "echo"));
     assert(!ROUTE("-tt", "host", "-N"));
     assert(!ROUTE("-F", "-", "host"));

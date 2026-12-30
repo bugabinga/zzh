@@ -62,28 +62,8 @@ static int connect_ssh(bool resume) {
                 _exit(126);
             close(null);
         }
-        char *args[128];
-        int a = 0;
-        args[a++] = "ssh";
-        args[a++] = "-T";
-        args[a++] = "-e";
-        args[a++] = "none";
-        args[a++] = "-oRemoteCommand=none";
-        args[a++] = "-oControlPath=none";
-        args[a++] = "-oControlMaster=no";
-        args[a++] = "-oServerAliveInterval=3";
-        args[a++] = "-oServerAliveCountMax=3";
-        if (resume) {
-            args[a++] = "-oBatchMode=yes";
-            args[a++] = "-oConnectTimeout=5";
-            args[a++] = "-oStrictHostKeyChecking=yes";
-        }
-        for (int i = 0; i < count; i++)
-            args[a++] = options[i];
-        args[a++] = "--";
-        args[a++] = host;
-        args[a++] = script;
-        args[a] = NULL;
+        char *args[TRANSPORT_ARGS];
+        transport_args(args, "ssh", script, resume);
         signal(SIGHUP, SIG_IGN); // Keep the channel open to deliver stop on terminal loss.
         signal(SIGPIPE, SIG_DFL);
         execvp("ssh", args);
@@ -332,6 +312,43 @@ static int session_loop(void) {
     return status;
 }
 
+// Read the effective settings, not the user's ssh_config syntax.
+static bool compatible(FILE *config) {
+    char key[4096];
+    bool tty = false, escapes = false;
+    while (fgets(key, sizeof(key), config)) {
+        char *value = strchr(key, ' ');
+        if (!value || !strchr(value, '\n'))
+            return false;
+        *value++ = 0;
+        value[strcspn(value, "\r\n")] = 0;
+        if (!strcmp(key, "requesttty"))
+            tty = !strcmp(value, "auto") || !strcmp(value, "true") || !strcmp(value, "force") ||
+                  !strcmp(value, "yes");
+        if (!strcmp(key, "escapechar")) {
+            escapes = !strcmp(value, "~");
+            if (!escapes && strcmp(value, "none"))
+                return false;
+        }
+        if (!strcmp(key, "remotecommand") || !strcmp(key, "localcommand") ||
+            !strcmp(key, "controlpath") || !strcmp(key, "localforward") ||
+            !strcmp(key, "remoteforward") || !strcmp(key, "dynamicforward"))
+            return false;
+        if ((!strcmp(key, "sessiontype") && strcmp(value, "default")) ||
+            (!strcmp(key, "forwardagent") && strcmp(value, "no")) ||
+            (!strcmp(key, "userknownhostsfile") &&
+             (!strcmp(value, "/dev/null") || !strcmp(value, "none"))))
+            return false;
+        if (!strcmp(value, "yes") &&
+            (!strcmp(key, "stdinnull") || !strcmp(key, "forkafterauthentication") ||
+             !strcmp(key, "forwardx11")))
+            return false;
+    }
+    if (escapes)
+        enable_escapes();
+    return tty && !ferror(config);
+}
+
 // Ask OpenSSH to resolve Include, Host and Match instead of copying its
 // config grammar. Only inspect candidates that already have a local tty.
 static bool shell_config(char **argv) {
@@ -365,44 +382,16 @@ static bool shell_config(char **argv) {
         return false;
     }
     FILE *f = fdopen(fds[0], "r");
-    bool ok = f != NULL, tty = false;
-    if (f) {
-        char line[4096];
-        while (fgets(line, sizeof(line), f)) {
-            if (!strchr(line, '\n'))
-                ok = false;
-            line[strcspn(line, "\r\n")] = 0;
-            if (!strcmp(line, "requesttty auto") || !strcmp(line, "requesttty true") ||
-                !strcmp(line, "requesttty force") || !strcmp(line, "requesttty yes"))
-                tty = true;
-            static const char *const features[] = {"remotecommand ",  "controlpath ",
-                                                   "localforward ",   "remoteforward ",
-                                                   "dynamicforward ", "localcommand "};
-            for (size_t i = 0; i < sizeof(features) / sizeof(*features); i++)
-                if (!strncmp(line, features[i], strlen(features[i])))
-                    ok = false;
-            if (!strcmp(line, "escapechar ~"))
-                enable_escapes();
-            if (!strcmp(line, "userknownhostsfile /dev/null") ||
-                !strcmp(line, "userknownhostsfile none") ||
-                (!strncmp(line, "sessiontype ", 12) && strcmp(line, "sessiontype default")) ||
-                !strcmp(line, "stdinnull yes") || !strcmp(line, "forkafterauthentication yes") ||
-                !strcmp(line, "forwardx11 yes") ||
-                (!strncmp(line, "forwardagent ", 13) && strcmp(line, "forwardagent no")) ||
-                (!strncmp(line, "escapechar ", 11) && strcmp(line, "escapechar ~") &&
-                 strcmp(line, "escapechar none")))
-                ok = false;
-        }
-        if (ferror(f))
-            ok = false;
+    bool ok = f && compatible(f);
+    if (f)
         fclose(f);
-    } else
+    else
         close(fds[0]);
     int status;
     while (waitpid(pid, &status, 0) < 0)
         if (errno != EINTR)
             return false;
-    return ok && tty && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    return ok && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
 int main(int argc, char **argv) {

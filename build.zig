@@ -1,5 +1,6 @@
 const std = @import("std");
 
+const cflags = &.{ "-Wall", "-Wextra", "-Werror" };
 const RemoteOS = enum { linux, macos, freebsd, netbsd, openbsd };
 
 pub fn build(b: *std.Build) void {
@@ -19,27 +20,27 @@ pub fn build(b: *std.Build) void {
     };
     const source = if (target.result.os.tag == .windows) "src/win32.c" else "src/client.c";
     const client = executable(b, target, "zzh", "src/bundle.zig", source, images);
-    client.root_module.addCSourceFile(.{ .file = b.path("src/ssh.c"), .flags = &.{ "-Wall", "-Wextra", "-Werror" } });
+    client.root_module.addCSourceFile(.{ .file = b.path("src/ssh.c"), .flags = cflags });
     if (target.result.os.tag == .windows) client.root_module.linkSystemLibrary("bcrypt", .{});
     if (remote != null) client.root_module.addCMacro("ZZH_NATIVE_OWNER", "1");
     b.installArtifact(client);
 
-    const compat = gate(b, "compat");
-    b.step("compat", "Compare the ssh alias with the installed OpenSSH").dependOn(&compat.step);
-    const live = gate(b, "live");
-    b.step("live", "Exercise installed client through private SSH").dependOn(&live.step);
-    const arm = gate(b, "live");
-    arm.addFileArg2(cc.path(b, "bin/ape-arm64.elf"), .{});
-    b.step("live-arm", "Exercise the uploaded ARM64 owner under QEMU").dependOn(&arm.step);
-    inline for (.{
-        .{ "freebsd", "Recover a login in a disposable FreeBSD VM (636 MiB download)" },
-        .{ "hangup", "Check terminal closure over private TCP SSH" },
-        .{ "bench", "Compare installed PTY client with ssh and ssh -C" },
-        .{ "impaired", "Test real SSH loss and delay via private KVM router" },
-    }) |qa| {
-        const run = gate(b, qa[0]);
-        b.step(qa[0], qa[1]).dependOn(&run.step);
+    const fast = b.step("fast", "Routing, codec and deterministic replay without SSH");
+    const test_step = b.step("test", "fast + live + compat");
+    test_step.dependOn(fast);
+    test_step.dependOn(gate(b, "live", "Cut SSH and verify the installed client's PTY and byte streams"));
+    test_step.dependOn(gate(b, "compat", "Compare real shell aliases with OpenSSH"));
+    _ = gate(b, "hangup", "Check terminal closure over private TCP SSH");
+    _ = gate(b, "bench", "Compare PTY streams with ssh and ssh -C");
+    _ = gate(b, "impaired", "Test loss and delay via a private KVM router");
+    if (remote == null or (remote == .x86_64 and os == .freebsd))
+        _ = gate(b, "freebsd", "Recover a FreeBSD login in KVM (636 MiB download)");
+    if (remote == null) {
+        const arm = installed(b, "live");
+        arm.addFileArg2(cc.path(b, "bin/ape-arm64.elf"), .{});
+        b.step("live-arm", "Run the portable owner under QEMU ARM64").dependOn(&arm.step);
     }
+
     // Zig 0.17.1's native x86 backend produces no PC table for --fuzz.
     const units = b.addTest(.{
         .use_llvm = true,
@@ -49,8 +50,7 @@ pub fn build(b: *std.Build) void {
         .name = "route-test",
         .root_module = b.createModule(.{ .target = b.graph.host, .link_libc = true }),
     });
-    route.root_module.addCSourceFile(.{ .file = b.path("qa/route.c"), .flags = &.{ "-Wall", "-Wextra", "-Werror" } });
-    const fast = b.step("fast", "Routing, codec, protocol and seeded replay without SSH");
+    route.root_module.addCSourceFile(.{ .file = b.path("qa/route.c"), .flags = cflags });
     fast.dependOn(&b.addRunArtifact(route).step);
     fast.dependOn(&b.addRunArtifact(units).step);
     fast.dependOn(&b.addSystemCommand(&.{ "python", "-B", "qa/protocol.py" }).step);
@@ -63,10 +63,6 @@ pub fn build(b: *std.Build) void {
     b.step("coverage", "Measure POSIX C coverage under real SSH with LLVM").dependOn(
         &b.addSystemCommand(&.{ "python", "-B", "qa/coverage.py" }).step,
     );
-    const test_step = b.step("test", "Fast suite plus SSH aliases and reconnecting PTYs");
-    test_step.dependOn(fast);
-    test_step.dependOn(&live.step);
-    test_step.dependOn(&compat.step);
 }
 
 fn portable(b: *std.Build, cc: std.Build.LazyPath) std.Build.LazyPath {
@@ -92,6 +88,7 @@ fn portable(b: *std.Build, cc: std.Build.LazyPath) std.Build.LazyPath {
             .stack_check = false,
         });
         const obj = b.addObject(.{ .name = "helper", .root_module = mod, .use_llvm = true });
+        // Cosmocc discovers the ARM object by its path relative to the x86 object.
         const path = pair.addCopyFile(obj.getEmittedBin(), if (arm) ".aarch64/helper.o" else "helper.o");
         if (arm) link.addFileInput(path) else link.addFileArg2(path, .{});
     }
@@ -130,7 +127,7 @@ fn executable(b: *std.Build, target: std.Build.ResolvedTarget, name: []const u8,
         core.addAnonymousImport("freebsd-arm64.gz", .{ .root_source_file = files.arm64 });
     }
     mod.addObject(b.addObject(.{ .name = name, .root_module = core, .use_llvm = true }));
-    mod.addCSourceFile(.{ .file = b.path(c), .flags = &.{ "-Wall", "-Wextra", "-Werror" } });
+    mod.addCSourceFile(.{ .file = b.path(c), .flags = cflags });
     const exe = b.addExecutable(.{ .name = name, .root_module = mod, .use_llvm = true });
     if (target.result.os.tag == .linux and target.result.abi.isGnu()) exe.pie = true;
     return exe;
@@ -148,7 +145,13 @@ fn nativeOwner(b: *std.Build, arch: std.Target.Cpu.Arch, os: RemoteOS) std.Build
     return exe.getEmittedBin();
 }
 
-fn gate(b: *std.Build, comptime name: []const u8) *std.Build.Step.Run {
+fn gate(b: *std.Build, comptime name: []const u8, description: []const u8) *std.Build.Step {
+    const step = b.step(name, description);
+    step.dependOn(&installed(b, name).step);
+    return step;
+}
+
+fn installed(b: *std.Build, comptime name: []const u8) *std.Build.Step.Run {
     const run = b.addSystemCommand(&.{"env"});
     run.addFileArg2(.{ .relative = .{ .base = .install_bin, .sub_path = "zzh" } }, .{ .prefix = "ZZH_BIN=" });
     run.addArgs(&.{ "python", "-B", "qa/" ++ name ++ ".py" });

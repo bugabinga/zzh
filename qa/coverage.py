@@ -1,13 +1,7 @@
-"""Optional: C coverage of the production client and owner under the router, live and alias tests.
-
-Rebuilds the Linux native client and owner (as -Dremote=x86_64 would) with clang source-based
-coverage in an OS temp directory, runs the tests against them and prints the
-llvm-cov summary per file. Zig code (wire.zig, block.zig) is linked, not measured.
-"""
+"""Native Linux C coverage. Zig code is linked but not instrumented."""
 
 import gzip
 import os
-import shutil
 import subprocess as sp
 import sys
 import tempfile
@@ -19,7 +13,7 @@ SOURCES = ["client.c", "owner.c", "ssh.c", "io.h", "bootstrap.h", "route.h"]
 ZIG = ["zig", "build-obj", "-OReleaseSmall", "-fPIC"]
 
 
-def clang(profile, sources, output, *flags):
+def clang(output, *sources):
     # The remote login runs under env -i, so every profile path is baked in.
     # Continuous counters survive execvp, _exit and transport kills.
     cmd = [
@@ -29,49 +23,47 @@ def clang(profile, sources, output, *flags):
         "-Wall",
         "-Wextra",
         "-Werror",
-        f"-fprofile-instr-generate={profile}",
+        f"-fprofile-instr-generate={output}-%p%c.profraw",
         "-fcoverage-mapping",
         "-mllvm",
         "-runtime-counter-relocation",
     ]
-    sp.run(cmd + list(flags) + list(sources) + ["-o", output], check=True)
+    sp.run(cmd + list(sources) + ["-o", output], check=True)
 
 
 def build(tmp):
-    clang(f"{tmp}/route-%p%c.profraw", [ROOT / "qa/route.c"], tmp / "route")
-    # @embedFile resolves beside bundle.zig.
-    pack = tmp / "pack"
-    pack.mkdir()
-    for name in ("bundle.zig", "wire.zig", "block.zig"):
-        shutil.copy(SRC / name, pack)
-    sp.run(ZIG + [SRC / "wire.zig", f"-femit-bin={tmp}/wire.o"], check=True, cwd=ROOT)
-    clang(
-        f"{tmp}/owner-%p%c.profraw",
-        [SRC / "owner.c", tmp / "wire.o"],
-        tmp / "owner",
-        "-lutil",
-    )
-    image = gzip.compress((tmp / "owner").read_bytes(), 9, mtime=0)
-    for name in ("owner.gz", "freebsd-amd64.gz", "freebsd-arm64.gz"):
-        (pack / name).write_bytes(image)
+    clang(tmp / "route", ROOT / "qa/route.c")
+    sp.run([*ZIG, SRC / "wire.zig", f"-femit-bin={tmp}/wire.o"], check=True)
+    clang(tmp / "owner", SRC / "owner.c", tmp / "wire.o", "-lutil")
+    image = tmp / "owner.gz"
+    image.write_bytes(gzip.compress((tmp / "owner").read_bytes(), 9, mtime=0))
+    # Match the native build: all embed names refer to the same payload.
+    names = ["owner.gz", "freebsd-amd64.gz", "freebsd-arm64.gz"]
+    deps = [arg for name in names for arg in ("--dep", name)]
     sp.run(
-        ZIG + [pack / "bundle.zig", f"-femit-bin={tmp}/bundle.o"], check=True, cwd=pack
+        [
+            *ZIG,
+            *deps,
+            f"-Mroot={SRC}/bundle.zig",
+            *(f"-M{name}={image}" for name in names),
+            f"-femit-bin={tmp}/bundle.o",
+        ],
+        check=True,
     )
-    # Native-owner configuration (-Dremote): the portable APE image is launched through /bin/sh.
     clang(
-        f"{tmp}/client-%p%c.profraw",
-        [SRC / "client.c", SRC / "ssh.c", tmp / "bundle.o"],
         tmp / "zzh",
         "-DZZH_NATIVE_OWNER",
         "-fpie",
         "-pie",
+        SRC / "client.c",
+        SRC / "ssh.c",
+        tmp / "bundle.o",
     )
 
 
 def gates(tmp):
     sp.run([tmp / "route"], check=True)
     env = dict(os.environ, ZZH_BIN=tmp / "zzh")
-    env.pop("LLVM_PROFILE_FILE", None)
     for gate in ("live", "compat"):
         sp.run([sys.executable, "-B", f"qa/{gate}.py"], check=True, cwd=ROOT, env=env)
 
@@ -99,8 +91,7 @@ def report(tmp):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1:
-        sys.exit(__doc__)
+    os.environ.pop("LLVM_PROFILE_FILE", None)
     with tempfile.TemporaryDirectory(prefix="zzh-cov-", dir="/tmp") as tmp:
         build(Path(tmp))
         gates(Path(tmp))

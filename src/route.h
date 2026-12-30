@@ -9,7 +9,8 @@ int stock_ssh(int argc, char **argv);
 
 // Recognize only the interactive subset we can transport. This is not a
 // validator. On any ambiguity OpenSSH gets the *original*, untouched argv.
-static char *options[100], *host, *command;
+enum { MAX_OPTIONS = 100, TRANSPORT_ARGS = MAX_OPTIONS + 16 };
+static char *options[MAX_OPTIONS], *host, *command;
 static int count;
 static bool terminal_request(int argc, char **argv) {
     bool tty = false;
@@ -18,7 +19,7 @@ static bool terminal_request(int argc, char **argv) {
         char *arg = argv[i++];
         if (!strcmp(arg, "--"))
             break;
-        if (!arg[1] || count > 98)
+        if (!arg[1] || count > MAX_OPTIONS - 2)
             return false;
         if (!strcmp(arg, "-t") || !strcmp(arg, "-tt")) {
             tty = true;
@@ -76,4 +77,34 @@ static bool terminal_request(int argc, char **argv) {
         tail += len;
     }
     return true;
+}
+
+// OpenSSH uses the first value for each setting. Put transport requirements
+// before user options, and force noninteractive, pinned retries only on resume.
+static int transport_args(char *args[TRANSPORT_ARGS], char *exe, char *script, bool resume) {
+    int a = 0;
+    args[a++] = exe;
+    args[a++] = "-T";
+    args[a++] = "-e";
+    args[a++] = "none";
+    args[a++] = "-oRemoteCommand=none";
+#ifndef _WIN32
+    // Windows OpenSSH rejects multiplexing options.
+    args[a++] = "-oControlPath=none";
+    args[a++] = "-oControlMaster=no";
+#endif
+    args[a++] = "-oServerAliveInterval=3";
+    args[a++] = "-oServerAliveCountMax=3";
+    if (resume) {
+        args[a++] = "-oBatchMode=yes";
+        args[a++] = "-oConnectTimeout=5";
+        args[a++] = "-oStrictHostKeyChecking=yes";
+    }
+    for (int i = 0; i < count; i++)
+        args[a++] = options[i];
+    args[a++] = "--";
+    args[a++] = host;
+    args[a++] = script;
+    args[a] = NULL;
+    return a;
 }

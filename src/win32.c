@@ -202,7 +202,7 @@ static bool quote(char **out, const char *arg) {
 
 // Stock Windows OpenSSH. The path is probed so a missing optional feature
 // cannot silently launch something else from PATH.
-static const char *ssh_exe(void) {
+static char *ssh_exe(void) {
     static char path[MAX_PATH];
     UINT n = GetSystemDirectoryA(path, MAX_PATH);
     if (n && n + sizeof("\\OpenSSH\\ssh.exe") <= MAX_PATH) {
@@ -238,39 +238,17 @@ static void hangup(struct link *link) {
     }
 }
 
-// Windows OpenSSH has no ControlMaster multiplexing, and an unknown ssh_config
-// option is fatal there, so those two suppressors are dropped; every other
-// option matches src/client.c.
 static bool connect_ssh(bool resume, struct link *link) {
     char script[2048];
-    int n = bootstrap(script, sizeof script, session, resume);
-    if (n < 0 || (size_t)n >= sizeof script)
+    if (bootstrap(script, sizeof script, session, resume) < 0)
         return false;
-    const char *args[128];
-    int a = 0;
-    args[a++] = ssh_exe();
-    if (!args[0]) {
+    char *exe = ssh_exe();
+    if (!exe) {
         fputs("zzh: Windows OpenSSH client not installed\n", stderr);
         return false;
     }
-    args[a++] = "-T";
-    args[a++] = "-e";
-    args[a++] = "none";
-    args[a++] = "-oRemoteCommand=none";
-    args[a++] = "-oServerAliveInterval=3";
-    args[a++] = "-oServerAliveCountMax=3";
-    if (resume) {
-        args[a++] = "-oBatchMode=yes";
-        args[a++] = "-oConnectTimeout=5";
-        args[a++] = "-oStrictHostKeyChecking=yes";
-    }
-    for (int i = 0; i < count && a < 126; i++)
-        args[a++] = options[i];
-    args[a++] = "--";
-    args[a++] = host;
-    args[a++] = script;
-    args[a] = NULL;
-
+    char *args[TRANSPORT_ARGS];
+    int a = transport_args(args, exe, script, resume);
     size_t room = 1;
     for (int i = 0; i < a; i++)
         room += strlen(args[i]) * 2 + 3;
