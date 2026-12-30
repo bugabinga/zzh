@@ -13,11 +13,49 @@ No root, extra ports or server setup.
 Keep the terminal open and use a known host that accepts key login without a prompt.
 
 If your fingers type `ssh` anyway, use `alias ssh = zzh` in Nushell or `alias ssh=zzh` in Bash.
-That comes close to ssh but is not a replacement: zzh starts by running a script on the server.
-Servers without a shell, such as switches or restricted accounts, may answer differently or not at all.
-Use `^ssh` or `command ssh` there.
-Pipes, forwarding, shared connections and ordinary remote commands use plain OpenSSH without recovery.
+That comes close to ssh but is not a replacement; see the [known limitations](#known-limitations).
+`^ssh` or `command ssh` always reaches the original.
 After 24 hours offline the helper closes the remote terminal.
 If your computer died meanwhile, log in again and zzh offers to return you to that shell.
 
-[Recovery limits and exceptions](DESIGN.md#keep-typing-ssh) · [MIT](LICENSE)
+## Known limitations
+
+### Works as in ssh, but does not reconnect
+
+zzh hands these logins to plain ssh, currently without telling you.
+
+| You use | Why zzh steps aside |
+|---|---|
+| Agent forwarding (`-A`, `ForwardAgent`) | Each connection gives the server a new address for your keys. Your old shell would keep the dead one. |
+| X11 forwarding (`-X`, `-Y`, `ForwardX11`) | The same, for windows. |
+| Port forwarding (`-L`, `-R`, `-D` and their settings) | Not built. Connections inside the tunnel would break anyway. |
+| Connection sharing (`-M`, `-S`, `ControlPath`) | Other sessions depend on that connection. zzh must be able to drop it. |
+| `RemoteCommand`, `LocalCommand` | They would run again on every reconnect. |
+| Remote commands without `-t`, pipes, `-N`, `-f` | There is no terminal to keep. |
+| Your own escape character (`-e`, `EscapeChar`) | zzh only knows `~`. |
+| Logins as `git` or `aur` | Those services have no shell. |
+
+### Not possible, for security
+
+| ssh can | zzh |
+|---|---|
+| Ask for a password, code or key touch | At first login, yes. Reconnecting happens unattended and needs a key that works without a prompt. |
+| Accept an unknown or changed host key | Never while reconnecting. With `UserKnownHostsFile /dev/null` it steps aside. |
+| Hide your typing rhythm from the network | Cannot: ssh only does this for a terminal it owns. The contents stay encrypted. |
+| End the session when the connection ends | **A lost connection is not a logout.** The shell and its programs stay for up to 24 hours, and whoever can log in to the account can return to them. Type `exit` when you are done. |
+
+### Different, because zzh reconnects
+
+| In ssh | In zzh |
+|---|---|
+| Any server that accepts a login | The server must run a script. Switches, restricted accounts and similar may answer differently or not at all. |
+| `SSH_CONNECTION` and `SSH_CLIENT` are current | They describe the first connection, even after you change networks. |
+| An administrator or a server limit can cut you off | zzh logs in again. |
+| "Last login" and other login messages | Missing, and login records can differ: the helper opens the terminal, not the ssh server. |
+| Escapes such as `~?`, `~C` and `~^Z` | Only `~.` to quit and `~~` for a tilde. |
+| Leaves nothing behind | Keeps a small helper in `~/.cache/zzh` on the server, one per zzh version. |
+
+Not tested across a reconnect: `Tunnel` and Kerberos ticket forwarding (`GSSAPIDelegateCredentials`).
+The Windows client does not read your ssh settings, so it cannot step aside for them. It hands over logins with `-o`, and never offers to return to an old session.
+
+[How it works, and what a server needs](DESIGN.md) · [MIT](LICENSE)

@@ -143,10 +143,9 @@ This can evaluate `Match exec` twice.
 
 Logins as `git` or `aur` go straight to OpenSSH, because those services have no shell.
 The Windows client only recognizes `git@host` and `aur@host`.
-Use the bypass for other servers without a shell, such as switches, and for restricted accounts.
-They may refuse the script, hide their greeting or wait up to two minutes without showing a menu.
-OpenSSH’s keystroke timing protection does not apply: it needs a terminal that ssh itself owns.
-The helper supplies the PTY instead of sshd, so login messages, terminal modes, accounting and escapes can differ.
+Without a shell, a server may refuse the script, hide its greeting or wait up to two minutes without showing a menu.
+What differs from ssh, and why, is listed for users under [known limitations](README.md#known-limitations).
+Update that list with every change to [routing](src/route.zig).
 
 ## When the link drops
 
