@@ -449,6 +449,22 @@ open('recover','x').close()"""
             app.finish(255)
             marker.unlink()
             cfg.write_text(original)
+    # Repeated refusals get an address banned. A locked key earns one attempt
+    # per minute at most, and cancelling must still work meanwhile.
+    attempts = d / "attempts"
+    proxy = original.split("ProxyCommand ")[1].splitlines()[0]
+    (d / "counted").write_text(f"echo >>{attempts}\nexec {proxy}\n")
+    cfg.write_text(original.replace(proxy, f"/bin/sh {d}/counted"))
+    with Session(d, "echo online; read x") as app:
+        app.read(b"online")
+        (d / "id").rename(d / "locked")
+        app.cut()
+        time.sleep(3)
+        app.send(b"~.")
+        app.finish(255)
+        (d / "locked").rename(d / "id")
+    assert attempts.read_text() == "\n\n", "first login, then one refused retry"
+    cfg.write_text(original)
     print("cancel frozen and offline sessions · terminal restored", flush=True)
 
 

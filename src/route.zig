@@ -123,6 +123,8 @@ pub const Config = struct {
                 if (!config.escapes and !mem.eql(u8, value, "none")) return null;
             }
             if (among(key, &.{ "remotecommand", "localcommand", "controlpath", "localforward", "remoteforward", "dynamicforward" }) or
+                // Git services offer no shell and refuse our bootstrap.
+                (mem.eql(u8, key, "user") and among(value, &.{ "git", "aur" })) or
                 (mem.eql(u8, key, "sessiontype") and !mem.eql(u8, value, "default")) or
                 (mem.eql(u8, key, "forwardagent") and !mem.eql(u8, value, "no")) or
                 (mem.eql(u8, key, "userknownhostsfile") and among(value, &.{ "/dev/null", "none" })) or
@@ -235,6 +237,7 @@ test "config opts in only on an effective tty and owned escapes" {
         \\forkafterauthentication no
         \\controlmaster false
         \\port 22
+        \\user gitta
         \\
     ;
     try testing.expectEqual(Config{ .tty = true, .escapes = true }, Config.parse(accepted));
@@ -249,6 +252,8 @@ test "config opts in only on an effective tty and owned escapes" {
         "requesttty", // no value
         "requesttty\tauto",
         "escapechar ^]",
+        "user git",
+        "user aur",
         "remotecommand echo hi",
         "localcommand x",
         "controlpath /tmp/mux",

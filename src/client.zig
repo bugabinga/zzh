@@ -92,11 +92,33 @@ fn handshake(resuming: bool, helper: *?*const bundle.Image) Reply {
     return .failed;
 }
 
+// Why ssh could not resume. Unknown reasons count as unreachable.
+pub const Failure = enum { unreachable_host, interrupted, denied };
+
 const Retry = struct {
     deadline: i64 = 0,
     delay: i32 = 250,
+    refusals: u8 = 0,
+    refused_at: i64 = 0,
 
-    fn wait(self: *Retry) void {
+    // Banning tools commonly block an address for 3 to 5 refusals in 10 minutes.
+    // Attempts that never reach the server are free; refusals get two at most.
+    fn wait(self: *Retry, failure: Failure) void {
+        const window = 600_000;
+        if (failure != .unreachable_host) {
+            const now = os.millis();
+            if (now - self.refused_at > window) self.refusals = 0;
+            self.refused_at = now;
+            self.refusals += 1;
+            // One minute to unlock a key. An interrupted login may retry at once.
+            const pause: i64 = if (self.refusals > 1) window else if (failure == .denied) 60_000 else 0;
+            while (!os.stopped()) {
+                const left = now + pause - os.millis();
+                if (left <= 0) break;
+                _ = os.wait(null, @intCast(left));
+            }
+            if (pause != 0) return;
+        }
         _ = os.wait(null, 250);
         _ = os.wait(null, self.delay - 250); // a keypress ends this early
         self.delay = @min(8000, self.delay * 2);
@@ -152,7 +174,7 @@ fn session(id: *const [16]u8) ?u8 {
                 helper = null; // the cache changed: check everything again
             }
             if (reply == .gone or !resuming) break;
-            retry.wait();
+            retry.wait(os.failure());
             continue;
         }
         if (!resuming and !os.raw()) break;
@@ -167,14 +189,17 @@ fn session(id: *const [16]u8) ?u8 {
                 break;
             },
             .lost => {
-                if (peer.synced) retry = .{};
+                if (peer.synced) {
+                    retry.deadline = 0;
+                    retry.delay = 250;
+                }
                 os.hangup();
                 attached = false;
                 if (retry.deadline == 0) {
                     retry.deadline = os.millis() + 1800000;
                     if (!warned) os.report("reconnecting (Ctrl-] cancels during retry)", true);
                     warned = true;
-                } else retry.wait();
+                } else retry.wait(.unreachable_host);
             },
             .invalid => break,
             .ok, .accept => unreachable,

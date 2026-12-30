@@ -164,6 +164,7 @@ fn shell(start: *const wire.Startup, tty: []const u8, cmd: [:0]const u8) !noretu
     if (saved.*) |entry| saved.* = entry + "ZZH_".len;
     if (env.get("ZZH_UMASK")) |mask| umask(try std.fmt.parseInt(u9, mask, 8));
     env.remove("ZZH_UMASK");
+    env.remove("OLDPWD"); // our cd, not the user's
     try env.set("TERM", mem.sliceTo(&start.term, 0));
     const color = mem.sliceTo(&start.color, 0);
     if (color.len != 0) try env.set("COLORTERM", color);

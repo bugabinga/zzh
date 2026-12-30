@@ -75,6 +75,9 @@ pub fn write(data: []const u8) bool {
 pub fn output(_: []const u8) bool {
     return false;
 }
+pub fn failure() client.Failure {
+    return .unreachable_host; // ssh's diagnostics are not captured here
+}
 pub fn exitStatus() u8 {
     return 255;
 }

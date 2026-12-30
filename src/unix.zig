@@ -17,6 +17,7 @@ var stop: bool = false;
 var resized: bool = false;
 var ssh: i32 = -1;
 var channel: i32 = -1;
+var errors: i32 = -1; // what a reconnecting ssh printed
 var original: ?posix.termios = null;
 var raw_mode = false;
 var inherited_pipe: ?posix.Sigaction = null;
@@ -151,17 +152,24 @@ pub fn connect(route: *const routing.Route, script: routing.Arg, resuming: bool)
     _ = route.transport(&args, "ssh", script, resuming);
     var pair: [2]i32 = undefined;
     if (!io.ok(sys.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &pair))) return false;
+    // Never splice diagnostic text into an interrupted VT sequence. Keep it to
+    // learn why a reconnect failed; a full pipe drops text, never stalls ssh.
+    var log: [2]i32 = .{ -1, -1 };
+    if (resuming and io.ok(sys.pipe(&log))) for (log) |fd| io.nonblock(fd) catch {};
     ssh = io.fork() catch -1;
     if (ssh == 0) {
         for (0..2) |fd| redirect(pair[1], @intCast(fd));
         for (&pair) |*fd| io.close(fd);
-        // Never splice diagnostic text into an interrupted VT sequence.
-        if (resuming and isatty(2)) discard(2);
+        if (log[1] >= 0) redirect(log[1], 2) else if (resuming) discard(2);
+        for (&log) |*fd| io.close(fd);
         io.signal(.HUP, posix.SIG.IGN); // Keep the channel open to deliver stop on terminal loss.
         restorePipe();
         io.exit(exec(@ptrCast(&args)));
     }
     io.close(&pair[1]);
+    io.close(&log[1]);
+    io.close(&errors);
+    errors = log[0];
     channel = pair[0];
     if (ssh < 0) io.close(&channel);
     return ssh > 0;
@@ -223,6 +231,25 @@ pub fn output(data: []const u8) bool {
 }
 pub fn write(data: []const u8) bool {
     return send(channel, data);
+}
+pub fn failure() client.Failure {
+    var used: usize = 0;
+    while (used < settings.len) {
+        const got = io.check(sys.read(errors, settings[used..].ptr, settings.len - used)) catch |err|
+            if (err == error.Interrupted) continue else break;
+        if (got == 0) break;
+        used += got;
+    }
+    if (!isatty(2)) io.writeAll(2, settings[0..used]) catch {};
+    // A dead jump host also reports the target as closed: check it first.
+    const table = .{
+        .{ client.Failure.unreachable_host, .{ "connect to host", "resolve hostname", "connect failed" } },
+        .{ client.Failure.denied, .{"Permission denied"} },
+        .{ client.Failure.interrupted, .{ "closed by", "reset by", "verification failed", "kex_exchange" } },
+    };
+    inline for (table) |row| inline for (row[1]) |phrase|
+        if (mem.find(u8, settings[0..used], phrase) != null) return row[0];
+    return .unreachable_host;
 }
 pub fn exitStatus() u8 {
     io.close(&channel);

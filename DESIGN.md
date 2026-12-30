@@ -139,8 +139,10 @@ Ordinary remote commands, pipes, redirected output, forwarding switches and unkn
 On POSIX, zzh asks `ssh -G` about interactive candidates and defers to OpenSSH for settings such as agent forwarding, connection sharing or `RemoteCommand`.
 This can evaluate `Match exec` twice.
 
-Use the bypass for restricted accounts.
+Logins as `git` or `aur` go straight to OpenSSH, because those services have no shell.
+Use the bypass for other restricted accounts.
 A forced command may reject zzh’s startup script or wait up to two minutes without showing a menu.
+OpenSSH’s keystroke timing protection does not apply: it needs a terminal that ssh itself owns.
 The helper supplies the PTY instead of sshd, so login messages, terminal modes, accounting and escapes can differ.
 
 ## When the link drops
@@ -150,6 +152,7 @@ The helper supplies the PTY instead of sshd, so login messages, terminal modes, 
   A program that ignores its input can cause one needless reconnect; nothing is lost.
   Retries stay silent to avoid interrupting terminal escape sequences.
   The client and helper each wait about 30 minutes from detecting the disconnect.
+  If the server refuses the login, zzh tries again after one minute, then every ten, because servers ban addresses that keep failing.
 - **Type:** zzh queues up to 64 KiB of input and 4 MiB of output.
   A full queue pauses its producer until space returns.
 - **Quit:** press Enter then `~.` while input space remains.
