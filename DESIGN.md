@@ -19,25 +19,23 @@ The [wire engine](src/wire.zig) owns startup encoding, framing, replay and recei
 Only the adapters touch native handles, terminal modes and OS readiness APIs.
 POSIX polls descriptors; Windows must keep buffers alive until overlapped I/O completes or is cancelled.
 
-Every native client embeds the same [Cosmopolitan](https://github.com/jart/cosmopolitan/tree/5.1.0) Actually Portable Executable (APE).
-It contains x86-64 and ARM64 code, including a freestanding Zig wire engine for each CPU.
-There is no native helper build or OS-specific upload.
-
-Two details matter when updating Cosmopolitan 5.1.0:
-
-- Its [posix_openpt](https://github.com/jart/cosmopolitan/blob/5.1.0/libc/calls/posix_openpt.c) passes the Linux `O_NOCTTY` bit directly to FreeBSD, where it means `O_NOFOLLOW` and fails with `EINVAL`.
-  The linker wrapper drops that bit because the allocator is already a non-leader.
-- Its [sendmsg](https://github.com/jart/cosmopolitan/blob/5.1.0/libc/sock/sendmsg.c) passes ancillary data through unchanged.
-  The owner lays out the descriptor header for the running kernel, since Linux and BSD disagree about the width of `cmsg_len`.
+Every client carries the same set of native helpers, built from one source tree.
+Linux helpers link musl statically; macOS and BSD helpers use system libraries.
+FreeBSD 14 and 15 have different libutil versions, so the owner resolves `forkpty` at runtime.
+Separate gzip streams let the client send one image directly without extracting an archive.
+The build rejects a combined compressed payload of 2 MB or more.
+In a Zig 0.17.1 build the 26 helpers totalled 624,093 bytes compressed.
+The first upload to Linux x86-64 was 25,246 bytes before SSH overhead.
 
 ## Start once, attach many times
 
-1. The [bootstrap](src/bundle.zig) checks the CPU and requests the compressed APE only on a cache miss.
+1. The [bootstrap](src/bundle.zig) requests the matching compressed helper if the cached copy is missing or fails a startup probe.
+   Linux checks the ELF class, byte order and machine of `/bin/sh`; other systems use `uname`.
    The script contains a random session ID, not the user command.
    Only an explicit refusal before submission permits a stock SSH retry.
 2. The [owner](src/owner.c) receives the terminal settings and command through SSH and keeps the PTY master open.
    Fork a non-leader → `forkpty` → detach the owner with `setsid`.
-   Reversing the order can give the owner the controlling terminal instead of the shell under [Cosmopolitan](https://github.com/jart/cosmopolitan/blob/5.1.0/libc/calls/openpty.c).
+   Reversing the order can give the owner the controlling terminal instead of the shell.
 3. A replacement SSH connection passes its descriptors to the owner via `SCM_RIGHTS` on a private Unix socket.
    No relay or public listener is needed.
    Resume never starts a replacement shell.
@@ -89,30 +87,28 @@ The fixtures supply disposable keys and private homes.
   It needs Bash and Nushell.
   Set `ZZH_CUTS` for more disconnects; process timing and packet loss are not deterministic.
 - `zig build coverage` uses Clang, llvm-profdata and llvm-cov to measure the POSIX client adapter on Linux.
-  It links the production Zig object and runs the real APE, but neither Zig nor the helper is instrumented.
+  It links the production Zig object and runs the real helper, but neither Zig nor the helper is instrumented.
 - `zig build hangup` exercises terminal loss over TCP; `zig build bench` reports byte-checked five-trial medians.
 
 ## Platform evidence
 
 The client target does not determine the remote target.
-The [platform matrix](qa/platforms.py) checks that each linked client contains exactly one APE and compares its SHA-256 across targets.
+The [platform matrix](qa/platforms.py) checks that each linked client contains the same 26 distinct helpers by SHA-256.
 
-- Linux x86-64: native client and real SSH to the x86-64 APE.
+- Linux x86-64: native client and real SSH to the x86-64 helper.
   `zig build impaired` adds 40 ms delay and 1% loss per direction via an isolated KVM router.
   It needs Python 3.12+, QEMU, TAP, namespaces, iproute2, socat, cpio and an installed kernel with netem modules.
-- `python -B qa/platforms.py --cross` exercises 18 Linux client targets, including 17 under QEMU user emulation, against the x86-64 APE using the host kernel, shell and OpenSSH.
-  `zig build live-arm` runs the same APE via `qemu-aarch64` and its ARM64 loader.
-- `zig build freebsd` checks the uploaded APE against the build artifact and verifies the same shell PID and PTY after an SSH kill in a FreeBSD 15.2 amd64 guest.
+- `python -B qa/platforms.py --cross` exercises 18 Linux client targets, including 17 under QEMU user emulation, with matching Linux helpers using the host kernel, shell and OpenSSH.
+  `zig build live-arm` runs the ARM64 helper via `qemu-aarch64` with the native client.
+- `zig build freebsd` checks the uploaded FreeBSD helper against the build artifact and verifies the same shell PID and PTY after an SSH kill in a FreeBSD 15.2 amd64 guest.
   It needs KVM, QEMU, genisoimage, xz, loopback port 2222 and ≈3 GiB free in `/tmp` (636 MiB download).
 - Cross-linked clients only: macOS, FreeBSD, NetBSD, OpenBSD and Windows on x86-64 and ARM64.
   A successful client link says nothing about a remote PTY on that OS.
 
 Other remote CPUs get plain SSH, not recovery.
 The helper needs Unix PTYs and descriptor passing, so Windows is not a supported remote.
-An accepted CPU does not guarantee that the host can load the APE.
-In particular, Cosmopolitan 5.1.0 does not target ARM64 NetBSD or OpenBSD.
-The toolchain lists OpenBSD 7.3; Apple Silicon may need a compiler.
-A loader failure after upload can end the login instead of falling back.
+The macOS, NetBSD, OpenBSD and FreeBSD ARM64 helpers are cross-linked only.
+A matching CPU does not guarantee a compatible OS version, loader or instruction set.
 
 For hands-on checks on x86-64 Arch, run `qa/workloads.sh setup` on the test host, then run that script through `zzh -t` with `vim`, `htop` or `doom`.
 Finish with `qa/workloads.sh clean`.
@@ -153,7 +149,7 @@ Resume requires the same host and account, a known host key and noninteractive a
 Password or touch prompts can prevent recovery even after a successful login.
 The server must let the helper survive logout.
 
-The remote needs `sh`, `gzip`, `head -c`, `stat`, PTYs, Unix sockets and an executable, account-owned `~/.cache/zzh` (0700).
+The remote needs `sh`, `od` (Linux), `gzip`, `head -c`, `stat`, PTYs, Unix sockets and an executable, account-owned `~/.cache/zzh` (0700).
 A refused deployment can cost a second login, every time on a `noexec` cache.
 zzh never resubmits your command after sending it.
 
@@ -161,8 +157,8 @@ zzh never resubmits your command after sending it.
 
 On Linux x86-64 use Zig 0.17.1 and gzip.
 Tests use Python 3.11+ and executable temporary space.
-Building the client also uses sh, curl, unzip, flock, GNU coreutils and find for a verified, cached Cosmocc 5.1.0 download (444 MB).
-The first upload is about 169 kB.
+No helper download or remote compiler is needed.
+The v0.0.0 prerelease predates this packaging change.
 
 | Goal | Command |
 |---|---|

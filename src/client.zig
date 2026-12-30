@@ -99,10 +99,10 @@ fn handshake(resuming: bool) Reply {
         const last = banner[used - 10 .. used];
         if (!resuming and std.mem.eql(u8, last, "ZZH1:skip\n")) return .refused;
         if (std.mem.eql(u8, last, "ZZH1:gone\n")) return .gone;
-        if (!sent and std.mem.eql(u8, last, "ZZH1:send\n")) {
-            if (!os_write(bundle.data, bundle.data.len)) return .failed;
+        if (!sent) if (bundle.requested(last)) |data| {
+            if (!os_write(data.ptr, data.len)) return .failed;
             sent = true;
-        }
+        };
         if (resuming and std.mem.eql(u8, last, "ZZH1:live\n")) return .ready;
         if (!resuming and std.mem.eql(u8, last, "ZZH1:init\n"))
             return if (submit()) .ready else .failed;
@@ -135,7 +135,8 @@ fn connected() Event {
 }
 
 fn session(id: *const [16]u8, exe: Arg) ?c_int {
-    const image = bundle.hash();
+    var buf: [8192]u8 = undefined;
+    const prefix = bundle.prepare(&buf) catch return 255;
     os_geometry(&size);
     var retry: Retry = .{};
     var resuming = false;
@@ -145,8 +146,9 @@ fn session(id: *const [16]u8, exe: Arg) ?c_int {
     var status: c_int = -1;
     while (!os_stopped()) {
         if (retry.deadline != 0 and os_millis() >= retry.deadline) break;
-        var buf: [2048]u8 = undefined;
-        const script = bundle.script(&buf, image, std.fmt.bytesToHex(id.*, .lower), resuming) catch break;
+        var tail = std.Io.Writer.fixed(buf[prefix.len..]);
+        tail.print("{s} {s}'\x00", .{ if (resuming) "resume" else "start", std.fmt.bytesToHex(id.*, .lower) }) catch break;
+        const script = buf[0 .. prefix.len + tail.end - 1 :0];
         var args: [routing.transport_args]?Arg = undefined;
         const count = route.transport(&args, exe, script.ptr, resuming);
         if (windows) {

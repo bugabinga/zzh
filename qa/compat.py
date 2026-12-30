@@ -114,6 +114,17 @@ def policies(d):
         )
         app.finish(255)
     run.write_text(original)
+    (cached,) = (d / "home/.cache/zzh").glob("h-*")
+    owner = cached.read_bytes()
+    cached.write_bytes(b"#!/bin/sh\nexit 127\n")
+    with Session(d, "echo once >> repaired; echo READY; read x; echo back:$x") as app:
+        app.read(b"READY")
+        app.cut()
+        app.send(b"yes\r")
+        app.read(b"back:yes")
+        app.finish()
+    assert cached.read_bytes() == owner
+    assert (d / "home/repaired").read_bytes() == b"once\n"
     print(
         "forced command once · failed upload · SSH_TTY · TMPDIR · tty modes · signal exit",
         flush=True,

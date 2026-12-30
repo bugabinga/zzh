@@ -1,4 +1,4 @@
-"""POSIX adapter coverage with the production Zig object and embedded APE."""
+"""POSIX adapter coverage with the production Zig object and embedded helpers."""
 
 import os
 import subprocess as sp

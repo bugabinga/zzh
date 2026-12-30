@@ -47,11 +47,14 @@ LogLevel ERROR
         (d / "run").write_text(f"""cd {home} || exit 1
 exec env -i HOME={home} SHELL=/bin/sh USER="$(id -un)" PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/sh -c "$SSH_ORIGINAL_COMMAND"
 """)
-        if loader := os.getenv("ZZH_ARM_LOADER"):
-            # Substitute only the loader, after the normal cold upload.
-            assert all(c.isalnum() or c in "/.-_" for c in loader)
+        if cpu := os.getenv("ZZH_OWNER_QEMU"):
+            # Probe an actual ELF of the requested ABI and run the uploaded
+            # image via QEMU. The SSH daemon and shell remain host-native.
+            assert cpu.isalnum() or cpu == "aarch64_be"
+            abi = Path(os.getenv("ZZH_ABI", os.environ["ZZH_BIN"])).resolve()
+            (d / "abi").write_bytes(abi.read_bytes()[:20])
             run = d / "run"
-            replace = f"sed 's|exec /bin/sh \"|exec /usr/bin/qemu-aarch64 {loader} \"|'"
+            replace = f"sed 's|tu1 /bin/sh|tu1 {d}/abi|; s|[.]/[$]1 probe|/usr/bin/qemu-{cpu} ./$1 probe|; s|exec \"[$]PWD/|exec /usr/bin/qemu-{cpu} \"$PWD/|'"
             run.write_text(
                 run.read_text().replace(
                     "exec env -i",
@@ -232,6 +235,9 @@ def gate(d, rounds):
     cache = d / "home/.cache/zzh"
     files = list(cache.glob("h-*"))
     assert len(files) == 1
+    if os.getenv("ZZH_OWNER_QEMU"):
+        assert files[0].read_bytes()[4:6] == (d / "abi").read_bytes()[4:6]
+        assert files[0].read_bytes()[18:20] == (d / "abi").read_bytes()[18:20]
     stamp = files[0].stat().st_mtime_ns
     print(
         f"deployed helper {files[0].stat().st_size:,} B · SIGWINCH · disconnect · input · exit status · tty restored",
@@ -398,6 +404,6 @@ open('recover','x').close()"""
 
 if __name__ == "__main__":
     if len(sys.argv) == 2:
-        os.environ["ZZH_ARM_LOADER"] = str(Path(sys.argv[1]).resolve())
+        os.environ.update(ZZH_OWNER_QEMU="aarch64", ZZH_ABI=sys.argv[1])
     with lab() as directory:
         gate(directory, int(os.environ.get("ZZH_CUTS", "8")))

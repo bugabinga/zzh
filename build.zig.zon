@@ -2,6 +2,6 @@
     .name = .zzh,
     .version = "0.0.0",
     .minimum_zig_version = "0.17.1",
-    .paths = .{ "build.zig", "build.zig.zon", "cosmocc.sh", "src", "qa", "LICENSE", "README.md", "DESIGN.md" },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "qa", "LICENSE", "README.md", "DESIGN.md" },
     .fingerprint = 0x309e4c8286406e27,
 }

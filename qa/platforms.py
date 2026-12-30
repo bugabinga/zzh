@@ -1,4 +1,4 @@
-"""Exercise Linux clients against the one embedded APE. Linking alone is not runtime."""
+"""Exercise Linux clients and their matching embedded helpers. Linking alone is not runtime."""
 
 import argparse
 import hashlib
@@ -43,7 +43,7 @@ def build(prefix, target):
     )
     binary = prefix / "bin" / ("zzh.exe" if "windows" in target else "zzh")
     # Inspect the linked artifact, not the build graph. Gzip magic alone can
-    # occur inside compressed data; require a valid stream containing an APE.
+    # occur inside compressed data; require valid ELF or Mach-O images.
     data = binary.read_bytes()
     hashes = []
     pos = 0
@@ -51,13 +51,13 @@ def build(prefix, target):
         stream = zlib.decompressobj(31)
         try:
             owner = stream.decompress(data[pos:])
-            if stream.eof and owner.startswith(b"MZ"):
+            if stream.eof and owner.startswith((b"\x7fELF", b"\xcf\xfa\xed\xfe")):
                 hashes.append(hashlib.sha256(owner).hexdigest())
         except zlib.error:
             pass
         pos += 3
-    assert len(hashes) == 1, (target, hashes)
-    return hashes[0]
+    assert len(hashes) == len(set(hashes)) == len(LINUX) + 8, (target, hashes)
+    return tuple(sorted(hashes))
 
 
 def exercise(prefix, emulator):
@@ -65,7 +65,7 @@ def exercise(prefix, emulator):
         os.environ,
         ZZH_BIN=str(prefix / "bin/zzh"),
         ZZH_CLIENT_QEMU=emulator,
-        ZZH_ARM_LOADER="",
+        ZZH_OWNER_QEMU=emulator,
     )
     sp.run(
         [sys.executable, "-B", "qa/live.py"], cwd=ROOT, env=env, check=True, timeout=90
@@ -89,7 +89,7 @@ def main():
                 ap.error(f"unknown CPU {cpu}")
             emulator, abi = LINUX[cpu]
             target = f"{cpu}-linux-musl{abi}"
-            print(f"{target} → x86-64 APE", flush=True)
+            print(f"{target} client + helper", flush=True)
             hashes.add(build(prefix, target))
             exercise(prefix, emulator)
         if args.cross:
@@ -99,7 +99,7 @@ def main():
                     hashes.add(build(prefix, target))
                     print("linked only:", target, flush=True)
         assert len(hashes) == 1, hashes
-        print("Shared helper SHA-256:", hashes.pop())
+        print(len(hashes.pop()), "identical helper hashes across all clients")
 
 
 if __name__ == "__main__":

@@ -1,18 +1,30 @@
 // The only executable uploaded. No network listener, protocol interpreter for
 // shell commands, or installed service. The user's login shell owns argv policy.
 #include "io.h"
-#include <libc/dce.h>
+#if defined(__FreeBSD__)
+#include <dlfcn.h>
+#include <libutil.h>
+// Zig's FreeBSD 14 stubs link libutil.so.9. FreeBSD 15 ships .10.
+// Resolve only forkpty, using the base system library for the running OS.
+static __typeof__(&forkpty) system_forkpty(void) {
+    void *lib = dlopen("/lib/libutil.so.10", RTLD_NOW | RTLD_LOCAL);
+    if (!lib)
+        lib = dlopen("/lib/libutil.so.9", RTLD_NOW | RTLD_LOCAL);
+    return lib ? (__typeof__(&forkpty))dlsym(lib, "forkpty") : NULL;
+}
+#elif defined(__NetBSD__) || defined(__OpenBSD__) || (defined(__APPLE__) && __has_include(<util.h>))
+#include <util.h>
+#elif defined(__APPLE__)
+// Zig's Darwin libSystem stub exports forkpty but omits Apple's util.h.
+extern pid_t forkpty(int *, char *, struct termios *, struct winsize *);
+#else
 #include <pty.h>
+#endif
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
-
-// Cosmo 5.1 passes Linux O_NOCTTY straight through posix_openpt. The
-// allocator is never a session leader, so it cannot acquire a controlling tty.
-extern int __real_posix_openpt(int);
-int __wrap_posix_openpt(int flags) { return __real_posix_openpt(flags & ~O_NOCTTY); }
 
 struct startup {
     uint8_t dimensions[8];
@@ -32,28 +44,29 @@ static int attachment = -1;
 // Pass the new SSH pipes to the existing owner. The attendant waits on the
 // control socket so sshd keeps this channel alive. No relay in the data path.
 static int pipes(int s, bool sending, int fd[2]) {
-    // Cosmo passes ancillary bytes through unchanged. In 32-bit words:
-    // Linux: len 0 level type fd fd; BSD: len level type pad fd fd.
-    // Darwin omits the pad. Both APE targets are little-endian LP64.
-    const int level = IsBsd() ? 1 : 2;
-    const int data = IsXnu() ? 3 : 4;
-    const size_t len = (data + 2) * sizeof(int);
-    _Alignas(8) int control[6] = {0};
+    union {
+        struct cmsghdr align;
+        char data[CMSG_SPACE(2 * sizeof(int))];
+    } control = {0};
     char tag = 'Z';
     struct iovec vec = {&tag, 1};
-    struct msghdr m = {.msg_iov = &vec, .msg_iovlen = 1,
-                       .msg_control = control, .msg_controllen = len};
+    struct msghdr m = {.msg_iov = &vec,
+                       .msg_iovlen = 1,
+                       .msg_control = control.data,
+                       .msg_controllen = sizeof(control.data)};
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
     if (sending) {
-        control[0] = len;
-        control[level] = SOL_SOCKET;
-        control[level + 1] = SCM_RIGHTS;
-        memcpy(control + data, fd, 2 * sizeof(int));
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(2 * sizeof(int));
+        memcpy(CMSG_DATA(c), fd, 2 * sizeof(int));
         return sendmsg(s, &m, 0) == 1 ? 0 : -1;
     }
-    if (recvmsg(s, &m, 0) != 1 || tag != 'Z' || m.msg_controllen != len ||
-        control[0] != (int)len || control[level] != SOL_SOCKET || control[level + 1] != SCM_RIGHTS)
+    if (recvmsg(s, &m, 0) != 1 || tag != 'Z' || !(c = CMSG_FIRSTHDR(&m)) ||
+        c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS ||
+        c->cmsg_len != CMSG_LEN(2 * sizeof(int)))
         return -1;
-    memcpy(fd, control + data, 2 * sizeof(int));
+    memcpy(fd, CMSG_DATA(c), 2 * sizeof(int));
     return 0;
 }
 
@@ -152,11 +165,15 @@ static cc_t control(const struct tty_modes *modes, uint8_t c) {
 
 static int owner(int listener, struct winsize *w, const struct tty_modes *modes, char *cmd,
                  const char *term, const char *color) {
-    // Do not call setsid before forkpty. Cosmo opens the slave without
-    // O_NOCTTY, which would give it to the owner rather than the shell.
+    // Stay a non-leader while opening the slave. Only the child should own it.
     int master;
     char name[4096];
+#ifdef __FreeBSD__
+    __typeof__(&forkpty) create = system_forkpty();
+    child = create ? create(&master, name, NULL, w) : -1;
+#else
     child = forkpty(&master, name, NULL, w);
+#endif
     if (child < 0) {
         (void)SAY("cannot create PTY");
         return 1;
@@ -225,9 +242,19 @@ static int owner(int listener, struct winsize *w, const struct tty_modes *modes,
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "probe")) {
+#ifdef __FreeBSD__
+        if (!system_forkpty())
+            return 1;
+#endif
+        return write(1, "zzh", 3) != 3;
+    }
     if (argc != 3 || strlen(argv[2]) != 32 || strspn(argv[2], "0123456789abcdef") != 32)
         return 64;
     address.sun_family = AF_UNIX;
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+    address.sun_len = sizeof(address);
+#endif
     strcpy(address.sun_path, argv[2]);
     int s = socket(AF_UNIX, SOCK_STREAM, 0);
     if (s < 0)
