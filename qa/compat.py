@@ -94,8 +94,9 @@ def configured(d):
 
 def inheritance(d):
     # A language runtime may adjust limits or signals at startup. The shell must
-    # get exactly what stock ssh gives it.
-    cmd = "echo START; ulimit -a; umask; grep Sig[BI] /proc/$$/status; echo END"
+    # get exactly what stock ssh gives it. Read signals from the child: dash
+    # blocks them all for a moment while it forks.
+    cmd = "echo START; ulimit -a; umask; grep Sig[BI] /proc/self/status; echo END"
     results = []
     for binary in ("ssh", BIN):
         with Session(d, None, argv=[binary, "-tt", "-F", d / "cfg", "lab", cmd]) as app:
