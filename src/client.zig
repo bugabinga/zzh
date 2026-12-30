@@ -165,7 +165,9 @@ const Retry = struct {
         }
         self.pause(250);
         // Typing, even during the attempt, asks for the next one right away.
-        if (peer.next == self.typed) _ = os.wait(null, self.delay - 250);
+        // Input that still waits keeps the pauses short.
+        const longest: i32 = if (peer.next != peer.base) 2000 else 8000;
+        if (peer.next == self.typed) _ = os.wait(null, @min(self.delay, longest) - 250);
         self.typed = peer.next;
         self.delay = @min(8000, self.delay * 2);
     }
