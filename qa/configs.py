@@ -130,6 +130,8 @@ VALUES = {
     # Vendor patches: Debian, Apple.
     "GSSAPIKexAlgorithms": ["gss-group14-sha256-"],
     "UseKeychain": FLAG,
+    "AppleMultiPath": FLAG,
+    "NoHostAuthenticationForProxyCommand": FLAG,
     "AddKeysToAgent": [*FLAG, "ask", "1h"],
     **dict.fromkeys(
         [
