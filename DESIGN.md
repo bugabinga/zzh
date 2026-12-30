@@ -27,8 +27,8 @@ OpenBSD builds [opt out of branch-target enforcement](src/openbsd.zig), because 
 Shells inherit the limits, umask and signals that stock SSH would give them; `compat` compares the two.
 Separate gzip streams let the client send one image directly without extracting an archive.
 The build rejects a combined compressed payload of 2 MB or more.
-In a Zig 0.17.1 build the 26 helpers totalled 237,052 bytes compressed.
-The first upload to Linux x86-64 was 7,944 bytes before SSH overhead.
+In a Zig 0.17.1 build the 26 helpers totalled 237,786 bytes compressed.
+The first upload to Linux x86-64 was 8,013 bytes before SSH overhead.
 
 ## Start once, attach many times
 
@@ -41,13 +41,14 @@ The first upload to Linux x86-64 was 7,944 bytes before SSH overhead.
 3. A replacement SSH connection passes its descriptors to the owner via `SCM_RIGHTS` on a private Unix socket.
    No relay or public listener is needed.
    Resume never starts a replacement shell.
+   It runs the helper the first login chose and repeats the bootstrap checks only if that file is gone.
 
 ## Replay rules
 
 [The wire engine](src/wire.zig) runs in both processes.
 Each direction has a bounded journal with 64-bit byte offsets.
 Each record carries a kind, payload length and cumulative receipt for the opposite direction.
-Bootstrap integers are little-endian; framed integers are big-endian.
+All integers are big-endian.
 
 - Advance delivery by successful **sink writes**, not network reads.
   A PTY accepting keys does not prove a program acted on them.

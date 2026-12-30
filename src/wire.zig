@@ -8,10 +8,25 @@ const codec = @import("block");
 const block = 16384;
 const header = 11;
 const Kind = enum(u8) { sync = 1, bytes, ack, resize, exit, finished, stop, compressed };
-pub const Window = extern struct { rows: u16, cols: u16, x: u16, y: u16 };
+pub const Window = extern struct {
+    rows: u16,
+    cols: u16,
+    x: u16,
+    y: u16,
 
-// Before the first frame both sides exchange one byte-aligned little-endian
-// header. Never cast its unaligned length field to a native integer.
+    fn encode(self: Window, out: *[8]u8) void {
+        inline for (@typeInfo(Window).@"struct".field_names, 0..) |name, i|
+            mem.writeInt(u16, out[i * 2 ..][0..2], @field(self, name), .big);
+    }
+    fn decode(in: *const [8]u8) Window {
+        var self: Window = undefined;
+        inline for (@typeInfo(Window).@"struct".field_names, 0..) |name, i|
+            @field(self, name) = mem.readInt(u16, in[i * 2 ..][0..2], .big);
+        return self;
+    }
+};
+
+// Precedes the first frame. Byte-aligned: never cast length to an integer.
 pub const Startup = extern struct {
     dimensions: [8]u8,
     modes: [9]u8 = @splat(0),
@@ -21,19 +36,15 @@ pub const Startup = extern struct {
 
     pub fn init(window: Window, len: usize) Startup {
         var result: Startup = .{ .dimensions = undefined, .length = undefined };
-        inline for (@typeInfo(Window).@"struct".field_names, 0..) |name, i|
-            mem.writeInt(u16, result.dimensions[i * 2 ..][0..2], @field(window, name), .little);
-        mem.writeInt(u32, &result.length, @intCast(len), .little);
+        window.encode(&result.dimensions);
+        mem.writeInt(u32, &result.length, @intCast(len), .big);
         return result;
     }
 
     pub fn decode(self: *const Startup) ?struct { Window, usize } {
-        const len = mem.readInt(u32, &self.length, .little);
+        const len = mem.readInt(u32, &self.length, .big);
         if (len > 65536 or self.term[0] == 0 or self.term[127] != 0 or self.color[63] != 0) return null;
-        var window: Window = undefined;
-        inline for (@typeInfo(Window).@"struct".field_names, 0..) |name, i|
-            @field(window, name) = mem.readInt(u16, self.dimensions[i * 2 ..][0..2], .little);
-        return .{ window, len };
+        return .{ .decode(&self.dimensions), len };
     }
 };
 
@@ -157,7 +168,7 @@ pub fn Wire(comptime role: Role) type {
             return if (self.ready.len == 0) incoming[self.have..self.want] else incoming[0..0];
         }
 
-        // Return 1 for a resize, 2 for peer termination and -1 for a protocol error.
+        // Fills window only for .resize. An .end means the peer is done.
         pub fn received(self: *Self, n: usize, window: *Window) Result {
             const incoming = &self.buffers.incoming;
             self.have += n;
@@ -189,9 +200,7 @@ pub fn Wire(comptime role: Role) type {
                 },
                 .resize => {
                     if (!owner or data.len != 8) return .invalid;
-                    inline for (@typeInfo(Window).@"struct".field_names, 0..) |field, i| {
-                        @field(window, field) = mem.readInt(u16, data[i * 2 ..][0..2], .big);
-                    }
+                    window.* = .decode(data[0..8]);
                 },
                 .exit => {
                     if (owner or data.len != 1) return .invalid;
@@ -243,9 +252,7 @@ pub fn Wire(comptime role: Role) type {
                 self.frame(if (self.finished) .finished else .stop, 0);
                 self.final_sent = true;
             } else if (self.resize) {
-                inline for (@typeInfo(Window).@"struct".field_names, 0..) |field, i| {
-                    mem.writeInt(u16, self.buffers.outgoing[header + i * 2 ..][0..2], @field(self.size, field), .big);
-                }
+                self.size.encode(self.buffers.outgoing[header..][0..8]);
                 self.resize = false;
                 self.frame(.resize, 8);
             } else if (self.sent < self.next) {
@@ -284,7 +291,6 @@ pub fn Wire(comptime role: Role) type {
     };
 }
 
-// The owner builds this file as its root; the client imports it.
 const TestWire = Wire(.client);
 
 test "malformed sync cannot retire journal bytes before the next attachment" {
@@ -369,20 +375,20 @@ test "a delayed receipt bounds sleep, but cannot outlive its attachment" {
     try std.testing.expectEqual(@backingInt(Kind.ack), p[0]);
 }
 
-test "startup is byte aligned and little endian, with bounded command and environment" {
+test "startup is byte aligned and big endian, with bounded command and environment" {
     const expect = std.testing.expectEqual;
     try expect(213, @sizeOf(Startup));
     var start = Startup.init(.{ .rows = 24, .cols = 300, .x = 0, .y = 7 }, 65536);
-    try expect([_]u8{ 24, 0, 44, 1, 0, 0, 7, 0 }, start.dimensions);
-    try expect([_]u8{ 0, 0, 1, 0 }, start.length);
+    try expect([_]u8{ 0, 24, 1, 44, 0, 0, 0, 7 }, start.dimensions);
+    try expect([_]u8{ 0, 1, 0, 0 }, start.length);
     try expect(null, start.decode());
     start.term[0] = 'x';
     const window, const len = start.decode().?;
     try expect(65536, len);
     try expect(300, window.cols);
-    start.length[0] = 1;
+    start.length[3] = 1;
     try expect(null, start.decode());
-    start.length[0] = 0;
+    start.length[3] = 0;
     start.color[63] = 'x';
     try expect(null, start.decode());
 }

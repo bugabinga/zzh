@@ -50,15 +50,15 @@ fn submit() bool {
 
 const Reply = enum { ready, failed, refused, gone, forced };
 
-fn handshake(resuming: bool) Reply {
+fn handshake(resuming: bool, helper: *?*const bundle.Image) Reply {
     var banner: [4096]u8 = undefined;
     var used: usize = 0;
-    var sent = false;
+    var ours = false; // our script answered, not a forced command
     const deadline = os.millis() + @as(i64, if (resuming) sync_ms else 120000);
     while (!os.stopped()) {
         // Never eat the first binary frame. Preserve split markers and the
         // output of forced commands without ever running them a second time.
-        const passthrough = os.inspects_config and !resuming and !sent;
+        const passthrough = os.inspects_config and !resuming and !ours;
         if (used == banner.len) {
             if (passthrough and !os.output(banner[0 .. used - 9])) return .failed;
             @memcpy(banner[0..9], banner[used - 9 .. used]);
@@ -71,11 +71,15 @@ fn handshake(resuming: bool) Reply {
         used += 1;
         if (used < 10) continue;
         const last = banner[used - 10 .. used];
-        if (!resuming and std.mem.eql(u8, last, "ZZH1:skip\n")) return .refused;
+        if (std.mem.eql(u8, last, "ZZH1:skip\n")) return .refused;
         if (std.mem.eql(u8, last, "ZZH1:gone\n")) return .gone;
-        if (!sent) if (bundle.requested(last)) |data| {
+        if (bundle.announced(last)) |image| {
+            helper.* = image;
+            ours = true;
+        }
+        if (!ours) if (bundle.requested(last)) |data| {
             if (!os.write(data)) return .failed;
-            sent = true;
+            ours = true;
         };
         if (resuming and std.mem.eql(u8, last, "ZZH1:live\n")) return .ready;
         if (!resuming and std.mem.eql(u8, last, "ZZH1:init\n"))
@@ -110,7 +114,8 @@ fn connected() Event {
 
 fn session(id: *const [16]u8) ?u8 {
     var buf: [8192]u8 = undefined;
-    const prefix = bundle.prepare(&buf) catch return 255;
+    const name = std.fmt.bytesToHex(id.*, .lower);
+    var helper: ?*const bundle.Image = null;
     measure();
     var retry: Retry = .{};
     var resuming = false;
@@ -120,17 +125,18 @@ fn session(id: *const [16]u8) ?u8 {
     var status: ?u8 = null;
     while (!os.stopped()) {
         if (retry.deadline != 0 and os.millis() >= retry.deadline) break;
-        var tail = std.Io.Writer.fixed(buf[prefix.len..]);
-        tail.print("{s} {s}'\x00", .{ if (resuming) "resume" else "start", std.fmt.bytesToHex(id.*, .lower) }) catch break;
-        const script = buf[0 .. prefix.len + tail.end - 1 :0];
+        const script = bundle.script(&buf, &name, resuming, helper) catch break;
         if (!os.connect(&route, script.ptr, resuming)) break;
         attached = true;
-        const reply = handshake(resuming);
+        const reply = handshake(resuming, &helper);
         if (reply == .forced) return os.exitStatus();
         if (reply != .ready or !os.nonblock()) {
             os.hangup();
             attached = false;
-            if (reply == .refused and !os.stopped()) return null;
+            if (reply == .refused) {
+                if (!resuming and !os.stopped()) return null;
+                helper = null; // the cache changed: check everything again
+            }
             if (reply == .gone or !resuming) break;
             retry.wait();
             continue;

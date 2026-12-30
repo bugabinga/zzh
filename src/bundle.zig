@@ -34,7 +34,15 @@ pub const targets = [_]Target{
     .{ .openbsd, .aarch64, "OpenBSD:arm64" },
 };
 
-const Image = struct { pattern: []const u8, data: []const u8 };
+pub const Image = struct {
+    pattern: []const u8,
+    data: []const u8,
+
+    // Names a version in a private directory. Not a security boundary.
+    fn version(self: Image) u64 {
+        return std.hash.Wyhash.hash(0, self.data);
+    }
+};
 const images = blk: {
     var result: [targets.len]Image = undefined;
     var total: usize = 0;
@@ -48,23 +56,38 @@ const images = blk: {
 };
 
 pub fn requested(marker: []const u8) ?[]const u8 {
-    if (marker.len != 10 or !std.mem.startsWith(u8, marker, "ZZH1:up") or marker[9] != '\n') return null;
-    if (!std.ascii.isDigit(marker[7]) or !std.ascii.isDigit(marker[8])) return null;
-    const i = (marker[7] - '0') * 10 + (marker[8] - '0');
-    return if (i < images.len) images[i].data else null;
+    const image = indexed(marker, "ZZH1:up") orelse return null;
+    return image.data;
+}
+// The helper this host runs. Null until the first script announces it.
+pub fn announced(marker: []const u8) ?*const Image {
+    return indexed(marker, "ZZH1:go");
+}
+fn indexed(marker: []const u8, prefix: []const u8) ?*const Image {
+    const digits = std.mem.cutPrefix(u8, std.mem.cutSuffix(u8, marker, "\n") orelse return null, prefix) orelse return null;
+    if (digits.len != 2 or !std.ascii.isDigit(digits[0])) return null;
+    const i = std.fmt.parseInt(usize, digits, 10) catch return null;
+    return if (i < images.len) &images[i] else null;
 }
 
-// Prepare once per login. A warm start needs no extra round trip.
-pub fn prepare(buf: []u8) ![]const u8 {
+// A reconnect skips every check the first login already made.
+pub fn script(buf: []u8, id: []const u8, resuming: bool, known: ?*const Image) ![:0]const u8 {
     var out = std.Io.Writer.fixed(buf);
+    if (known) |image| {
+        try out.print("exec sh -c 'cd \"$HOME/.cache/zzh\" && f=h-{x:0>16} && test -x $f || {{ echo ZZH1:skip; exit; }}; ", .{image.version()});
+    } else try prepare(&out);
+    try out.print("exec \"$PWD/$f\" {s} {s}'\x00", .{ if (resuming) "resume" else "start", id });
+    return buf[0 .. out.end - 1 :0];
+}
+
+// A warm start needs no extra round trip.
+fn prepare(out: *std.Io.Writer) !void {
     try out.writeAll("exec sh -c 'set -eu; skip() { echo ZZH1:skip; exit 0; }; " ++
         "os=$(uname -s) || skip; case $os in " ++
         "Linux) set -- $(od -An -N20 -tu1 /bin/sh 2>/dev/null); test $# = 20 || skip; abi=$5:$6:${19}:${20};; " ++
         "NetBSD) abi=$os:$(uname -p);; *) abi=$os:$(uname -m);; esac; case $abi in ");
     for (&images, 0..) |*image, i| {
-        // Names a version in a private directory. Not a security boundary.
-        const version = std.hash.Wyhash.hash(0, image.data);
-        try out.print("{s}) f=h-{x:0>16}; n={d}; u={d:0>2};; ", .{ image.pattern, version, image.data.len, i });
+        try out.print("{s}) f=h-{x:0>16}; n={d}; u={d:0>2};; ", .{ image.pattern, image.version(), image.data.len, i });
     }
     try out.writeAll("*) skip;; esac; " ++
         "for utool in dd wc gzip stat id chmod mv; do command -v $utool >/dev/null || skip; done; " ++
@@ -79,7 +102,5 @@ pub fn prepare(buf: []u8) ![]const u8 {
         // OpenBSD head has no -c. dd must count bytes, not short pipe reads.
         "if head -c 0 </dev/null 2>/dev/null; then head -c $n; else dd bs=1 count=$n 2>/dev/null; fi >$t.gz; " ++
         "test $(wc -c <$t.gz) -eq $n; " ++
-        "gzip -dc $t.gz >$t; chmod 700 $t; probe $t; mv -f $t \"$f\"; rm -f $t.gz; trap - EXIT; fi; " ++
-        "exec \"$PWD/$f\" ");
-    return out.buffered();
+        "gzip -dc $t.gz >$t; chmod 700 $t; probe $t; mv -f $t \"$f\"; rm -f $t.gz; trap - EXIT; fi; echo ZZH1:go$u; ");
 }

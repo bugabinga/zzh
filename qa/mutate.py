@@ -17,8 +17,8 @@ FAULTS = [
     ("early exit", "!self.final_sent or self.pending.len != 0", "!self.final_sent"),
     (
         "resize order",
-        "field(self.size, field), .big",
-        "field(self.size, field), .little",
+        "@field(self, name), .big",
+        "@field(self, name), .little",
     ),
     ("escape", "c == '.'", "c == '!'"),
     ("distance", "i - dist]", "i - 1]"),

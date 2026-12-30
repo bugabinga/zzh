@@ -149,6 +149,8 @@ def policies(d):
     run.write_text(original.replace("PATH=", f"PATH={d}:"))
     with Session(d, "echo once >> repaired; echo READY; read x; echo back:$x") as app:
         app.read(b"READY")
+        # Reconnects skip these checks, unless the cached helper vanished.
+        cached.unlink()
         app.cut()
         app.send(b"yes\r")
         app.read(b"back:yes")

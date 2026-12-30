@@ -16,53 +16,42 @@ from live import BIN, Session, until
 
 ARM = sys.argv[1] == "aarch64"
 PORT = 2223 if ARM else 2222
-ARCH = "arm64-aarch64" if ARM else "amd64"
-IMAGE = f"FreeBSD-15.2-RELEASE-{ARCH}-BASIC-CLOUDINIT-ufs.raw.xz"
-URL = f"https://download.freebsd.org/releases/VM-IMAGES/15.2-RELEASE/{'aarch64' if ARM else 'amd64'}/Latest/{IMAGE}"
-SHA256 = (
-    "1e97e2a124638e1f05fd3e8e766a317daaba829db5479eeebb831089269d361a"
+DIRECTORY, ARCH, SHA256 = (
+    (
+        "aarch64",
+        "arm64-aarch64",
+        "1e97e2a124638e1f05fd3e8e766a317daaba829db5479eeebb831089269d361a",
+    )
     if ARM
-    else "0a163002c31149591c02e95eafa1c6ef72578f2f51cce79d466d321140669c0d"
+    else (
+        "amd64",
+        "amd64",
+        "0a163002c31149591c02e95eafa1c6ef72578f2f51cce79d466d321140669c0d",
+    )
 )
+IMAGE = f"FreeBSD-15.2-RELEASE-{ARCH}-BASIC-CLOUDINIT-ufs.raw.xz"
+URL = f"https://download.freebsd.org/releases/VM-IMAGES/15.2-RELEASE/{DIRECTORY}/Latest/{IMAGE}"
+MACHINE = (
+    "qemu-system-aarch64 -machine virt -cpu max -accel tcg -bios /usr/share/edk2/aarch64/QEMU_EFI.fd"
+    if ARM
+    else "qemu-system-x86_64 -machine q35 -accel kvm -cpu host"
+)
+DEVICES = f"""-m 1024 -smp 2 -display none -serial file:serial.log
+-drive file=disk,format=raw,if=virtio,cache=unsafe
+-drive file=seed.iso,format=raw,if=virtio,media=cdrom,readonly=on
+-netdev user,id=n0,restrict=on,hostfwd=tcp:127.0.0.1:{PORT}-:22
+-device virtio-net-pci,netdev=n0"""
 
 
 def prepare(d):
+    def sh(command):
+        sp.run(["bash", "-euo", "pipefail", "-c", command], cwd=d, check=True)
+
     print("Downloading", IMAGE, flush=True)
-    sp.run(
-        [
-            "curl",
-            "-fsS",
-            "--retry",
-            "4",
-            "--retry-all-errors",
-            "--max-time",
-            "900",
-            "-o",
-            d / IMAGE,
-            URL,
-        ],
-        check=True,
-    )
-    with (d / IMAGE).open("rb") as image:
-        if hashlib.file_digest(image, "sha256").hexdigest() != SHA256:
-            raise ValueError("FreeBSD image checksum mismatch")
-    sp.run(
-        [
-            "bash",
-            "-o",
-            "pipefail",
-            "-c",
-            'xz -dc "$1" | dd of=disk bs=4M conv=sparse status=none',
-            "sh",
-            IMAGE,
-        ],
-        cwd=d,
-        check=True,
-    )
-    (d / IMAGE).unlink()
-    sp.run(
-        ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", "key"], cwd=d, check=True
-    )
+    sh(f"curl -fsS --retry 4 --retry-all-errors --max-time 900 -o {IMAGE} {URL}")
+    sh(f"echo '{SHA256}  {IMAGE}' | sha256sum --quiet -c -")
+    sh(f"xz -dc {IMAGE} | dd of=disk bs=4M conv=sparse status=none; rm {IMAGE}")
+    sh("ssh-keygen -q -t ed25519 -N '' -f key")
     # FreeBSD rejects public keys for locked accounts.
     (d / "user-data").write_text(f"""#cloud-config
 ssh_pwauth: false
@@ -79,21 +68,8 @@ runcmd:
   - pw unlock tester || true
 """)
     (d / "meta-data").write_text("instance-id: zzh\nlocal-hostname: zzh\n")
-    sp.run(
-        [
-            "genisoimage",
-            "-quiet",
-            "-output",
-            "seed.iso",
-            "-volid",
-            "cidata",
-            "-joliet",
-            "-rock",
-            "user-data",
-            "meta-data",
-        ],
-        cwd=d,
-        check=True,
+    sh(
+        "genisoimage -quiet -output seed.iso -volid cidata -joliet -rock user-data meta-data"
     )
     (d / "cfg").write_text(f"""Host lab
  HostName 127.0.0.1
@@ -193,50 +169,7 @@ def main():
         d = Path(tmp)
         prepare(d)
         # Never daemonize. Reap our own child before removing its disk.
-        vm = sp.Popen(
-            [
-                *(
-                    [
-                        "qemu-system-aarch64",
-                        "-machine",
-                        "virt",
-                        "-cpu",
-                        "max",
-                        "-accel",
-                        "tcg",
-                        "-bios",
-                        "/usr/share/edk2/aarch64/QEMU_EFI.fd",
-                    ]
-                    if ARM
-                    else [
-                        "qemu-system-x86_64",
-                        "-machine",
-                        "q35",
-                        "-accel",
-                        "kvm",
-                        "-cpu",
-                        "host",
-                    ]
-                ),
-                "-m",
-                "1024",
-                "-smp",
-                "2",
-                "-drive",
-                "file=disk,format=raw,if=virtio,cache=unsafe",
-                "-drive",
-                "file=seed.iso,format=raw,if=virtio,media=cdrom,readonly=on",
-                "-netdev",
-                f"user,id=n0,restrict=on,hostfwd=tcp:127.0.0.1:{PORT}-:22",
-                "-device",
-                "virtio-net-pci,netdev=n0",
-                "-display",
-                "none",
-                "-serial",
-                "file:serial.log",
-            ],
-            cwd=d,
-        )
+        vm = sp.Popen(f"{MACHINE} {DEVICES}".split(), cwd=d)
         try:
             exercise(d, vm)
         finally:
