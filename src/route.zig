@@ -131,8 +131,10 @@ pub const Config = struct {
                 (mem.eql(u8, key, "user") and shellless(value)) or
                 (mem.eql(u8, key, "sessiontype") and !mem.eql(u8, value, "default")) or
                 (mem.eql(u8, key, "forwardagent") and !mem.eql(u8, value, "no")) or
+                (mem.eql(u8, key, "channeltimeout") and !mem.eql(u8, value, "none")) or // an idle logout we would undo
+                (mem.eql(u8, key, "tunnel") and !among(value, &.{ "no", "false" })) or
                 (mem.eql(u8, key, "userknownhostsfile") and among(value, &.{ "/dev/null", "none" })) or
-                (mem.eql(u8, value, "yes") and among(key, &.{ "stdinnull", "forkafterauthentication", "forwardx11" })))
+                (mem.eql(u8, value, "yes") and among(key, &.{ "stdinnull", "forkafterauthentication", "forwardx11", "gssapidelegatecredentials" })))
                 return null;
         }
         return config;
@@ -241,6 +243,8 @@ test "config opts in only on an effective tty and owned escapes" {
         \\forkafterauthentication no
         \\controlmaster false
         \\port 22
+        \\tunnel false
+        \\channeltimeout none
         \\user gitta
         \\
     ;
@@ -271,7 +275,44 @@ test "config opts in only on an effective tty and owned escapes" {
         "stdinnull yes",
         "forkafterauthentication yes",
         "forwardx11 yes",
+        "gssapidelegatecredentials yes",
+        "tunnel point-to-point",
+        "channeltimeout session=5m",
     }) |line| try testing.expectEqual(null, Config.parse(accepted ++ line ++ "\n"));
+}
+
+test "any arguments and settings stay in bounds, and options are only passed on" {
+    try testing.fuzz({}, struct {
+        fn one(_: void, smith: *testing.Smith) !void {
+            var text: [512]u8 = undefined;
+            const len = smith.slice(&text);
+            _ = Config.parse(text[0..len]);
+            // The same bytes as arguments, one per zero.
+            text[@min(len, text.len - 1)] = 0;
+            var args: [128]Arg = undefined;
+            var n: usize = 0;
+            var rest: []u8 = text[0..@min(len + 1, text.len)];
+            while (std.mem.findScalar(u8, rest, 0)) |end| : (rest = rest[end + 1 ..]) {
+                if (n == args.len) break;
+                args[n] = rest[0..end :0];
+                n += 1;
+            }
+            var storage: [65536]u8 = undefined;
+            const route = parse(args[0..n], &storage) orelse return;
+            try testing.expect(route.count <= n and route.command.len <= len);
+            var next: usize = 0;
+            for (route.options[0..route.count]) |option| {
+                while (args[next] != option) next += 1;
+                next += 1;
+            }
+            var out: [transport_args]?Arg = undefined;
+            const total = route.transport(&out, "ssh", "script", true);
+            try testing.expect(out[total] == null and out[total - 2].? == route.host);
+        }
+    }.one, .{ .corpus = &.{
+        "-tt\x00-F\x00a b\x00-4p22\x00--\x00me@host\x00echo\x00a  b",
+        "requesttty auto\nescapechar ~\ncontrolpath none\nuser me\n",
+    } });
 }
 
 // CreateProcess needs a mutable command line. In a quoted CRT argument,

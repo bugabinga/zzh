@@ -21,8 +21,9 @@ pub fn build(b: *std.Build) void {
     const name = if (target.result.os.tag == .windows) "zzh.exe" else "zzh";
     b.getInstallStep().dependOn(&b.addInstallBinFile(nativeClient(b, target, images), name).step);
     const fast = b.step("fast", "Routing, codec and deterministic replay without SSH");
-    const test_step = b.step("test", "fast + live + compat");
+    const test_step = b.step("test", "fast + configs + live + compat");
     test_step.dependOn(fast);
+    test_step.dependOn(gate(b, "configs", "Compare random ssh configs and options with ssh -G"));
     test_step.dependOn(gate(b, "live", "Cut SSH and verify the installed client's PTY and byte streams"));
     test_step.dependOn(gate(b, "compat", "Check SSH delegation, fallback and alias recovery"));
     _ = gate(b, "hangup", "Check terminal closure over private TCP SSH");

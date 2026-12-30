@@ -32,6 +32,9 @@ zzh hands these logins to plain ssh, currently without telling you.
 | Connection sharing (`-M`, `-S`, `ControlPath`) | Other sessions depend on that connection. zzh must be able to drop it. |
 | `RemoteCommand`, `LocalCommand` | They would run again on every reconnect. |
 | Remote commands without `-t`, pipes, `-N`, `-f` | There is no terminal to keep. |
+| Kerberos ticket forwarding, `Tunnel` | The tickets or the tunnel belong to one connection. |
+| `ChannelTimeout` | You asked to be logged out when idle. zzh would log in again. |
+| `-v` and other diagnostics | You want to see one connection, not several. |
 | Your own escape character (`-e`, `EscapeChar`) | zzh only knows `~`. |
 | Logins as `git` or `aur` | Those services have no shell. |
 
@@ -53,9 +56,9 @@ zzh hands these logins to plain ssh, currently without telling you.
 | An administrator or a server limit can cut you off | zzh logs in again. |
 | "Last login" and other login messages | Missing, and login records can differ: the helper opens the terminal, not the ssh server. |
 | Escapes such as `~?`, `~C` and `~^Z` | Only `~.` to quit and `~~` for a tilde. |
+| `UpdateHostKeys ask` asks | Never asks. New host keys are not learned. |
 | Leaves nothing behind | Keeps a small helper in `~/.cache/zzh` on the server, one per zzh version. |
 
-Not tested across a reconnect: `Tunnel` and Kerberos ticket forwarding (`GSSAPIDelegateCredentials`).
 The Windows client does not read your ssh settings, so it cannot step aside for them. It hands over logins with `-o`, and never offers to return to an old session.
 
 [How it works, and what a server needs](DESIGN.md) · [MIT](LICENSE)

@@ -77,16 +77,23 @@ Use Linux and executable temporary space.
 
 - `zig build fuzz` expands the run to 16 schedules and 16,384 compressed record cases.
   Set `ZZH_SEED` to replay a schedule (decimal or hex, default `0x7a7a68`).
-- `zig build fast --fuzz=100000` runs Zig’s coverage-guided codec search instead of relying on fixed cases alone.
+- `zig build fast --fuzz=100000` runs Zig’s coverage-guided search on the codec and on option and config parsing.
   Its results depend on the local corpus.
 - `zig build mutate` checks [deliberate faults](qa/mutate.py) against a passing baseline.
   Only assertion failures count as detections, never crashes, timeouts or build errors.
+
+**Real `ssh -G`, no server.**
+`zig build configs` writes random ssh configs and options and compares what zzh does with what ssh says they mean.
+It must either keep every setting or hand over the untouched command line, and only for a listed reason; the run counts those reasons.
+It fails when ssh reports a setting the test does not know, so that a new one gets a decision.
+`ZZH_SEED=4 python3 -ESB qa/configs.py 20000` runs other or more cases.
+It does not judge whether a listed limitation could be lifted, or what a reconnect does to a setting.
 
 **Real SSH.**
 Run as an ordinary user with `ssh`, `sshd` and `ssh-keygen` on `PATH`.
 The fixtures supply disposable keys and private homes.
 
-- `zig build test` adds `live` (PTY recovery, resize, exact bytes and nested sessions) and `compat` (aliases, delegation and deployment refusal).
+- `zig build test` adds `configs`, `live` (PTY recovery, resize, exact bytes and nested sessions) and `compat` (aliases, delegation and deployment refusal).
   `compat` checks the PID, arguments and streams handed to a stand-in `ssh`, then uses real OpenSSH for configuration, fallback and alias recovery.
   It needs Bash and Nushell.
   Set `ZZH_CUTS` for more disconnects; process timing and packet loss are not deterministic.
