@@ -69,9 +69,9 @@ pub fn parse(args: []const Arg, storage: *[65536]u8) ?Route {
             tty = true;
             continue;
         }
-        // POSIX: -e none is the transport's, never the user's.
-        if (!windows and eq(arg, "-enone")) continue;
-        if (!windows and eq(arg, "-e") and i < args.len and eq(args[i], "none")) {
+        // -e none is the transport's, never the user's.
+        if (eq(arg, "-enone")) continue;
+        if (eq(arg, "-e") and i < args.len and eq(args[i], "none")) {
             i += 1;
             continue;
         }
@@ -94,7 +94,6 @@ pub fn parse(args: []const Arg, storage: *[65536]u8) ?Route {
                 count += 1;
             }
             if (value[0] == 0 or eq(value, "-")) return null;
-            if (windows and c == 'o') return null;
             break;
         }
     }
@@ -207,31 +206,26 @@ test "transport pins its requirements before user options" {
         try seq(&rest, tail);
         try testing.expect(rest.len == 0);
     }
-    // OpenSSH takes the first -o value; Windows forwards no user -o at all.
-    if (!windows) {
-        const pinned = parse(&.{ "-oStrictHostKeyChecking=no", "host" }, &storage).?;
-        const m = pinned.transport(&out, "ssh", "bootstrap", true);
-        try testing.expect(out[m] == null);
-        var rest: []const ?Arg = out[0..m];
-        try head(&rest, true);
-        try seq(&rest, &.{ "-oStrictHostKeyChecking=no", "--", "host", "bootstrap" });
-        try testing.expect(rest.len == 0);
-    }
+    // OpenSSH takes the first -o value.
+    const pinned = parse(&.{ "-oStrictHostKeyChecking=no", "host" }, &storage).?;
+    const m = pinned.transport(&out, "ssh", "bootstrap", true);
+    try testing.expect(out[m] == null);
+    var rest: []const ?Arg = out[0..m];
+    try head(&rest, true);
+    try seq(&rest, &.{ "-oStrictHostKeyChecking=no", "--", "host", "bootstrap" });
+    try testing.expect(rest.len == 0);
 }
 
-test "the transport owns -e none; Windows OpenSSH also owns -o" {
+test "the transport owns -e none" {
     var storage: [65536]u8 = undefined;
     for ([_][]const Arg{ &.{"-enone"}, &.{ "-e", "none" } }) |pre| {
         var args: [3]Arg = undefined;
         @memcpy(args[0..pre.len], pre);
         args[pre.len] = "host";
-        const r = parse(args[0 .. pre.len + 1], &storage);
-        if (windows) try testing.expect(r == null) else try testing.expect(r != null and r.?.count == 0);
+        try testing.expectEqual(0, parse(args[0 .. pre.len + 1], &storage).?.count);
     }
     for ([_][]const Arg{ &.{ "-e", "^U", "host" }, &.{ "-e^U", "host" }, &.{"-e"} }) |args|
         try testing.expect(parse(args, &storage) == null);
-    const o = parse(&.{ "-oStrictHostKeyChecking=no", "host" }, &storage);
-    if (windows) try testing.expect(o == null) else try testing.expect(o != null);
 }
 
 test "config opts in only on an effective tty and owned escapes" {

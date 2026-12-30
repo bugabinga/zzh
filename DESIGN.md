@@ -7,10 +7,9 @@ terminal ↔ zzh ↔ ssh -tt ↔ owner ↔ PTY ↔ shell
 
 [Routing](src/route.zig) recognizes interactive requests without changing the original arguments.
 OpenSSH handles everything else.
-The [Unix adapter](src/unix.zig) runs `ssh -G` so Zig can check effective settings before opting in.
+Both adapters, [Unix](src/unix.zig) and [Windows](src/win32.zig), run `ssh -G` so Zig can check effective settings before opting in.
 On resume, both clients put batch authentication and strict host-key checking before user options so those settings take precedence.
-The [Windows adapter](src/win32.zig) requires a VT console and system OpenSSH, delegates explicit `-o` and does not inspect effective settings.
-Use stock SSH there for configured forwarding or remote commands.
+Windows needs a VT console and the OpenSSH client that comes with it.
 
 ## Layers
 
@@ -20,7 +19,7 @@ The [wire engine](src/wire.zig) owns startup encoding, framing, replay and recei
 
 Linux builds make raw system calls and link no libc.
 macOS and the BSDs promise a stable interface only through their own libc, so those builds call it.
-Windows keeps [its console and overlapped pipe code](src/win32.c) in C until it can be tested on a native console.
+Windows builds call its system libraries directly.
 
 Every client carries the same set of native helpers, built from one source tree.
 OpenBSD builds [opt out of branch-target enforcement](src/openbsd.zig), because Zig emits no landing pads.
@@ -116,13 +115,13 @@ The [platform matrix](qa/platforms.py) checks that each linked client contains t
   No OpenBSD check has run on a CPU that enforces branch targets.
   OpenBSD needs the `dd` upload path because its `head` lacks `-c`.
   Neither BSD was run on ARM64.
-- A Windows x86-64 client ran under Wine with a stand-in transport, not Windows OpenSSH.
-  Native Windows console recovery is experimental.
+- Windows Server 2025 on x86-64: [recovery in a pseudoconsole](qa/windows.py) with the system's OpenSSH and a Linux server in WSL 2.
+  On Windows ARM64 only the handover to plain ssh was checked.
 - macOS 15 on Intel and Apple Silicon: both roles recover on GitHub's native runners over loopback TCP.
 
 `zig build clients` writes all 28 clients to `zig-out/platforms`.
 [CI](.github/workflows/ci.yml) builds them on Linux and runs the Linux replay matrix on pushes and pull requests.
-Weekly and manual runs reuse those binaries for native Linux ARM64 and macOS recovery and Windows OpenSSH delegation.
+Weekly and manual runs reuse those binaries for native Linux ARM64, macOS and Windows recovery.
 Cross-linking and plain SSH delegation are not recovery tests.
 
 Unrecognized remote ABIs use plain SSH when the bootstrap can run.

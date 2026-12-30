@@ -59,7 +59,7 @@ fn program(b: *std.Build, name: []const u8, target: std.Build.ResolvedTarget) *s
             .strip = true,
             .single_threaded = true,
             .unwind_tables = if (target.result.os.tag == .windows) null else .none,
-            .link_libc = !linux,
+            .link_libc = !linux and target.result.os.tag != .windows,
         }),
     });
     // Zig would otherwise raise the stack limit that every shell inherits.
@@ -81,10 +81,6 @@ fn finished(b: *std.Build, exe: *std.Build.Step.Compile) std.Build.LazyPath {
 fn nativeClient(b: *std.Build, target: std.Build.ResolvedTarget, images: Bundle) std.Build.LazyPath {
     const exe = program(b, "client", target);
     for (images, 0..) |image, i| exe.root_module.addAnonymousImport(b.fmt("owner{d}.gz", .{i}), .{ .root_source_file = image });
-    if (target.result.os.tag == .windows) {
-        exe.root_module.addCSourceFile(.{ .file = b.path("src/win32.c"), .flags = &.{ "-Wall", "-Wextra", "-Werror" } });
-        exe.root_module.linkSystemLibrary("bcrypt", .{});
-    }
     return finished(b, exe);
 }
 

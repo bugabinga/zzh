@@ -9,8 +9,6 @@ const linux = @import("builtin").os.tag == .linux;
 const sys = io.sys;
 const mem = std.mem;
 pub const std_options = io.options;
-pub const inspects_config = true;
-pub const can_ask = true;
 pub const millis = io.millis;
 const peer = &client.peer;
 

@@ -59,6 +59,4 @@ With connection sharing (`ControlPath`) zzh opens a connection of its own and le
 | Escapes such as `~?`, `~C` and `~^Z` | Only `~.` to quit and `~~` for a tilde. |
 | Leaves nothing behind | Keeps a small helper in `~/.cache/zzh` on the server, one per zzh version. |
 
-The Windows client does not read your ssh settings, so it cannot step aside for them. It hands over logins with `-o`, and never offers to return to an old session.
-
 [How it works, and what a server needs](DESIGN.md) · [MIT](LICENSE)

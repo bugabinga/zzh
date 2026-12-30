@@ -88,7 +88,7 @@ fn handshake(resuming: bool, silent: bool, offer: bool, helper: *?*const bundle.
     while (!os.stopped()) {
         // Never eat the first binary frame. Preserve split markers and the
         // output of forced commands without ever running them a second time.
-        const passthrough = os.inspects_config and !resuming and !ours;
+        const passthrough = !resuming and !ours;
         if (used == banner.len) {
             const keep = 64; // more than our longest line
             if (passthrough and !os.output(banner[0 .. used - keep])) return .failed;
@@ -215,7 +215,7 @@ fn session(id: *const [16]u8) ?u8 {
     var status: ?u8 = null;
     while (!os.stopped()) {
         if (give_up) |at| if (os.millis() >= at) break;
-        const offer = !resuming and os.can_ask and route.command.len == 0;
+        const offer = !resuming and route.command.len == 0;
         const silent = resuming and !asking;
         const script = bundle.script(&buf, &name, resuming, helper, offer) catch break;
         if (!os.connect(&route, script.ptr, silent)) break;
