@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>zzh · Keep your SSH shell when Wi-Fi drops</title>
-<meta name="description" content="Run zzh user@host to reconnect to the same remote shell after a network outage. Uses OpenSSH. No root, no port to open.">
+<meta name="description" content="Run zzh user@host to keep the same remote shell through lost Wi-Fi, sleep and a crashed laptop. Uses OpenSSH. No root, no port to open.">
 <link rel="stylesheet" href="nugu.css">
 <style>
   body { max-width: 66rem; margin: auto; padding: 0 5vw; background:var(--nugu-content-backdrop); color:var(--nugu-content-normal); font: 1.15rem/1.5 system-ui,sans-serif }
@@ -26,50 +26,66 @@
   .term b { display:block; padding:.4em .8em; border-bottom:2px solid; font-weight:400 }
   .screen { position:relative; height:7.5em; margin:.6em .8em }
   .screen pre,.screen textarea { position:absolute; inset:0; margin:0; padding:0; border:0; background:none; font:inherit; white-space:pre-wrap; overflow-wrap:anywhere; overflow:hidden }
-  .screen textarea { width:100%; resize:none; color:transparent; caret-color:var(--nugu-content-accent); outline:0 }
+  .screen textarea { width:100%; resize:none; color:transparent; caret-color:transparent; outline:0 }
+  .screen textarea::selection { color:transparent; background:color-mix(in srgb,var(--nugu-content-accent) 40%,transparent) }
+  .screen i { font-style:normal; background:var(--nugu-content-accent); color:var(--nugu-content-backdrop) }
   .term:focus-within { outline:2px solid var(--nugu-content-accent); outline-offset:3px }
-  .down textarea { caret-color:transparent }
-  .down .screen pre { opacity:.65 }
   .wire { display:flex; align-items:center; gap:.8em; font:1rem monospace; margin:.9em 0 }
   .wire::before,.wire::after { content:""; flex:1; border-top:3px solid }
   .down + .wire { color:var(--nugu-info) }
   .down + .wire::before,.down + .wire::after { border-top-style:dotted }
   button { font:700 1rem/1.5 system-ui,sans-serif; padding:.5em 1em; border:0; background:var(--nugu-content-accent); color:var(--nugu-content-backdrop); cursor:pointer }
-  button:focus-visible { outline:2px solid; outline-offset:3px }
-  figcaption { margin-top:.8em; min-height:3em }
-  small { font-size:1rem; margin-left:.8em; color:var(--nugu-content-minor) }
+  button:focus-visible { outline:2px solid var(--nugu-content-normal); outline-offset:3px }
   [hidden] { display:none }
   article { border-top:2px solid; padding:2rem 0 1rem; max-width:45rem }
+  .cases { display:grid; grid-template-columns:1fr 1fr; gap:4% }
   h2 { font-size:1.6rem; letter-spacing:-.04em; margin:0 0 1rem }
   pre { background:var(--nugu-ui-backdrop); padding:1em; white-space:pre-wrap; overflow-wrap:anywhere }
   footer { border-top:2px solid }
-  @media(max-width:48rem){section{display:block;padding-bottom:1.6rem} body{font-size:1rem} img,figure{margin-top:1.5rem} pre{font-size:.875rem}}
+  @media(max-width:48rem){section,.cases{display:block} section{padding-bottom:1.6rem} body{font-size:1rem} img,figure{margin-top:1.5rem} pre{font-size:.875rem}}
 </style>
 </head>
 <body>
 <header><strong>zzh</strong><a href="https://github.com/bugabinga/zzh">Source on GitHub</a></header>
 <main>
 <h1>Lose the connection.<br><span>Keep the shell.</span></h1>
-<section aria-label="How zzh reconnects">
+<section aria-label="What zzh does">
   <div>
-    <p>Run <code>zzh user@host</code> and open Vim.
-    If Wi-Fi drops, zzh reconnects you to the same editor with your unsaved changes.</p>
+    <p>Run <code>zzh user@host</code> instead of ssh.
+    Lose Wi-Fi or close the laptop, and you come back to the same shell.</p>
     <a href="https://github.com/bugabinga/zzh/releases/latest">Download zzh</a><br>Linux, macOS, BSD and Windows
   </div>
   <noscript><img src="connection.svg" width="640" height="192" alt="A new SSH connection after a Wi-Fi outage reaches the same remote shell, PID 1545."></noscript>
   <figure id="demo" hidden>
-    <p>Try it. Simulated: nothing you type is sent.</p>
+    <p>Try it: type, cut the connection, keep typing.</p>
     <div class="term">
-      <b>server · vim notes.txt · PID 1545</b>
-      <div class="screen"><pre aria-hidden="true"></pre><textarea aria-label="Practice editor" spellcheck="false" autocapitalize="off" autocomplete="off">Type here, cut the connection,
-keep typing: </textarea></div>
+      <b>server · notes.txt · simulated</b>
+      <div class="screen"><pre aria-hidden="true"></pre><textarea aria-label="Practice editor" spellcheck="false" autocapitalize="off" autocomplete="off">Milk
+Bread
+</textarea></div>
     </div>
-    <div class="wire">SSH</div>
+    <div class="wire" role="status">connected</div>
     <button type="button">Cut the connection</button>
-    <small>Or your real Wi-Fi.</small>
-    <figcaption role="status"></figcaption>
   </figure>
 </section>
+<div class="cases">
+  <article>
+    <h2>For bad networks</h2>
+    <p>Wi-Fi drops, the train enters a tunnel, you switch to your phone’s hotspot.
+    zzh carries on, where UDP gets through even without a new login.</p>
+    <p>Typing stays quick when packets get lost.
+    On a simulated line that lost 15 %, the slowest key took about 0.1 s to appear.
+    With ssh it took 0.3 to 0.9 s.</p>
+  </article>
+  <article>
+    <h2>For long-running work</h2>
+    <p>Leave a build, an editor or a coding agent running and close the laptop.
+    The shell waits for up to 24 hours.</p>
+    <p>If the laptop dies instead, run zzh on any computer that can log in to the same account.
+    If the shell is still waiting, zzh asks whether to return to it.
+    No tmux needed.</p>
+  </article>
+</div>
 <article>
   <h2>Check that your shell survived</h2>
   <p>Pick a Linux server where OpenSSH can log in without a prompt.
@@ -78,57 +94,62 @@ keep typing: </textarea></div>
   <p>In Bash or Zsh on the server, run <code>echo $$</code>, turn Wi-Fi off for a minute, then turn it back on.
   Run <code>echo $$</code> again.
   The process ID should be the same.</p>
-  <p>zzh uses your OpenSSH client to upload a small helper on first login.
-  The helper keeps the remote terminal open and buffers output without root, an opened port or a preinstalled service.</p>
+  <p>zzh uses your OpenSSH client to upload a small helper when the server lacks it.
+  The helper keeps the remote terminal open and buffers output without root, a firewall rule or a preinstalled service.</p>
   <h2>When you stay offline</h2>
-  <p>zzh retries silently.
-  Close your laptop overnight and the shell is still there in the morning.
-  After 24 hours offline the helper closes the remote terminal, and unsaved work with it.
-  While offline, zzh queues what you type, so don’t retype a command just because the screen stopped moving.
-  If your computer dies instead, log in again: zzh asks whether to return to the shell you left.</p>
+  <p>While zzh keeps running, what you type offline is kept and arrives later, so don’t retype a command just because the screen stopped moving.
+  After 24 hours offline the helper closes the remote terminal, and unsaved work may be lost.</p>
   <p><a href="https://github.com/bugabinga/zzh#known-limitations">What ssh can do and zzh cannot</a></p>
 </article>
 </main>
 <footer>Oliver Jan Krylow <a href="https://github.com/bugabinga/zzh/blob/trunk/LICENSE">MIT license</a></footer>
 <script>
   const demo = document.getElementById('demo'), at = s => demo.querySelector(s);
-  const term = at('.term'), screen = at('pre'), keys = at('textarea'), wire = at('.wire'), button = at('button'), status = at('figcaption');
-  let down = false, waiting = 0, back;
-  // The screen only follows the keyboard while connected. That is the whole trick.
-  const show = () => { if (!down) { screen.textContent = keys.value; screen.scrollTop = keys.scrollTop; } };
-  const count = () => waiting === 1 ? '1 keystroke' : waiting + ' keystrokes';
-  function cut(real) {
+  const screen = at('pre'), keys = at('textarea'), term = at('.term'), wire = at('.wire'), button = at('button');
+  const roundTrip = 50; // ms, as to a server in the next country
+  let down = false, back;
+  // What the server last sent: the text and its cursor. Nothing is drawn sooner.
+  function draw(text, cursor) {
+    const block = document.createElement('i'), under = text[cursor];
+    block.textContent = !under || under === '\n' ? ' ' : under;
+    screen.replaceChildren(text.slice(0, cursor), block, text.slice(under && under !== '\n' ? cursor + 1 : cursor));
+    screen.scrollTop = Math.max(0, block.offsetTop + block.offsetHeight - screen.clientHeight);
+    keys.scrollTop = screen.scrollTop; // a click must hit the line it shows
+  }
+  const now = () => draw(keys.value, keys.selectionEnd);
+  function send() {
+    if (down) return;
+    const text = keys.value, cursor = keys.selectionEnd;
+    setTimeout(() => { if (!down) draw(text, cursor); }, roundTrip);
+  }
+  function show(state, label) {
+    term.classList.toggle('down', down);
+    wire.textContent = state;
+    button.textContent = label;
+  }
+  function cut() {
     clearTimeout(back);
-    if (!down) waiting = 0;
     down = true;
-    term.classList.add('down');
-    wire.textContent = 'no connection';
-    button.textContent = 'Bring it back';
-    status.textContent = (real ? 'That was your real Wi-Fi. ' : '') + 'The screen froze. Keep typing.';
+    show('no connection', 'Bring it back');
   }
   function restore() {
     if (!down) return;
-    status.textContent = 'Reconnecting…';
     clearTimeout(back);
+    show('reconnecting', 'Bring it back');
     back = setTimeout(() => {
       down = false;
-      term.classList.remove('down');
-      show();
-      wire.textContent = 'new SSH';
-      button.textContent = 'Cut the connection';
-      status.textContent = 'Same editor, same PID. ' + (waiting ? count() + ' arrived.' : 'Nothing was lost.');
-    }, 700);
+      show('connected', 'Cut the connection');
+      now();
+    }, 1000);
   }
-  keys.addEventListener('input', () => {
-    if (down) { waiting++; status.textContent = 'The screen froze. ' + count() + ' waiting.'; }
-    show();
-  });
-  keys.addEventListener('scroll', show);
+  keys.addEventListener('input', send);
+  // The frozen screen no longer shows where a click would land.
+  keys.addEventListener('mousedown', e => { if (down) { e.preventDefault(); keys.focus(); } });
+  document.addEventListener('selectionchange', () => { if (document.activeElement === keys) send(); });
   button.addEventListener('click', () => { down ? restore() : cut(); keys.focus(); });
-  addEventListener('offline', () => cut(true));
-  addEventListener('online', restore);
   demo.hidden = false;
-  show();
+  keys.setSelectionRange(keys.value.length, keys.value.length);
+  now();
 </script>
 </body>
 </html>

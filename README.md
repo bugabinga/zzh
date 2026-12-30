@@ -1,6 +1,7 @@
 # zzh
 
 Run `zzh user@host` instead of `ssh user@host` to keep the same remote shell when your Wi-Fi drops.
+The shell waits on the server for up to 24 hours, even if your laptop dies.
 
 ![Two SSH connections separated by a Wi-Fi outage share one uninterrupted remote shell, PID 1545.](docs/connection.svg)
 
