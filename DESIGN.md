@@ -1,4 +1,44 @@
-# zzh: where the state lives
+# Interactive terminal transport
+
+`src/route.h` recognizes a narrow subset of terminal invocations without modifying argv.
+The POSIX client checks the resolved configuration before opting in.
+`src/ssh.c` gives everything else to the original SSH client, including future options the router does not know.
+
+For eligible sessions, `src/client.c` or `src/win32.c` starts system OpenSSH without an SSH PTY.
+`src/bootstrap.h` sends a cache key and a fresh random session ID, never the command in the deployment script.
+The remote bootstrap selects one of three independently hashed payloads by OS and CPU.
+FreeBSD amd64 and arm64 use native owners because the APE loader ran on FreeBSD 15.2 but Cosmopolitan could not allocate its PTY.
+On a cache miss the bootstrap requests only that image; the client never uploads the whole bundle.
+The helper and initial terminal configuration travel over the authenticated channel.
+The owner uses `forkpty` and retains the master across SSH connections.
+A new attachment passes SSH descriptors via `SCM_RIGHTS` to the same owner instead of relaying another copy of the data.
+The session socket is private to the remote account, not a network service.
+
+## Delivery invariant
+
+Each direction has an independent bounded journal, with 64-bit monotonically increasing byte positions.
+A record carries its kind, payload size and the opposite direction’s cumulative sink offset.
+Advance that offset only for successful writes, including short writes, not successful network reads.
+A closed PTY is exceptional: discard residual type-ahead to reach the final receipt.
+After a lost link, discard incomplete frames, exchange offsets and replay starting at the first unconsumed byte.
+The old SSH transport may lose an ACK without causing a command to be typed twice.
+A local terminal driver accepting bytes does not prove they were displayed; a remote PTY accepting keys does not prove the application acted on them.
+
+`src/wire.zig` owns framing, resize, exit and journal state.
+The owner is built with that module as the root; the client imports it from `bundle.zig`.
+The bootstrap uses little-endian configuration fields; all framed integers are big-endian.
+`src/block.zig` compresses individual output blocks using literal runs and backreferences only if shorter than raw bytes.
+Independent blocks avoid carrying a dictionary over a disconnect.
+As with SSH compression, encrypted lengths can reveal redundancy; do not treat compression as hiding secret-dependent lengths.
+
+## Why not ship the emulator?
+
+A live physical terminal already owns scrollback, modes, partial escape strings, graphics and replies.
+Replaying only missing bytes preserves that state without reconstructing it or inserting status text into an interrupted sequence.
+This deliberately trades arbitrary reattachment and stale-frame deletion for transparency and a smaller owner.
+The following notes describe **the separate research proof**, not the installed interactive protocol.
+
+# Research: where the state lives
 
 Optimize for one deliverable, recovery of terminal semantics, then wire cost, in that order.
 Do not confuse a portable executable with a portable session, or a reconstructed display with a restorable terminal.

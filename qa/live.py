@@ -1,0 +1,352 @@
+"""Black-box gates for the installed program. No real host, port or user config."""
+
+import os
+import pty
+import select
+import shlex
+import shutil
+import signal
+import subprocess as sp
+import sys
+import tempfile
+import termios
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = Path(os.environ.get("ZZH_BIN", ROOT / "zig-out/bin/zzh")).resolve()
+now = time.monotonic
+
+
+@contextmanager
+def lab():
+    if os.getuid() == 0 or not __debug__:
+        sys.exit("Run as an ordinary user with Python assertions enabled")
+    with tempfile.TemporaryDirectory(prefix="zzh-", dir="/tmp") as tmp:
+        d = Path(tmp)
+        home = d / "home"
+        home.mkdir(mode=0o700)
+        for key in ("host", "id"):
+            sp.run(
+                ["ssh-keygen", "-q", "-N", "", "-t", "ed25519", "-f", d / key],
+                check=True,
+            )
+        (d / "known").write_text("lab " + (d / "host.pub").read_text())
+        (d / "server").write_text(f"""HostKey {d}/host
+AuthorizedKeysFile {d}/id.pub
+StrictModes no
+UsePAM no
+AuthenticationMethods publickey
+DisableForwarding yes
+PermitUserRC no
+ForceCommand /bin/sh {d}/run
+LogLevel ERROR
+""")
+        (d / "run").write_text(f"""cd {home} || exit 1
+exec env -i HOME={home} SHELL=/bin/sh USER="$(id -un)" PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/sh -c "$SSH_ORIGINAL_COMMAND"
+""")
+        if (loader := os.getenv("ZZH_ARM_LOADER")) or os.getenv("ZZH_OWNER_QEMU"):
+            # Substitute only the loader, after the normal cold upload.
+            emulator = os.getenv("ZZH_OWNER_QEMU", "aarch64")
+            assert all(c.isalnum() or c in "/.-_" for c in (loader or "") + emulator)
+            run = d / "run"
+            launch = "/bin/sh " if loader else ""
+            replace = f"sed 's|exec {launch}\"|exec /usr/bin/qemu-{emulator} {loader or ''} \"|'"
+            run.write_text(
+                run.read_text().replace(
+                    "exec env -i",
+                    f'original=$SSH_ORIGINAL_COMMAND; SSH_ORIGINAL_COMMAND=$(printf %s "$original" | {replace}); '
+                    'case "$original" in *ZZH1:skip*) test "$original" != "$SSH_ORIGINAL_COMMAND" || exit 78;; esac; exec env -i',
+                )
+            )
+        # ProxyCommand gives each connection a private sshd over stdio. No port.
+        (d / "cfg").write_text(f"""Host lab
+ ProxyCommand {shutil.which("sshd")} -i -f {d}/server
+ UserKnownHostsFile {d}/known
+ GlobalKnownHostsFile none
+ IdentityFile {d}/id
+ IdentitiesOnly yes
+ IdentityAgent none
+ BatchMode yes
+ StrictHostKeyChecking yes
+""")
+        try:
+            global BIN
+            saved = BIN
+            if cpu := os.getenv("ZZH_CLIENT_QEMU"):
+                wrapper = d / "emulated"
+                wrapper.write_text(
+                    "#!/bin/sh\nexec "
+                    + shlex.join([f"/usr/bin/qemu-{cpu}", str(BIN)])
+                    + ' "$@"\n'
+                )
+                wrapper.chmod(0o700)
+                BIN = wrapper
+            yield d
+        finally:
+            BIN = saved
+            # Never signal unrelated sessions, even if a test failed.
+            for path in Path("/proc").glob("[0-9]*/cmdline"):
+                try:
+                    args = path.read_bytes().split(b"\0")
+                    if any(
+                        arg.startswith(os.fsencode(home / ".cache/zzh/h-"))
+                        for arg in args
+                    ):
+                        os.kill(int(path.parent.name), signal.SIGTERM)
+                except (ProcessLookupError, PermissionError, FileNotFoundError):
+                    pass
+
+
+def until(fn, seconds=5):
+    end = now() + seconds
+    while now() < end:
+        value = fn()
+        if value:
+            return value
+        time.sleep(0.005)
+    raise TimeoutError(fn)
+
+
+class Session:
+    def __init__(self, d, cmd, *, argv=None, env=None):
+        self.argv = argv or [BIN, "-tt", "-F", d / "cfg", "lab", cmd]
+        self.env = env or os.environ
+        self.d = d
+        self.cmd = cmd
+        self.pending = b""
+        self.total = 0
+        self.killed = set()
+
+    def __enter__(self):
+        self.fd, self.tty = pty.openpty()
+        self.saved = termios.tcgetattr(self.tty)
+        termios.tcsetwinsize(self.tty, (36, 112))
+        self.app = sp.Popen(
+            self.argv,
+            stdin=self.tty,
+            stdout=self.tty,
+            stderr=sp.PIPE,
+            env=dict(self.env, TERM="xterm-256color"),
+        )
+        return self
+
+    def __exit__(self, *_):
+        if self.app.poll() is None:
+            self.app.terminate()
+            try:
+                self.app.wait(timeout=3)
+            except sp.TimeoutExpired:
+                self.app.kill()
+                self.app.wait()
+        os.close(self.fd)
+        os.close(self.tty)
+        self.app.stderr.close()
+
+    def finish(self, code=0):
+        actual = self.app.wait(timeout=8)
+        assert actual == code, (actual, self.app.stderr.read(1024))
+        assert self.saved == termios.tcgetattr(self.tty), "local termios not restored"
+
+    def child(self):
+        pid = self.app.pid
+        path = Path(f"/proc/{pid}/task/{pid}/children")
+        ids = path.read_text().split()
+        return int(ids[0]) if ids else None
+
+    def cut(self):
+        pid = until(lambda: (n := self.child()) and n not in self.killed and n)
+        self.killed.add(pid)
+        os.kill(pid, signal.SIGKILL)
+        return pid
+
+    def send(self, data):
+        while data:
+            assert select.select([], [self.fd], [], 5)[1]
+            data = data[os.write(self.fd, data[:4096]) :]
+
+    def read(self, token=None, length=None, timeout=10):
+        end = now() + timeout
+        while True:
+            if token is not None:
+                pos = self.pending.find(token)
+                if pos >= 0:
+                    length = pos + len(token)
+            if length is not None and len(self.pending) >= length:
+                result, self.pending = self.pending[:length], self.pending[length:]
+                return result
+            if (
+                self.app.poll() is not None
+                and not select.select([self.fd], [], [], 0)[0]
+            ):
+                raise AssertionError(
+                    (
+                        self.app.returncode,
+                        self.app.stderr.read(512),
+                        self.pending[-100:],
+                    )
+                )
+            if now() >= end:
+                raise TimeoutError((token, length, self.total, self.pending[-100:]))
+            if select.select([self.fd], [], [], 0.2)[0]:
+                data = os.read(self.fd, 65536)
+                self.total += len(data)
+                if token is not None and len(self.pending) > 131072:
+                    self.pending = self.pending[-4096:]
+                self.pending += data
+
+
+def gate(d, rounds):
+    cfg = d / "cfg"
+    with Session(
+        d, "stty size; echo READY; read x; stty size; echo status:$x; exit 37"
+    ) as app:
+        assert app.read(b"READY\r\n") == b"36 112\r\nREADY\r\n"
+        termios.tcsetwinsize(app.tty, (41, 130))
+        app.app.send_signal(signal.SIGWINCH)
+        app.cut()
+        app.send(b"resume\r")
+        assert b"41 130\r\nstatus:resume" in app.read(b"status:resume\r\n")
+        app.finish(37)
+    cache = d / "home/.cache/zzh"
+    files = list(cache.glob("h-*"))
+    assert len(files) == 1
+    stamp = files[0].stat().st_mtime_ns
+    print(
+        f"deployed helper {files[0].stat().st_size:,} B · SIGWINCH · disconnect · input · exit status · tty restored",
+        flush=True,
+    )
+    # The remote reader verifies the exact byte count; the local one verifies
+    # the complete echo including escape strings, NUL, ^C and arbitrary UTF-8.
+    count = rounds * 4097
+    code = f"""import os
+left={count}
+os.write(1,b'GO')
+while left:
+ data=os.read(0,min(left,4096)); assert data
+ while data:
+  n=os.write(1,data); left-=n; data=data[n:]
+os.write(1,b'DONE')"""
+    start = now()
+    with Session(d, "stty raw -echo; exec python -c " + shlex.quote(code)) as app:
+        assert app.read(length=2) == b"GO"
+        for i in range(rounds):
+            data = i.to_bytes(4) + os.urandom(4092)
+            if i % 2 == 0:
+                app.cut()
+            app.send(data)
+            if i % 2:
+                assert app.read(length=1) == data[:1]
+                data = data[1:]
+                app.cut()
+            assert app.read(length=len(data)) == data, i
+            app.send(b"!")
+            assert app.read(length=1) == b"!"
+        assert len(app.killed) == rounds
+        assert app.read(length=4) == b"DONE"
+        app.finish()
+    print(
+        f"{rounds} forced cuts · {count:,} input bytes echoed exactly · {now() - start:.2f} s",
+        flush=True,
+    )
+    for binary in ("ssh", str(BIN)):
+        cmd = shlex.join([binary, "-tt", "-F", str(cfg), "lab", 'printf "nested-ok"'])
+        with Session(d, cmd) as app:
+            app.read(b"nested-ok")
+            app.finish()
+    assert stamp == files[0].stat().st_mtime_ns, "warm session uploaded again"
+    print("nested ssh · nested zzh · warm cache unchanged", flush=True)
+    # An incompressible flood exceeds the journal. Suspend the client side
+    # mid-transfer, then cut it. Full input/output equality, not just a marker.
+    data = os.urandom(12 << 20)
+    (d / "home/blob").write_bytes(data)
+    start = now()
+    with Session(d, "stty raw -echo; cat blob") as app:
+        for i in range(0, len(data), 65536):
+            if i == 65536:
+                ssh = app.child()
+                os.kill(ssh, signal.SIGSTOP)
+                time.sleep(0.25)
+                os.kill(ssh, signal.SIGKILL)
+            assert app.read(length=65536) == data[i : i + 65536], i
+        app.finish()
+    print(
+        f"12 MiB random flood · stalled then killed SSH · byte-identical · {now() - start:.2f} s",
+        flush=True,
+    )
+
+    def idle():
+        until(lambda: not any(p.is_socket() for p in cache.iterdir()))
+
+    idle()
+    # The child exits without consuming type-ahead. There must still be a
+    # path for the final receipt past an unwritable PTY.
+    with Session(d, "stty raw -echo; echo hungry; sleep 0.3; echo bye; exit 5") as app:
+        app.read(b"hungry")
+        app.send(b"x" * 60000)
+        app.read(b"bye")
+        app.finish(5)
+    idle()
+    with Session(d, "sleep 12 & echo tail; exit 6") as app:
+        app.read(b"tail")
+        app.finish(6)
+    idle()
+    with Session(
+        d, "trap 'sleep 0.6; echo saved >recover; exit' HUP; echo editing; read x"
+    ) as app:
+        app.read(b"editing")
+        app.app.terminate()
+        app.finish(255)
+        until((d / "home/recover").exists)
+    idle()
+    print(
+        "unread input at exit · background PTY holder · editor HUP recovery", flush=True
+    )
+    # Terminal events are opaque. Cut in the middle of clipboard, graphics and
+    # split Unicode sequences. Capture bytes, never render them in the QA tty.
+    blob = b"\x1b]52;c;eA==\x07\x1b_Gf=24,s=1,v=1;////\x1b\\" + "🦊界".encode()
+    path = d / "home/events"
+    path.write_bytes(b"")
+    with Session(d, "stty raw -echo; echo GO; exec tail -s .02 -f events") as app:
+        app.read(b"GO\n")
+        with path.open("ab", buffering=0) as f:
+            for i, j in [
+                (0, 6),
+                (6, 23),
+                (23, len(blob) - 5),
+                (len(blob) - 5, len(blob)),
+            ]:
+                f.write(blob[i:j])
+                assert app.read(length=j - i) == blob[i:j]
+                if j < len(blob):
+                    app.cut()
+    idle()
+    print(
+        "tail -f · cuts inside OSC 52, Kitty graphics and UTF-8 · byte-identical",
+        flush=True,
+    )
+    result = sp.run(
+        [BIN, "-F", str(cfg), "lab", "cat"],
+        input=b"not-a-tty",
+        check=False,
+        capture_output=True,
+        timeout=3,
+    )
+    assert result.returncode == 0 and result.stdout == b"not-a-tty"
+    with Session(d, "echo online; read x") as app:
+        app.read(b"online")
+        cfg.rename(d / "bad-config")
+        app.cut()
+        until(lambda: app.child() is None)
+        app.send(b"\x1d")
+        app.finish(255)
+        (d / "bad-config").rename(cfg)
+    print("non-tty pipe preserved · offline cancel · terminal restored", flush=True)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 2:
+        os.environ["ZZH_ARM_LOADER"] = str(Path(sys.argv[1]).resolve())
+    with lab() as directory:
+        gate(directory, int(os.environ.get("ZZH_CUTS", "8")))
