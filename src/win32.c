@@ -52,6 +52,7 @@ static UINT in_cp, out_cp;
 static bool in_saved, out_saved, cp_saved;
 static bool raw;
 static HANDLE proc, thread;
+static HANDLE errors; // what a reconnecting ssh printed
 static const char prog[] = "zzh";
 static void say(const char *text) { fprintf(stderr, "%s: %s\n", prog, text); }
 static struct link channel;
@@ -213,10 +214,13 @@ bool os_spawn(const char *exe, char *line, bool resume) {
     }
     HANDLE err = NULL, quiet = INVALID_HANDLE_VALUE;
     SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
-    // Never splice diagnostic text into an interrupted VT sequence.
-    if (resume && console_of(con_err))
-        quiet = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
-                            OPEN_EXISTING, 0, NULL);
+    // Never splice diagnostic text into an interrupted VT sequence. Keep it to
+    // learn why a reconnect failed.
+    if (errors)
+        CloseHandle(errors);
+    errors = NULL;
+    if (resume && !CreatePipe(&errors, &quiet, &sa, 65536))
+        errors = NULL, quiet = INVALID_HANDLE_VALUE;
     HANDLE source = quiet != INVALID_HANDLE_VALUE
                         ? quiet
                         : (con_err && con_err != INVALID_HANDLE_VALUE ? con_err : NULL);
@@ -275,6 +279,13 @@ bool os_spawn(const char *exe, char *line, bool resume) {
     channel.rx = ours_rx;
     channel.tx = ours_tx;
     return true;
+}
+
+size_t os_errors(char *buf, size_t n) {
+    DWORD ready = 0, got = 0;
+    if (errors && PeekNamedPipe(errors, NULL, 0, NULL, &ready, NULL) && ready)
+        ReadFile(errors, buf, ready < n ? ready : (DWORD)n, &got, NULL);
+    return got;
 }
 
 // Blocking write of an exact byte count, used for the upload and the initial

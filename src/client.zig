@@ -92,8 +92,21 @@ fn handshake(resuming: bool, helper: *?*const bundle.Image) Reply {
     return .failed;
 }
 
+const Failure = enum { unreachable_host, interrupted, denied };
+var printed: [65536]u8 = undefined;
+
 // Why ssh could not resume. Unknown reasons count as unreachable.
-pub const Failure = enum { unreachable_host, interrupted, denied };
+fn failure() Failure {
+    const text = os.diagnostics(&printed);
+    // A dead jump host also reports the target as closed: check it first.
+    inline for (.{
+        .{ Failure.unreachable_host, .{ "connect to host", "resolve hostname", "connect failed" } },
+        .{ Failure.denied, .{"Permission denied"} },
+        .{ Failure.interrupted, .{ "closed by", "reset by", "verification failed", "kex_exchange" } },
+    }) |row| inline for (row[1]) |phrase|
+        if (std.mem.find(u8, text, phrase) != null) return row[0];
+    return .unreachable_host;
+}
 
 const Retry = struct {
     deadline: i64 = 0,
@@ -103,15 +116,15 @@ const Retry = struct {
 
     // Banning tools commonly block an address for 3 to 5 refusals in 10 minutes.
     // Attempts that never reach the server are free; refusals get two at most.
-    fn wait(self: *Retry, failure: Failure) void {
+    fn wait(self: *Retry, reason: Failure) void {
         const window = 600_000;
-        if (failure != .unreachable_host) {
+        if (reason != .unreachable_host) {
             const now = os.millis();
             if (now - self.refused_at > window) self.refusals = 0;
             self.refused_at = now;
             self.refusals += 1;
             // One minute to unlock a key. An interrupted login may retry at once.
-            const pause: i64 = if (self.refusals > 1) window else if (failure == .denied) 60_000 else 0;
+            const pause: i64 = if (self.refusals > 1) window else if (reason == .denied) 60_000 else 0;
             while (!os.stopped()) {
                 const left = now + pause - os.millis();
                 if (left <= 0) break;
@@ -174,7 +187,7 @@ fn session(id: *const [16]u8) ?u8 {
                 helper = null; // the cache changed: check everything again
             }
             if (reply == .gone or !resuming) break;
-            retry.wait(os.failure());
+            retry.wait(failure());
             continue;
         }
         if (!resuming and !os.raw()) break;

@@ -232,24 +232,16 @@ pub fn output(data: []const u8) bool {
 pub fn write(data: []const u8) bool {
     return send(channel, data);
 }
-pub fn failure() client.Failure {
+pub fn diagnostics(buf: []u8) []const u8 {
     var used: usize = 0;
-    while (used < settings.len) {
-        const got = io.check(sys.read(errors, settings[used..].ptr, settings.len - used)) catch |err|
+    while (used < buf.len) {
+        const got = io.check(sys.read(errors, buf[used..].ptr, buf.len - used)) catch |err|
             if (err == error.Interrupted) continue else break;
         if (got == 0) break;
         used += got;
     }
-    if (!isatty(2)) io.writeAll(2, settings[0..used]) catch {};
-    // A dead jump host also reports the target as closed: check it first.
-    const table = .{
-        .{ client.Failure.unreachable_host, .{ "connect to host", "resolve hostname", "connect failed" } },
-        .{ client.Failure.denied, .{"Permission denied"} },
-        .{ client.Failure.interrupted, .{ "closed by", "reset by", "verification failed", "kex_exchange" } },
-    };
-    inline for (table) |row| inline for (row[1]) |phrase|
-        if (mem.find(u8, settings[0..used], phrase) != null) return row[0];
-    return .unreachable_host;
+    if (!isatty(2)) io.writeAll(2, buf[0..used]) catch {};
+    return buf[0..used];
 }
 pub fn exitStatus() u8 {
     io.close(&channel);

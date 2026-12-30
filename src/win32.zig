@@ -25,6 +25,7 @@ const c = struct {
     extern fn os_stopped() bool;
     extern fn os_millis() i64;
     extern fn os_hangup() void;
+    extern fn os_errors([*]u8, usize) usize;
     extern fn stock_ssh() c_int;
     extern fn getenv(Arg) ?Arg;
 };
@@ -75,8 +76,8 @@ pub fn write(data: []const u8) bool {
 pub fn output(_: []const u8) bool {
     return false;
 }
-pub fn failure() client.Failure {
-    return .unreachable_host; // ssh's diagnostics are not captured here
+pub fn diagnostics(buf: []u8) []const u8 {
+    return buf[0..c.os_errors(buf.ptr, buf.len)];
 }
 pub fn exitStatus() u8 {
     return 255;

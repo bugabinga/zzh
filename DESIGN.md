@@ -182,3 +182,7 @@ No helper download or remote compiler is needed.
 | Cross-compile the local client | `zig build -Dtarget=aarch64-linux-musl` |
 
 Builds share `zig-out/bin`; use `-p` for a separate prefix or rerun `zig build` to restore the default client.
+
+To release, set the version in `build.zig.zon`, push, then push an annotated tag with the release notes: `git tag -a v0.0.2 && git push origin v0.0.2`.
+CI repeats every check, including native macOS, and publishes only the binaries it tested.
+The BSD guests are not part of CI; run them first.

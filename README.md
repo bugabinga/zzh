@@ -4,7 +4,7 @@ Run `zzh user@host` instead of `ssh user@host` to keep the same remote shell whe
 
 ![Two SSH connections separated by a Wi-Fi outage share one uninterrupted remote shell, PID 1545.](docs/connection.svg)
 
-[Download v0.0.1 for Linux, macOS, BSD or Windows](https://github.com/bugabinga/zzh/releases/tag/v0.0.1) · [Try it](https://bugabinga.github.io/zzh/) · [Build from source](DESIGN.md#build-and-test)
+[Download for Linux, macOS, BSD or Windows](https://github.com/bugabinga/zzh/releases/latest) · [Try it](https://bugabinga.github.io/zzh/) · [Build from source](DESIGN.md#build-and-test)
 
 zzh uses your OpenSSH client and uploads a small helper on first login.
 Choose the download for your computer, not the server.
