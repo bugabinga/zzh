@@ -268,6 +268,16 @@ def live(d):
         down.unlink()
         app.shows(b"$ x", 20)
         assert b"zzh:" not in app.text()
+    # A few bytes of output that keep a model busy must not keep keys waiting.
+    work = "printf '\\033[?69h\\033[3;70s\\033[99;9H'; read x; yes '' | head -n 700000; echo done"
+    with Session(d, work) as app:
+        app.read(b"\x1b[99;9H")
+        app.send(b"\n")
+        start = time.monotonic()
+        app.read(b"done", timeout=30)
+        took = time.monotonic() - start
+        assert took < 4, took
+    print(f"output that is hard to follow: {took:.1f} s", flush=True)
     # A terminal of 30 columns, and one that says nothing at login.
     with login("read x", size=(8, 30)) as app:
         app.settle(1)

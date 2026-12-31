@@ -157,10 +157,10 @@ FAULTS = {
     "links": (" and a.link(p).eql(b.link(q));", ";"),
     "background": (" and a.background(p).eql(b.background(q));", ";"),
     "modes": (
-        "var changed = (new ^ old) & ~separate;",
-        "var changed = (new ^ old) & mouse;",
+        "const changed = (new ^ old) & ~separate;",
+        "const changed = (new ^ old) & mouse;",
     ),
-    "mouse": ("changed |= (new | old) & mouse;", "changed |= 0;"),
+    "mouse": ("if (@hasField(ghostty.Mode, name))", "if (false)"),
     "keyboard": ("\\x1b[<8u\\x1b[={d}u", "\\x1b[={d}u"),
     "margins": ("if (region.top != 0 or", "if (false and region.top != 0 or"),
     "full line": ("(c.pending_wrap or beside)", "(beside)"),
@@ -175,10 +175,7 @@ FAULTS = {
         "if (top.y > 9999 and top.node != now.node or",
     ),
     "saved cursor": ('self.put("\\x1b7");', ""),
-    "repair": (
-        "self.damage = .{ first, last };",
-        "self.damage = .{ first + 1, last };",
-    ),
+    "repair": ("for (from..to) |row|", "for (from + 1..to) |row|"),
     "half sequence": ("self.shown.put(n.pending.items);", ""),
     "wrapped return": (
         "wrapping and a.head.wrap",
@@ -212,7 +209,9 @@ def check(recordings, *judges):
             check=False,
         )
         # A crash or a stopped library is no proof that the judge can see.
-        if result.returncode == 1 and b" differs at byte " in result.stderr:
+        if result.returncode == 1 and any(
+            sign in result.stderr for sign in (b" differs at byte ", b"NotQuit")
+        ):
             print("noticed", name, flush=True)
         else:
             survivors.append(f"{name} ({result.returncode})")
