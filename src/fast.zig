@@ -38,6 +38,7 @@ pub fn Fast(comptime role: wire.Role) type {
         random: u64 = 0, // jitter only
         live: bool = false, // the data path. Before, only probes.
         joined: bool = false, // client: the owner has changed over too
+        since: u64 = 0, // owner: a client must have heard this datagram or a later one
         told: bool = false,
         reached: bool = false, // the other side has heard us
         at: u64 = 0, // the first byte of the journal not yet in a datagram
@@ -125,9 +126,12 @@ pub fn Fast(comptime role: wire.Role) type {
                 self.asked_at = null;
                 self.reached = self.reached or seen != 0;
             }
-            if (owner and flags.live and !self.live and newest) self.start(w, now);
+            // A client that has not heard us since we dropped it may have closed
+            // its socket: stay with ssh. A goodbye counts either way.
+            if (owner and flags.live and !self.live and newest and (seen >= self.since or flags.final)) self.start(w, now);
             if (!self.live) {
-                if (newest and flags.ask) self.answer_at = now;
+                // Also a datagram we do not follow: its sender must learn that.
+                if (newest and (flags.ask or flags.live)) self.answer_at = now;
                 return .{ .newest = newest, .result = .ok };
             }
             w.heard = true;
@@ -181,7 +185,7 @@ pub fn Fast(comptime role: wire.Role) type {
                         self.exit_known = true;
                     };
                 } else {
-                    if (flags.live) self.joined = true;
+                    self.joined = flags.live;
                     if (flags.ask) self.ack_at = now;
                     if (flags.exited) {
                         w.status = plain[1];
@@ -904,6 +908,21 @@ test "output after typing goes on at once, also far away" {
         const begin = n.now;
         while (n.got[0].items.len < want) : (try n.step()) if (n.now - begin > 1000) return error.Frozen;
     }
+}
+
+test "a dropped owner follows only a client that has heard it since" {
+    const n = try Net.init(8);
+    defer n.deinit();
+    for (0..6000) |_| try n.step();
+    _ = Net.feed(n.b, "news");
+    while (n.got[0].items.len == 0) try n.step();
+    n.fb.live = false; // as owner.drop does
+    n.fb.since = n.fb.sent + 1;
+    // The receipt on its way is from before, and asks nothing.
+    for (0..40) |_| try n.step();
+    try std.testing.expect(!n.fb.live);
+    const begin = n.now;
+    while (!n.fb.live) : (try n.step()) if (n.now - begin > 200) return error.Deaf;
 }
 
 test "keys that arrive with the goodbye are delivered first" {

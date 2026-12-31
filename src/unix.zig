@@ -252,7 +252,7 @@ pub fn wait(byte: ?*u8, timeout: i32) ?usize {
             .{ .fd = if (byte != null) channel else -1, .events = posix.POLL.IN, .revents = 0 },
             .{ .fd = if (raw_mode and buf.len != 0) 0 else -1, .events = posix.POLL.IN, .revents = 0 },
             .{ .fd = if (raw_mode) -1 else errors, .events = posix.POLL.IN, .revents = 0 },
-            .{ .fd = if (raw_mode and udp.live()) udp.fd else -1, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = if (raw_mode and udp.live() and peer.sinkBuf().len == 0) udp.fd else -1, .events = posix.POLL.IN, .revents = 0 },
         };
         const before = millis();
         if (end <= before) return null;
