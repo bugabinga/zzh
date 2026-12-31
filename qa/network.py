@@ -222,6 +222,20 @@ def output(net, d, login, ready):
             took[name] = statistics.median(waits)
     times = ", ".join(f"{k} {v:.2f} s" for k, v in took.items())
     print(f"Ctrl-C in 20 MB of output, 4 MB/s: {times}", flush=True)
+    # Without the first ssh, datagrams carry all. Once that crawled at 17 KB/s.
+    with login() as app:
+        ready(app)
+        app.cut()
+        time.sleep(1)
+        for _ in range(2):
+            app.pending = b""
+            start = time.monotonic()
+            app.send(b"seq 370000; echo do''ne\r")
+            app.read(b"done", timeout=30)
+            took = time.monotonic() - start
+            print(f"2.5 MB after a reconnect: {took:.2f} s", flush=True)
+            assert took < 3
+            time.sleep(1)
     # Loss is not congestion. Our own pacing once took 100 s for this.
     took = {}
     for name, program in (("ssh", "ssh"), ("zzh", BIN)):

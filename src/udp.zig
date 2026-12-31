@@ -89,6 +89,7 @@ pub fn Udp(comptime role: wire.Role) type {
         v6: bool = false,
         to: Address = undefined,
         state: ?fast.Fast(role) = null,
+        busy_since: ?i64 = null, // the sink
 
         pub fn close(self: *Self) void {
             net.close(&self.fd);
@@ -195,13 +196,27 @@ pub fn Udp(comptime role: wire.Role) type {
             return false;
         }
 
+        // Datagrams wait in the socket while the sink is busy: one that is read then
+        // loses its data, which looks like a bad line and slows the owner down. But a
+        // client whose terminal is paused must still answer.
+        pub fn listens(self: *Self, w: *const Peer, timeout: *i32) bool {
+            if (w.ready.len == 0) {
+                self.busy_since = null;
+                return true;
+            }
+            if (role == .owner) return false;
+            const now = net.millis();
+            self.busy_since = self.busy_since orelse now;
+            const left = self.busy_since.? + 100 - now;
+            if (left > 0) timeout.* = @intCast(@min(timeout.*, left));
+            return left <= 0;
+        }
+
         pub fn turn(self: *Self, w: *Peer, timeout: *i32) wire.Result {
             const s = &(self.state orelse return .ok);
             var buf: [2048]u8 = undefined;
-            // While the program takes no input datagrams wait in the socket. A client
-            // always listens: output that its terminal does not take is sent again.
             for (0..64) |_| {
-                if (role == .owner and w.sinkBuf().len != 0) break;
+                if (!self.listens(w, timeout)) break;
                 if (s.ending) return .end;
                 var storage: Storage = undefined;
                 const got = net.receive(self.fd, &buf, &storage) catch |err|

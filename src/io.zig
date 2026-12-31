@@ -212,7 +212,7 @@ pub fn pump(w: anytype, udp: anytype, ssh: Link, src: i32, dst: i32, listener: i
         .{ .fd = link.rx, .events = if (rx.len != 0) IN else 0, .revents = 0 },
         .{ .fd = if (tx.len != 0) link.tx else -1, .events = OUT, .revents = 0 },
         .{ .fd = listener, .events = IN, .revents = 0 },
-        .{ .fd = if ((sink.len == 0 or !paired) and udp.state != null) udp.fd else -1, .events = IN, .revents = 0 },
+        .{ .fd = if (udp.state != null and udp.listens(w, &timeout)) udp.fd else -1, .events = IN, .revents = 0 },
         .{ .fd = if (paired and output.len != 0) mate.in else -1, .events = OUT, .revents = 0 },
         .{ .fd = if (paired) mate.out else -1, .events = IN, .revents = 0 },
     };
