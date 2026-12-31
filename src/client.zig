@@ -192,6 +192,8 @@ fn connected() Event {
         peer.reconnect();
     }
     lost_at = null;
+    // A login that datagrams overtook may still arrive at the server.
+    if (os.udp.state) |*u| u.seek_until = os.millis() + 3000;
     view.since = null;
     measure();
     var quiet = os.millis();
@@ -307,6 +309,7 @@ fn session(id: *const [16]u8) ?u8 {
             },
             .lost => {
                 lost_at = os.millis();
+                if (os.udp.state) |*u| u.seek_until = std.math.maxInt(i64);
                 view.since = view.since orelse lost_at;
                 if (peer.synced) {
                     give_up = null;

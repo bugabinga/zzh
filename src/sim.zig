@@ -54,6 +54,7 @@ const Proc = struct {
     udp: i32 = -1,
     port: u16 = 0,
     frozen: bool = false, // ssh: takes bytes, brings none
+    asked: ?struct { ssh: *Proc, run: *const fn () void } = null, // a remote command on its way
 
     fn own(p: *Proc, fd: usize) i32 {
         p.owned.set(fd);
@@ -709,8 +710,15 @@ fn ssh(near: i32, log: i32) *Proc {
     }
     const script: *const fn () void = if (logins.items.len == 1) start_helper else if (returned and offered == 0) offer_helper else resume_helper;
     if (returned and offered == 0) offered = logins.items.len;
-    _ = spawn(.helper, script, .{ server[1], dup(server[1]), devnull() });
+    spawn(.helper, command, .{ server[1], dup(server[1]), devnull() }).asked = .{ .ssh = p, .run = script };
     return p;
+}
+// sshd learns what to run after a round trip or two, if ssh is still there.
+fn command() void {
+    sleep(3 * net.delay);
+    while (me.asked.?.ssh.frozen) sleep(100);
+    if (me.asked.?.ssh.dead or me.asked.?.ssh.doomed) exit(255);
+    me.asked.?.run();
 }
 var offered: usize = 0; // the login that was to return
 fn say(text: []const u8) void {
