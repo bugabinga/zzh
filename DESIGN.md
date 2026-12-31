@@ -29,7 +29,7 @@ Shells inherit the limits, umask and signals that stock SSH would give them; `co
 Relatives share most of their code there, and big-endian programs do so once their words are turned around.
 The [client unpacks it](src/pack.zig) up to the one that a server lacks, in small steps, and sends that as gzip.
 Unpacking and gzip cost 19 kB of client code.
-The build rejects a stream of 2 MB or more; with Zig 0.17.1 it has 1,913,506 bytes.
+The build rejects a stream of 2 MB or more; with Zig 0.17.1 it has 1,920,491 bytes.
 A server receives 22 kB, packed, before the first login and 118 kB during it (Linux x86-64).
 
 ## Start once, attach many times

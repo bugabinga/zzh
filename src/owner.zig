@@ -115,8 +115,7 @@ const Mate = struct {
                 self.have += piece.len;
                 if (piece.len == wire.piece_size) self.ask(now) else if (self.have != 0) self.unpack() catch break :blk true;
                 break :blk self.have == 0;
-                // A line that says nothing at all is down, not slow: wait for it.
-            } else self.spoke and now >= self.due,
+            } else self.spoke and now >= self.due, // a silent line is down, not slow
             .unpacking => if (running) self.skip.ready or !self.skip.on else if (status) |code| blk: {
                 if (code == 0) self.start(now) catch {};
                 break :blk !self.skip.on;
