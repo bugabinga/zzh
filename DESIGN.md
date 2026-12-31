@@ -100,9 +100,8 @@ ssh stays the login, the introduction, the way back and, as long as it works, th
 - A frozen ssh takes bytes without complaint.
   After 0.6 seconds without a receipt the owner asks by datagram, and asks again every 0.2 seconds.
   If the client answers that ssh brought nothing, not even a part of a record, datagrams stand in until ssh brings something again.
-  A paused terminal does not answer, so it does not cost the connection.
-  Only a new login brings ssh back.
-- If a new login asks for abandoned sessions, ssh is gone and the client does not answer two datagrams within about a round trip, it counts as gone.
+- If a new login asks for abandoned sessions, the owner asks its client up to four times, every 250 ms.
+  A client without any answer in that second counts as gone; one with a paused terminal still answers.
 - Every datagram of the client says whether it still reads ssh.
   Clients before 0.0.7 never say so, and get everything by datagram.
 - After 3 seconds without an answer to typing, or 12 while idle, the client logs in by ssh again.

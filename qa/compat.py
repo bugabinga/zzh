@@ -132,6 +132,20 @@ def policies(d):
             app.finish()
         stub.unlink()
     assert (d / "home/calls").read_bytes() == b"forced\nonce\nonce\n"
+    # BusyBox head takes more from the terminal than it was asked for.
+    stub = d / "head"
+    stub.write_text(
+        "#!/bin/sh\nexec python3 -ISc 'import sys; "
+        'sys.stdout.buffer.write(sys.stdin.buffer.read(int(sys.argv[2])))\' "$@"\n'
+    )
+    stub.chmod(0o700)
+    for helper in (d / "home/.cache/zzh").glob("h-*"):
+        helper.unlink()
+    with Session(d, "echo greedy") as app:
+        app.read(b"greedy")
+        app.finish()
+    assert list((d / "home/.cache/zzh").glob("h-*")), "upload"
+    stub.unlink()
     long = "/tmp" + "/" * 9000
     run.write_text(original.replace("PATH=", f"TMPDIR={long} PATH="))
     cmd = 'test ${#TMPDIR} = 9004 && test "$SSH_TTY" = "$(tty)" && stty -a && echo END; kill -9 $$'

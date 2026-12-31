@@ -91,9 +91,10 @@ fn prepare(out: *std.Io.Writer) !void {
         "export TMPDIR=\"$PWD\"; probe() { test \"$(./$1 probe 2>/dev/null)\" = zzh; }; " ++
         "if ! probe $f; then " ++
         "echo ZZH1:up$u; t=incoming-$$; trap \"rm -f $t $t.gz; echo ZZH1:skip\" EXIT; " ++
-        // OpenBSD head has no -c. dd must count bytes, not short pipe reads.
-        "take() { if head -c 0 </dev/null 2>/dev/null; then head -c $1; else dd bs=1 count=$1 2>/dev/null; fi; }; " ++
-        "n=$(take 6); take $n >$t.gz; " ++
+        // BusyBox head reads more than it is told, so only the last bytes are for
+        // it. OpenBSD head has no -c, and dd by single bytes is slow.
+        "n=$(dd bs=1 count=6 2>/dev/null); " ++
+        "if head -c 0 </dev/null 2>/dev/null; then head -c $n; else dd bs=1 count=$((n)) 2>/dev/null; fi >$t.gz; " ++
         "test $(wc -c <$t.gz) -eq $n; " ++
         "gzip -dc $t.gz >$t; chmod 700 $t; probe $t; mv -f $t \"$f\"; rm -f $t.gz; trap - EXIT; fi; echo ZZH1:go$u; ");
 }
