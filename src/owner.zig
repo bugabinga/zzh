@@ -14,7 +14,7 @@ pub const std_options = io.options;
 var buffers: wire.Wire(.owner).Buffers = undefined;
 pub var peer: wire.Wire(.owner) = .{ .buffers = &buffers };
 var link: io.Link = .{ .rx = 0, .tx = 1 };
-var udp: Udp(.owner) = .{};
+pub var udp: Udp(.owner) = .{};
 var attachment: i32 = -1;
 var chatty = true; // the client speaks every few seconds, since 0.0.6
 var command: [65537]u8 = undefined;
@@ -36,7 +36,7 @@ const Mate = struct {
     due: i64 = 0,
 
     var answer: [1 << 20]u8 = undefined;
-    var image: [1 << 18]u8 = undefined;
+    pub var image: [1 << 18]u8 = undefined;
     const name = "c-" ++ std.fmt.bytesToHex(@embedFile("companion.name")[0..8], .lower);
 
     fn start(self: *Mate, now: i64) !void {
@@ -121,7 +121,7 @@ const Mate = struct {
         udp.offer(&peer, environment.get("SSH_CONNECTION") orelse "") catch {};
     }
 };
-var mate: Mate = .{};
+pub var mate: Mate = .{};
 
 // Pass the new SSH pipes to the existing owner. The attendant waits on the
 // control socket so sshd keeps this channel alive. No relay in the data path.

@@ -268,6 +268,19 @@ def live(d):
         down.unlink()
         app.shows(b"$ x", 20)
         assert b"zzh:" not in app.text()
+    # A terminal that takes nothing just then still gets the notice removed.
+    with login("exec sh") as app:
+        app.settle(0.8)
+        before = app.state()
+        down.touch()
+        app.cut()
+        wait_for(app, seconds=1)
+        termios.tcflow(app.tty, termios.TCOOFF)
+        down.unlink()
+        time.sleep(3)
+        termios.tcflow(app.tty, termios.TCOON)
+        gone(app, before)
+    print("a busy terminal: the notice still goes", flush=True)
     # A terminal of 30 columns, and one that says nothing at login.
     with login("read x", size=(8, 30)) as app:
         app.settle(1)

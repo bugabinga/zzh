@@ -224,6 +224,9 @@ It does not judge whether a listed limitation could be lifted, or what a reconne
 `zig build sim` (part of `test`, Linux) runs the real Unix client and helper in one process: [sim.zig](src/sim.zig) makes up their processes, clock, datagrams and terminals.
 Each seed is a world with its own delay, loss, typing, output and misfortunes.
 Output that stands still, wrong or lost bytes, a late exit, a busy loop or a needless login fails it.
+In most worlds a fake companion patches, refuses, lags, falls silent, dies or talks nonsense; in some the real one runs.
+Lines are slow, the user quits under a notice, and a lost computer's owner returns at another terminal, which is a second copy of the client.
+The judge follows output byte by byte with the `Reader` of [skip.zig](src/skip.zig) and, in two Ghostty terminals, expects the screen as if the client had never drawn on it.
 It runs 3,000 worlds; before a release run `zig build sim -- 0 20000`, which finds rarer faults.
 `zig build sim -- SEED 1 verbose` tells one world's story; a change of the simulator changes what a seed means.
 A new kind of child process goes into `fork` there.
@@ -304,6 +307,7 @@ Update that list with every change to [routing](src/route.zig).
 - **See:** after 2 seconds without an answer, one row says `zzh: no connection for 12 s · typing is kept · Ctrl-] quits`.
   An idle client asks every 5 seconds by datagram; over ssh alone only typing, or the end of ssh, shows an outage.
   The [client](src/view.zig) feeds all it writes to one [`Model`](src/screen.zig), and paints the row again from it before anything else is written.
+  A busy terminal may miss a notice, never its removal.
   The notice stands above the cursor, or below it in the first row, and moves only relative to it, because nobody knows where on the screen the session began.
   An unfinished sequence is cancelled for the notice and begun again after it.
   The model costs about 330 KB of program, 1.1 MB of memory and 10 to 40 ms of CPU per MB of output.

@@ -308,10 +308,13 @@ pub fn confirm(text: []const u8) bool {
 pub fn output(data: []const u8) bool {
     return send(1, data);
 }
-// Also when we are about to stop, but not to a terminal that is paused or gone.
-pub fn show(data: []const u8) void {
+// Also when we are about to stop. A notice may be skipped while the terminal is
+// paused; what removes it must arrive, or it stays for good. False: not written.
+pub fn show(data: []const u8, must: bool) bool {
     var end = [_]posix.pollfd{.{ .fd = 1, .events = posix.POLL.OUT, .revents = 0 }};
-    if ((io.poll(&end, 100) catch 0) != 0) io.writeAll(1, data) catch {};
+    while ((io.poll(&end, 100) catch 0) == 0) if (!must or stopped()) return false;
+    io.writeAll(1, data) catch return false;
+    return true;
 }
 pub fn write(data: []const u8) bool {
     return send(channel, data);

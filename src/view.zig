@@ -15,7 +15,7 @@ var said: []const u8 = ""; // the notice on the screen
 pub var since: ?i64 = null;
 
 pub fn start() void {
-    if (ready or @hasDecl(@import("root"), "fake_sys")) return; // the simulator compares bytes
+    if (ready) return;
     model.start(std.heap.page_allocator, client.peer.size.cols, client.peer.size.rows) catch return;
     ready = true;
     client.peer.tap = feed;
@@ -39,11 +39,12 @@ pub fn tick(timeout: *i32) void {
     var next: [buffer.len]u8 = undefined;
     const text = words(&next, @intCast(@divTrunc(late, 1000)), size.cols);
     if (!ready or !model.calm() or mem.eql(u8, text, said)) return;
+    client.peer.offline = true;
+    model.notice(text);
+    // `said` stays what is on the screen.
+    if (!os.show(model.out.items, false)) return;
     said = buffer[0..text.len];
     @memcpy(buffer[0..text.len], text);
-    client.peer.offline = true;
-    model.notice(said);
-    os.show(model.out.items);
 }
 fn words(buf: []u8, seconds: u64, cols: usize) []const u8 {
     const n, const unit = if (seconds < 100) .{ seconds, "s" } else if (seconds < 6000) .{ seconds / 60, "min" } else .{ seconds / 3600, "h" };
@@ -61,19 +62,19 @@ pub fn hide() void {
     said = "";
     if (!ready) return;
     model.repair(rows);
-    os.show(model.out.items);
+    _ = os.show(model.out.items, true);
 }
 
 /// After ssh has asked something on this screen.
 pub fn redraw() void {
     if (!ready) return;
     model.redraw();
-    os.show(model.out.items);
+    _ = os.show(model.out.items, true);
 }
 /// The session is over for us, and its program cannot clean up.
 pub fn leave() void {
     hide();
     if (!ready) return;
     model.quit() catch return;
-    os.show(model.out.items);
+    _ = os.show(model.out.items, true);
 }
