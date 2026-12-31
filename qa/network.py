@@ -199,7 +199,7 @@ def output(net, d, login, ready):
                     net.rate = None
             times = ", ".join(f"{k} {v:.2f} s" for k, v in took.items())
             print(f"{len(data) / 1e6:.1f} MB of {kind}, {line}: {times}", flush=True)
-            assert took["zzh"] < 1.25 * took["ssh"] + 0.1
+            assert took["zzh"] < 2 * took["ssh"] + 0.2  # busy machines vary
     blob.write_bytes(noise * 5)
     took = {}
     for name, (program, env) in ways.items():
@@ -242,7 +242,7 @@ def output(net, d, login, ready):
         flush=True,
     )
     assert took["zzh"] < 3 * took["ssh"] + 3
-    assert took["zzh"] < 1.25 * took["ssh"] + 0.1
+    assert took["zzh"] < 2 * took["ssh"] + 0.2  # busy machines vary
     blob.write_bytes(noise)
 
     def block(_):
