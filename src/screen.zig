@@ -21,10 +21,6 @@ pub const Reason = enum(u8) {
     soon,
     /// Only exact bytes do what the program asked for, up to `again`.
     exact,
-    /// The screen may hold something unknown to us, until it is cleared.
-    blind,
-    /// The patch was wrong. Possible again when the user has seen everything.
-    failed,
 };
 
 /// Every answer comes with bytes in `out`. The user's terminal must get them
@@ -45,6 +41,8 @@ const Handler = struct {
         image: bool = false,
         cleared: bool = false,
     } = .{},
+    /// After so many more lines nothing unknown is left on the primary screen.
+    lines: usize = 0,
 
     pub fn deinit(self: *Handler) void {
         self.inner.deinit();
@@ -56,7 +54,9 @@ const Handler = struct {
     pub fn vt(self: *Handler, comptime action: Action.Tag, value: Action.Value(action)) void {
         // A new Ghostty has to be looked through for actions like these.
         comptime std.debug.assert(@typeInfo(Action.Tag).@"enum".field_names.len == 109);
-        const screens = &self.inner.terminal.screens;
+        const t = self.inner.terminal;
+        const screens = &t.screens;
+        const cursor = &screens.active.cursor;
         self.saw.anything = true;
         switch (action) {
             // OSC. Model.finish decides about them by number.
@@ -88,6 +88,24 @@ const Handler = struct {
                 self.saw.lost = true;
                 self.saw.image = value.final == 'q' and value.intermediates.len == 0;
             },
+            // Beyond a full screen it would take long, and terminals have limits
+            // that we do not know. This much puts the cursor in its place.
+            .print_repeat => {
+                const cols: usize = t.cols;
+                const long = value > cols * t.rows;
+                self.saw.lost = long;
+                self.saw.image = long;
+                self.inner.vt(action, if (long) (t.rows - cursor.y + 1) * cols + value % cols else value);
+            },
+            .linefeed => {
+                if (screens.active_key == .primary and cursor.y == t.rows - 1 and t.scrolling_region.top == 0 and t.scrolling_region.bottom == cursor.y) self.lines -|= 1;
+                self.inner.vt(action, value);
+            },
+            // Nobody can stand there and be about to wrap.
+            .save_cursor => {
+                self.saw.lost = cursor.pending_wrap;
+                self.inner.vt(action, value);
+            },
             .save_mode, .soft_reset, .full_reset => {
                 self.inner.vt(action, value);
                 self.saw.lost = true;
@@ -96,14 +114,14 @@ const Handler = struct {
             .erase_display_complete, .erase_display_scroll_complete => {
                 // Several terminals first move the primary screen into the scrollback.
                 const primary = screens.active_key == .primary;
-                const cursor = &screens.active.cursor;
                 self.saw.lost = primary;
                 self.saw.cleared = !primary or (cursor.x == 0 and cursor.y == 0);
                 self.inner.vt(action, value);
             },
             .set_mode => {
-                self.inner.vt(action, value);
                 self.saw.cleared = value.mode == .alt_screen_save_cursor_clear_enter;
+                self.saw.lost = self.saw.cleared and cursor.pending_wrap;
+                self.inner.vt(action, value);
             },
             else => self.inner.vt(action, value),
         }
@@ -253,8 +271,8 @@ pub const Model = struct {
     /// The bytes of the last answer. The terminal has executed `done` of them.
     out: std.ArrayList(u8) = .empty,
     done: usize = 0,
-    /// The first and the last row that somebody else has written to.
-    damage: ?[2]usize = null,
+    /// Nobody knows what the rows show.
+    damaged: bool = false,
     pen: Style = .{},
     link: Link = .{},
     row: usize = none,
@@ -328,6 +346,7 @@ pub const Model = struct {
                 }
                 self.append(&self.pending, piece[lead orelse 0 ..]);
             }
+            if (h.lines == 0) self.blind[0] = false;
             if (h.saw.lost) self.lost_at = self.at;
         }
     }
@@ -373,14 +392,16 @@ pub const Model = struct {
                 },
                 else => {
                     h.saw.lost = true;
-                    h.saw.image = number == 66 or (number == 1337 and mem.find(u8, raw, "File=") != null);
+                    // At the start of a prompt some terminals begin a new line.
+                    h.saw.image = number == 66 or (number == 1337 and mem.find(u8, raw, "File=") != null) or
+                        (number == 133 and raw.len > 6 and mem.findScalar(u8, "ANL", raw[6]) != null and self.terminal.screens.active.cursor.x != 0);
                 },
             }
         } else if (!h.saw.anything or mem.findAny(u8, raw, "\x90\x98\x9d\x9e\x9f") != null) {
             // Ghostty ignored it, or a string that began within. Others may not.
             h.saw.lost = true;
             h.saw.image = raw[1] == '[' and mem.findScalar(u8, raw, '$') != null;
-        } else if (raw[1] == '_') h.saw.image = mem.find(u8, raw, "a=q") == null;
+        } else if (raw[1] == '_') h.saw.image = mem.find(u8, raw, "a=q") == null and mem.find(u8, raw, "a=d") == null;
         if (raw[1] == 'c') for (&self.settings) |*list| list.clearRetainingCapacity();
         const blind = &self.blind[@backingInt(self.terminal.screens.active_key)];
         if (h.saw.cleared and blind.*) {
@@ -389,16 +410,22 @@ pub const Model = struct {
             h.saw.lost = true;
         }
         blind.* = blind.* or h.saw.image;
+        if (h.saw.image) self.unknown();
         if (h.saw.verbatim) self.repeat(raw, raw.len);
     }
 
+    // The cursor may be up to a screen higher or lower than we think.
+    fn unknown(self: *Model) void {
+        self.stream.handler.lines = 2 * @as(usize, self.terminal.rows);
+    }
+
     /// May a notice be drawn? Also within a sequence: it is cancelled and begun
-    /// again. Not if a part of it has acted.
+    /// again. Not if a part of it has acted, or if tmux would not cancel it.
     pub fn calm(self: *const Model) bool {
         const raw = self.pending.items;
         const t = &self.terminal;
         for (raw) |byte| if (byte < 0x20 and byte != esc) return false;
-        return plain(t) and (raw.len == 0 or (self.open and raw.len < longest)) and
+        return plain(t) and !mem.startsWith(u8, raw, "\x1bP") and (raw.len == 0 or (self.open and raw.len < longest)) and
             t.rows > 1 and t.scrolling_region.top == 0 and t.scrolling_region.bottom == t.rows - 1;
     }
     // These four leave the model as it is: that is what the user will see.
@@ -466,7 +493,7 @@ pub const Model = struct {
     }
     fn interrupt(self: *Model) bool {
         self.begin();
-        if (self.pending.items.len != 0) self.put("\x18");
+        if (self.pending.items.len != 0) self.put("\x18\x1b\\");
         const hold = self.terminal.modes.get(.synchronized_output);
         if (hold) self.put("\x1b[?2026l");
         self.near = true;
@@ -526,9 +553,8 @@ pub const Model = struct {
         self.put(neutral ++ "\x1b[999H");
         for (0..self.terminal.rows) |_| self.put("\n");
     }
-    // Everything that differs from `want`, or from an empty terminal, or only
-    // the modes. `want` may be this terminal itself: then only damage is painted.
-    fn paint(self: *Model, want: *Terminal, what: enum { difference, empty, modes }) void {
+    // Everything that differs from `want`, or from an empty terminal.
+    fn paint(self: *Model, want: *Terminal, empty: bool) void {
         const have = &self.terminal;
         const primary = want.screens.get(.primary).?;
         const old = have.screens.get(.primary).?;
@@ -542,7 +568,7 @@ pub const Model = struct {
                 self.execute();
                 self.reset();
             }
-            if (what != .modes) self.cells(primary, old, what == .empty);
+            self.cells(primary, old, empty);
             self.keys(primary, old);
             self.save(primary, old);
         }
@@ -555,7 +581,7 @@ pub const Model = struct {
                 self.execute();
                 self.reset();
             }
-            if (self.damage == null) self.scroll(want.screens.active, have.screens.active);
+            if (!self.damaged) self.scroll(want.screens.active, have.screens.active);
             self.cells(want.screens.active, have.screens.active, false);
             self.keys(want.screens.active, have.screens.active);
             self.save(want.screens.active, have.screens.active);
@@ -563,7 +589,7 @@ pub const Model = struct {
         self.modes(want);
         self.row = none;
         self.cursor(want);
-        self.damage = null;
+        self.damaged = false;
         self.execute();
     }
 
@@ -592,10 +618,9 @@ pub const Model = struct {
         self.execute();
     }
     fn cells(self: *Model, new: *const Screen, old: *const Screen, wrapping: bool) void {
-        const damage = self.damage orelse .{ 1, 0 };
         for (0..new.pages.rows) |y| {
             const a: Row = .of(new, y);
-            const b: ?Row = if (y >= damage[0] and y <= damage[1]) null else .of(old, y);
+            const b: ?Row = if (self.damaged) null else .of(old, y);
             if (b == null or !a.same(b.?)) self.paintRow(y, a, b);
             // Let the terminal wrap by itself, and the line stays one line.
             const last = a.cells.len - 1;
@@ -721,13 +746,22 @@ pub const Model = struct {
         const have = &self.terminal;
         const new: Bits = @bitCast(want.modes.values);
         const old: Bits = @bitCast(have.modes.values);
-        // Of the mouse modes the last one counts, so set all of them again.
-        var changed = (new ^ old) & ~separate;
-        if (changed & mouse != 0 or want.flags.mouse_event != have.flags.mouse_event or want.flags.mouse_format != have.flags.mouse_format) changed |= (new | old) & mouse;
+        const changed = (new ^ old) & ~separate;
         for ([_]bool{ false, true }) |on| for (mode_tags, 0..) |tag, i| {
             const bit = @as(Bits, 1) << @intCast(i);
             if (changed & bit != 0 and (new & bit != 0) == on) self.print("\x1b[{s}{d}{c}", .{ if (tag.ansi) "" else "?", tag.value, @as(u8, if (on) 'h' else 'l') });
         };
+        // Of the mouse modes the last one counts. If that was switched off while
+        // another is on, terminals disagree, and the check refuses the patch.
+        inline for (.{ "event", "format" }) |kind| {
+            const flag = @field(want.flags, "mouse_" ++ kind);
+            if (changed & mouse != 0 or flag != @field(have.flags, "mouse_" ++ kind)) switch (flag) {
+                inline else => |f| {
+                    const name = "mouse_" ++ kind ++ "_" ++ @tagName(f);
+                    if (@hasField(ghostty.Mode, name)) self.print("\x1b[?{d}h", .{@backingInt(@field(ghostty.Mode, name))});
+                },
+            };
+        }
         if (want.modes.get(.keypad_keys) != have.modes.get(.keypad_keys)) self.put(if (want.modes.get(.keypad_keys)) "\x1b=" else "\x1b>");
         if (want.flags.modify_other_keys_2 != have.flags.modify_other_keys_2) self.put(if (want.flags.modify_other_keys_2) "\x1b[>4;2m" else "\x1b[>4m");
         self.shape(want, want.screens.active);
@@ -795,7 +829,8 @@ pub const Pair = struct {
         try self.newest.resize(cols, rows);
         try self.shown.resize(cols, rows);
         self.newest.blind[0] = true;
-        if (self.shown.terminal.screens.active_key == .alternate) self.shown.damage = .{ 0, rows };
+        self.newest.unknown();
+        self.shown.damaged = self.shown.terminal.screens.active_key == .alternate;
     }
 
     /// `next` is output that follows the served bytes. We need it when those end
@@ -805,13 +840,13 @@ pub const Pair = struct {
         const n = &self.newest;
         const c = &self.shown;
         c.begin();
-        if (self.stale or n.broken or c.broken) return .{ .position = c.at, .refused = .failed, .again = n.at };
+        if (self.stale or n.broken or c.broken) return .{ .position = c.at, .refused = .exact, .again = n.at };
         var i: usize = 0;
         while (!c.stream.ground() and i < next.len) : (i += 1) c.feed(next[i..][0..1]);
         c.put(next[0..i]);
         c.done = i;
         const now = c.stream.ground() and c.at >= n.base;
-        if (now and c.damage == null) return .{ .position = c.at };
+        if (now and !c.damaged) return .{ .position = c.at };
         if (n.lost_at > c.at) return .{ .position = c.at, .refused = .exact, .again = n.lost_at };
         const repeats = n.verbatim.items.len != 0 and c.at < n.verbatim_to;
         if (repeats and c.at > n.verbatim_from) return .{ .position = c.at, .refused = .exact, .again = n.verbatim_to };
@@ -820,19 +855,19 @@ pub const Pair = struct {
             return .{ .position = c.at, .refused = .soon, .again = c.at };
         const screens = &n.terminal.screens;
         if (n.blind[@backingInt(screens.active_key)] or (n.blind[0] and !sameScreen(screens.get(.primary).?, c.terminal.screens.get(.primary).?, true)))
-            return .{ .position = c.at, .refused = .blind, .again = n.at };
+            return .{ .position = c.at, .refused = .exact, .again = n.at };
         c.put("\x1b[?2026h");
         if (repeats) c.put(n.verbatim.items);
         c.execute();
-        c.paint(&n.terminal, .difference);
+        c.paint(&n.terminal, false);
         // Overwriting half of a wide character may have erased a neighbor.
-        if (!self.same()) c.paint(&n.terminal, .difference);
+        if (!self.same()) c.paint(&n.terminal, false);
         if (!hold) c.put("\x1b[?2026l");
         c.execute();
         self.stale = c.broken or !self.same();
         if (self.stale) {
             c.out.items.len = i;
-            return .{ .position = c.at, .refused = .failed, .again = n.at };
+            return .{ .position = c.at, .refused = .exact, .again = n.at };
         }
         self.arrive();
         return .{ .position = c.at };
@@ -847,18 +882,18 @@ pub const Pair = struct {
     fn renew(self: *Pair) !void {
         const n = &self.newest;
         const c = &self.shown;
-        const damage = c.damage; // by a resize
+        const damaged = c.damaged; // by a resize
         self.stale = true;
         c.stop();
         try c.start(n.gpa, n.terminal.cols, n.terminal.rows);
         c.clear();
         for (&n.settings) |*raw| c.put(raw.items);
         c.execute();
-        c.paint(&n.terminal, .empty);
-        if (!self.same()) c.paint(&n.terminal, .difference);
+        c.paint(&n.terminal, true);
+        if (!self.same()) c.paint(&n.terminal, false);
         self.arrive();
         self.stale = n.broken or c.broken or !self.same();
-        c.damage = damage;
+        c.damaged = damaged;
     }
     /// `out` paints everything for a user who comes back with another terminal.
     pub fn restore(self: *Pair) !Answer {
@@ -866,7 +901,7 @@ pub const Pair = struct {
         if (n.open and n.stream.handler.saw.anything) return .{ .position = self.shown.at, .refused = .soon };
         try self.renew();
         n.blind = @splat(false);
-        self.shown.damage = null;
+        self.shown.damaged = false;
         // Exact output continues at the end, so repeat what is incomplete.
         const from = self.shown.out.items.len;
         self.shown.put(n.pending.items);
@@ -1007,22 +1042,38 @@ test "what a patch carries and what it refuses" {
         .{ alternate, "\x1b[?2026$p", "", .exact },
         .{ alternate, "\x1bP+q544e\x1b\\", "", .exact },
         .{ alternate, "\x1b_Ga=T,f=24,s=1,v=1;AAAA\x1b\\", "", .exact },
-        .{ alternate ++ "\x1b_Ga=T,f=24,s=1,v=1;AAAA\x1b\\", "text", "", .blind },
-        .{ alternate ++ "\x1bPq#0~\x1b\\", "text", "", .blind },
+        .{ alternate ++ "\x1b_Ga=T,f=24,s=1,v=1;AAAA\x1b\\", "text", "", .exact },
+        .{ alternate ++ "\x1bPq#0~\x1b\\", "text", "", .exact },
         .{ alternate ++ "\x1b_Ga=T,f=24,s=1,v=1;AAAA\x1b\\\x1b[2J", "text", "", null },
         .{ alternate ++ "\x1b_Gi=1,a=q,f=24,s=1,v=1;AAAA\x1b\\", "text", "", null },
+        .{ alternate, "\x1b_Ga=d\x1b\\", "", .exact },
+        .{ alternate ++ "\x1b_Ga=d\x1b\\", "text", "", null }, // draws nothing
+        .{ alternate ++ "\x1b_Ga=T,f=24,s=1,v=1;AAAA\x1b\\text\x1b_Ga=d\x1b\\", "text", "", .exact }, // it had moved the text
+        .{ "\x1b_Ga=T,f=24,s=1,v=1;AAAA\x1b\\" ++ "\n\n\n\n\n\n\n\n\n\n\x1b[m", "text", "", .exact },
+        .{ "\x1b_Ga=T,f=24,s=1,v=1;AAAA\x1b\\" ++ "\n\n\n\n\n\n\n\n\n\n\n\x1b[m", "text", "", null }, // twice the height has passed
+        .{ alternate, "x\x1b[65535b", "", .exact },
+        .{ alternate ++ "x\x1b[65535b", "text", "", .exact }, // terminals have limits of their own
+        .{ alternate ++ "x\x1b[65535b\x1b[2J", "text", "", null },
         .{ alternate, "\x1b]1337;File=inline=1:AA\x07", "", .exact },
         .{ alternate, "\x1b[?7777h", "", .exact },
-        .{ alternate ++ "\x1b[65;1;1;2;2$x", "text", "", .blind },
+        .{ alternate ++ "\x1b[65;1;1;2;2$x", "text", "", .exact },
         .{ alternate, "\x1b[?1000s", "", .exact },
         .{ alternate, "\x1bc", "", .exact },
         .{ alternate, "\x1b[!p", "", .exact },
         .{ "", "\x1b]133;A\x07$ ", "", .exact },
+        .{ "text\x1b]133;A\x07$ ", "ls", "", .exact }, // some begin a new line
+        .{ alternate, "\x1b]7;file://host/dir\x07", "", null },
         .{ alternate, "\x1b[2;2H\x1b7\x1b[H", "\x1b8x", null },
         .{ alternate ++ "\x1b7", "\x1b[Habc", "\x1b8x", null },
+        .{ alternate, "\x1b[2;20Hx\x1b7\x1b[H", "\x1b8y", .exact }, // about to wrap
         // Modes and other state.
         .{ alternate, "\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[?1h\x1b=\x1b[>5u\x1b[>4;2m\x1b[?1004h", "", null },
         .{ alternate ++ "\x1b[?1003h\x1b[?1006h\x1b[>5u", "\x1b[?1003l\x1b[?1002h\x1b[<u\x1b[=3u", "", null },
+        // The last one counts, unless it is off while another is on.
+        .{ alternate, "\x1b[?1015h\x1b[?1006h\x1b[?1003h\x1b[?1000h", "", null },
+        .{ alternate ++ "\x1b[?1006h\x1b[?1015h", "\x1b[?1006h", "", null },
+        .{ alternate, "\x1b[?1000h\x1b[?1003h\x1b[?1002l", "", .exact },
+        .{ alternate ++ "\x1b[?1000h\x1b[?1002h", "\x1b[?1002l\x1b[?1000l", "", null },
         .{ alternate, "\x1b[5 q\x1b[?25l", "", null },
         .{ alternate ++ "\x1b[4 q", "\x1b[0 q\x1b[?12h", "", null },
         .{ alternate, "\x1b[2;3r\x1b[3;4H", "\nx", null },
@@ -1091,7 +1142,7 @@ test "a notice and its repair, without a server" {
             try expectSame(&user[1], &user[0]);
         }
     }
-    for ([_][]const u8{ "\xe4\xbd", "\x1bPq#0~\n", "\x1b[\x07", "\x1b(0", "\x1b]8;;http://x\x07", "\x1b[?6h", "\x1b[2;3r" }) |awkwardly| {
+    for ([_][]const u8{ "\xe4\xbd", "\x1bPq#0~", "\x1bPq#0~\n", "\x1b[\x07", "\x1b(0", "\x1b]8;;http://x\x07", "\x1b[?6h", "\x1b[2;3r" }) |awkwardly| {
         var model: Model = undefined;
         try model.start(testing.allocator, 20, 4);
         defer model.stop();

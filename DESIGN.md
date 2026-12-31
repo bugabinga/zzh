@@ -161,11 +161,11 @@ A single `Model` also works in the [client](src/view.zig): it draws a notice and
 | Links, wide characters, accents, emoji, top and bottom margin, tab stops, modes, mouse, keyboard protocols, cursor shape, saved cursor | Part of the comparison. |
 | Entering or leaving the alternate screen with mode 1049 | Repeated. What changed on the primary screen is painted too. |
 | A line that enters the scrollback, `CSI 2 J` on the primary screen | Refused. Several terminals save the screen on `CSI 2 J`. |
-| Questions about the cursor, a mode or the keyboard; DCS, APC, unknown sequences, resets, saved modes, shell prompt marks | Refused. |
-| An image on the screen | Refused until the program clears the screen. |
+| Questions about the cursor, a mode or the keyboard; DCS, APC, unknown sequences, resets, saved modes, shell prompt marks, a cursor saved while a line is about to wrap | Refused. |
+| An image on the screen, a character repeated beyond a full screen, a prompt mark (`OSC 133;A`) within a line | Refused until the program clears the screen, or until the primary screen has scrolled by twice its height. Terminals place these differently. |
 | A line on the primary screen begins or ceases to wrap | Refused. It would break in two when the window grows. |
 | The output stops within a frame, a sequence, a link, line drawing, insert or origin mode or side margins | Refused. Ask again after more output. |
-| A resize | The alternate screen is painted from nothing. The primary screen is refused until it is cleared. |
+| A resize | The alternate screen is painted from nothing. The primary screen is refused like after an image. |
 
 A refusal says from which position asking again makes sense.
 Until then exact bytes flow.
@@ -311,7 +311,9 @@ Update that list with every change to [routing](src/route.zig).
   The notice stands above the cursor, or below it in the first row, and moves only relative to it, because nobody knows where on the screen the session began.
   An unfinished sequence is cancelled for the notice and begun again after it.
   The model costs about 330 KB of program, 1.1 MB of memory and 10 to 40 ms of CPU per MB of output.
-  There is no notice while a program uses scroll margins, line drawing or similar, within an unfinished character, or in more than 64 KiB of an image.
+  There is no notice while a program uses scroll margins, line drawing or similar, within an unfinished character, in a sixel image, or in more than 64 KiB of another.
+  The model may spend 1 ms per KiB of output, many times what it needs, and 250 ms in advance.
+  Beyond that the client goes on without it, so that keys and output never wait: no notice then, and no cleanup after quitting.
   A notice that wraps because the window became narrower leaves one line of the screen twice, and wrapped lines under it are no longer one line.
   If ssh had to ask for a password, the screen is painted again; on the primary screen the old text moves into the scrollback.
 - **Patience:** the notice counts, the client keeps trying.

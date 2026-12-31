@@ -194,7 +194,7 @@ const Case = struct {
         if (self.torn()) return;
         try self.equal(&self.reference.terminal, &a.terminal, self.view, what);
         // The library also has to know what the user sees.
-        if (!self.pair.stale and self.pair.shown.damage == null and !self.reflowed) {
+        if (!self.pair.stale and !self.pair.shown.damaged and !self.reflowed) {
             var view = self.view;
             view.titles = false;
             view.hold = false; // every patch begins and ends a hold itself
@@ -299,7 +299,7 @@ const Case = struct {
         self.answer(self.pair.shown.out.items, got.position, got.refused != null or got.position == before);
         if (got.refused) |reason| {
             self.tally.refused[@backingInt(reason)] += 1;
-            self.renewed = self.renewed or reason == .failed;
+            self.renewed = self.renewed or self.pair.stale;
         } else {
             self.tally.patches += 1;
             self.patched = true;
@@ -424,7 +424,13 @@ const Case = struct {
     }
 };
 
-fn case(gpa: mem.Allocator, seed: u64, stream: []const u8, cols: u16, rows: u16, wild: bool, tally: *Tally) !void {
+fn case(gpa: mem.Allocator, seed: u64, stream: []u8, cols: u16, rows: u16, wild: bool, tally: *Tally) !void {
+    // Here the library does not follow Ghostty: no repetition beyond the screen.
+    var next: usize = 0;
+    while (mem.findPos(u8, stream, next, "\x1b[")) |i| : (next = i + 2) {
+        const digits = stream[i + 2 ..][0 .. mem.findNone(u8, stream[i + 2 ..], "0123456789") orelse break];
+        if (stream[i + 2 + digits.len] == 'b' and (std.fmt.parseInt(u32, digits, 10) catch 0) > @as(u32, cols) * rows) @memset(digits, '0');
+    }
     var prng: std.Random.DefaultPrng = .init(seed);
     const pair = try open(gpa, cols, rows);
     defer close(gpa, pair);

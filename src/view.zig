@@ -8,20 +8,35 @@ const mem = std.mem;
 
 const patience_ms = 2000;
 var model: Model = undefined;
+var started = false;
 var ready = false;
+// Little output can be a lot of work, and keys matter more than a notice. So
+// the model gets 1 ms per KiB, many times what it needs, and some in advance.
+var spare: i64 = 250;
 var buffer: [96]u8 = undefined;
 var said: []const u8 = ""; // the notice on the screen
 /// Since when the server owes us an answer.
 pub var since: ?i64 = null;
 
 pub fn start() void {
-    if (ready) return;
+    if (started) return;
+    started = true; // once: a later one would not know the screen
     model.start(std.heap.page_allocator, client.peer.size.cols, client.peer.size.rows) catch return;
     ready = true;
     client.peer.tap = feed;
 }
 fn feed(bytes: []const u8) void {
-    model.feed(bytes);
+    var pieces = mem.window(u8, bytes, 1024, 1024);
+    while (pieces.next()) |piece| {
+        const before = os.millis();
+        model.feed(piece);
+        spare = @min(spare + 1 + before - os.millis(), 250);
+        if (spare < 0) return drop();
+    }
+}
+fn drop() void {
+    ready = false;
+    client.peer.tap = null;
 }
 
 /// Call before every wait, and before output is written.
@@ -29,8 +44,7 @@ pub fn tick(timeout: *i32) void {
     client.measure();
     const size = client.peer.size;
     if (ready and (size.cols != model.terminal.cols or size.rows != model.terminal.rows)) {
-        ready = if (model.resize(size.cols, size.rows)) true else |_| false;
-        if (!ready) client.peer.tap = null;
+        model.resize(size.cols, size.rows) catch drop();
         hide(); // the terminal may have wrapped it
     }
     const late = os.millis() - (since orelse return hide());
