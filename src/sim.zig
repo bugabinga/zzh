@@ -933,7 +933,8 @@ fn misfortune() void {
         if (recorded) |d| if (dice(@as(u8, 4)) == 0) add(&datagrams, Datagram{ .at = now + 2 * net.delay + 5, .to = d.to, .from = d.from, .data = d.data });
         if (!habits.unlucky or dice(@as(u8, 3)) != 0) continue;
         faults += 1;
-        const live = unix.udp.live() and owner.udp.live() and net.udp;
+        // Datagrams of an earlier connection say nothing while a new one logs in.
+        const live = logins.items.len != 0 and unix.udp.recent(logins.items[logins.items.len - 1]) and owner.udp.live() and net.udp;
         const long = if (dice(@as(u8, 30)) == 0) 60_000 + @as(i64, dice(@as(u32, 3_600_000))) else 500 + @as(i64, dice(@as(u16, 20_000)));
         const kind = dice(@as(u8, 6));
         note("misfortune {d}, {d} ms", .{ kind, long });
