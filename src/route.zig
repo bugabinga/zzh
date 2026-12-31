@@ -26,6 +26,7 @@ pub const Route = struct {
     command: []const u8,
     options: [max_options]Arg,
     count: usize,
+    verbose: bool = false, // ssh may tell which address it reached
 
     // OpenSSH uses the first value per setting: transport requirements precede
     // user options. A silent retry must not prompt or trust a new host key.
@@ -36,6 +37,7 @@ pub const Route = struct {
         // Windows OpenSSH rejects multiplexing options.
         if (!windows) emit(out, &n, &.{ "-oControlPath=none", "-oControlMaster=no" });
         emit(out, &n, &.{ "-oServerAliveInterval=3", "-oServerAliveCountMax=3" });
+        if (self.verbose) emit(out, &n, &.{"-oLogLevel=VERBOSE"});
         if (silent) emit(out, &n, &.{
             "-oBatchMode=yes", "-oConnectTimeout=5", "-oStrictHostKeyChecking=yes",
         });
@@ -116,6 +118,7 @@ pub const Config = struct {
     tty: bool = false,
     escapes: bool = false,
     forwards: bool = false, // they live and die with ssh
+    chatty: bool = false, // the usual log level: nobody asked for more or less
 
     // Null: something only stock ssh should handle.
     pub fn parse(text: []const u8) ?Config {
@@ -126,6 +129,7 @@ pub const Config = struct {
             const key, const value = mem.cutScalar(u8, line, ' ') orelse return null;
             if (mem.eql(u8, key, "requesttty")) config.tty = among(value, &.{ "auto", "true", "force", "yes" });
             if (among(key, &.{ "localforward", "dynamicforward" })) config.forwards = true;
+            if (mem.eql(u8, key, "loglevel")) config.chatty = mem.eql(u8, value, "INFO");
             if (mem.eql(u8, key, "escapechar")) {
                 config.escapes = mem.eql(u8, value, "~");
                 if (!config.escapes and !mem.eql(u8, value, "none")) return null;
@@ -208,6 +212,13 @@ test "transport pins its requirements before user options" {
         try seq(&rest, tail);
         try testing.expect(rest.len == 0);
     }
+    var asked = r;
+    asked.verbose = true;
+    const k = asked.transport(&out, "ssh", "bootstrap", false);
+    var said: []const ?Arg = out[0..k];
+    try head(&said, false);
+    try seq(&said, &.{"-oLogLevel=VERBOSE"});
+    try seq(&said, tail);
     // OpenSSH takes the first -o value.
     const pinned = parse(&.{ "-oStrictHostKeyChecking=no", "host" }, &storage).?;
     const m = pinned.transport(&out, "ssh", "bootstrap", true);
@@ -243,6 +254,7 @@ test "config opts in only on an effective tty and owned escapes" {
         \\controlmaster false
         \\port 22
         \\tunnel false
+        \\loglevel QUIET
         \\updatehostkeys true
         \\channeltimeout none
         \\user git
@@ -258,6 +270,7 @@ test "config opts in only on an effective tty and owned escapes" {
         try testing.expect(Config.parse(try std.fmt.bufPrint(&buf, "requesttty {s}\n", .{value})).?.tty);
     }
     try testing.expectEqual(Config{ .escapes = true, .forwards = true }, Config.parse(accepted ++ "requesttty no\n"));
+    try testing.expect(Config.parse(accepted ++ "loglevel INFO\n").?.chatty);
     try testing.expectEqual(Config{}, Config.parse(""));
     inline for (.{
         "requesttty", // no value

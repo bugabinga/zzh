@@ -17,7 +17,7 @@ var suspected: ?u64 = null;
 var buffers: wire.Wire(.client).Buffers = undefined;
 pub var peer: wire.Wire(.client) = .{ .buffers = &buffers };
 var command: [65536]u8 = undefined;
-var route: routing.Route = undefined;
+pub var route: routing.Route = undefined;
 var datagrams = false; // may this session try the fast path?
 var lost_at: ?i64 = null; // when it fell silent
 
@@ -32,6 +32,8 @@ pub fn run(args: []routing.Arg) u8 {
     const config = os.config(args, route.host) orelse return aside(args);
     if (!config.tty) return os.stock(args);
     peer.escapes = config.escapes;
+    // On Windows ssh writes to the console itself, where nothing can be left out.
+    route.verbose = config.chatty and @import("builtin").os.tag != .windows;
     datagrams = !config.forwards and !std.mem.eql(u8, os.getenv("ZZH_UDP") orelse "", "no");
     peer.setSize(.{ .rows = 24, .cols = 80, .x = 0, .y = 0 });
     var id: [16]u8 = undefined;
@@ -194,7 +196,7 @@ fn connected(prompted: bool) Event {
         const now = os.millis();
         if (peer.noted != null and datagrams) {
             var key: [32]u8 = undefined;
-            if (os.random(&key)) os.udp.noted(&peer, key, now) catch {};
+            if (os.random(&key)) os.udp.noted(&peer, key, os.reached(), now) catch {};
         }
         os.udp.knock(&peer, now);
         // Idle datagrams are answered every 5 s.
@@ -248,7 +250,10 @@ fn session(id: *const [16]u8) ?u8 {
                 os.hangup();
                 attached = false;
                 if (back()) continue;
-                if (reply == .refused and !resuming and !os.stopped()) return null;
+                if (reply == .refused and !resuming and !os.stopped()) {
+                    os.report("plain ssh, because the server cannot run the helper. No reconnect.", .terminal);
+                    return null;
+                }
                 helper = null; // whatever failed, let the next attempt check everything
                 if (reply == .gone) asking = false;
                 if (reply == .gone or !silent) break;

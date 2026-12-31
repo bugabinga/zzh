@@ -166,6 +166,7 @@ pub fn connect(route: *const routing.Route, script: routing.Arg, silent: bool) b
     io.close(&errors);
     var log: [2]i32 = .{ -1, -1 };
     if (io.ok(sys.pipe(&log))) for (log) |fd| io.nonblock(fd) catch {};
+    address_len = 0;
     ssh = io.fork() catch -1;
     if (ssh == 0) {
         for (0..2) |fd| redirect(pair[1], @intCast(fd));
@@ -186,16 +187,43 @@ pub fn connect(route: *const routing.Route, script: routing.Arg, silent: bool) b
     return ssh > 0;
 }
 
-// Pass on what ssh says, unless a program owns the screen.
+// Pass on what ssh says, unless a program owns the screen. We asked for more
+// than usual: keep the address for ourselves and drop the rest of that.
 fn relay() void {
-    if (raw_mode and isatty(2)) return;
     var buf: [4096]u8 = undefined;
     while (true) {
         const got = io.check(sys.read(errors, &buf, buf.len)) catch |err|
             if (err == error.Interrupted) continue else return;
         if (got == 0) return io.close(&errors);
-        if (!send(2, buf[0..got])) return;
+        if (!pass(buf[0..got])) return;
     }
+}
+fn pass(text: []const u8) bool {
+    const hidden = raw_mode and isatty(2);
+    var rest = text;
+    while (rest.len != 0) {
+        const line = rest[0..if (mem.findScalar(u8, rest, '\n')) |i| i + 1 else rest.len];
+        rest = rest[line.len..];
+        if (client.route.verbose) {
+            if (mem.startsWith(u8, line, "Authenticated to ")) {
+                const from = (mem.find(u8, line, " ([") orelse continue) + 3;
+                const to = mem.findScalarPos(u8, line, from, ']') orelse continue;
+                address_len = @min(to - from, address.len);
+                @memcpy(address[0..address_len], line[from..][0..address_len]);
+                continue;
+            }
+            if (mem.startsWith(u8, line, "Transferred: sent ") or mem.startsWith(u8, line, "Bytes per second: sent ")) continue;
+        }
+        if (!hidden and !send(2, line)) return false;
+    }
+    return true;
+}
+var address: [64]u8 = undefined;
+var address_len: usize = 0;
+// The address at which ssh found the server. Empty behind a proxy.
+pub fn reached() []const u8 {
+    relay();
+    return address[0..address_len];
 }
 
 pub fn hangup() void {
@@ -289,7 +317,7 @@ pub fn diagnostics(buf: []u8) []const u8 {
         if (got == 0) break;
         used += got;
     }
-    if (!isatty(2)) _ = send(2, buf[0..used]);
+    _ = pass(buf[0..used]);
     return buf[0..used];
 }
 pub fn exitStatus() u8 {

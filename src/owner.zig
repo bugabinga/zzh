@@ -142,7 +142,7 @@ fn run(listener: i32, pty: i32, pid: i32) !void {
         const end = if (child != null) master else -1;
         const event = io.pump(&peer, &udp, link, end, end, listener, 500);
         const now = io.millis();
-        udp.noted(&peer, undefined, now) catch {};
+        udp.noted(&peer, undefined, "", now) catch {};
         if (udp.live()) {
             // The attendant keeps ssh open, but it carries nothing more.
             if (!peer.beside) for ([_]*i32{ &link.rx, &link.tx }) |fd| io.close(fd);

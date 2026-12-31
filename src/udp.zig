@@ -139,7 +139,7 @@ pub fn Udp(comptime role: wire.Role) type {
         }
 
         // The client answers an offer, the owner that answer.
-        pub fn noted(self: *Self, w: *Peer, key: [fast.key_length]u8, now: i64) !void {
+        pub fn noted(self: *Self, w: *Peer, key: [fast.key_length]u8, reached: []const u8, now: i64) !void {
             const note = w.noted orelse return;
             w.noted = null;
             const number = mem.readInt(u16, note[1..3], .big);
@@ -151,6 +151,12 @@ pub fn Udp(comptime role: wire.Role) type {
                 return;
             }
             self.to = .{ .v6 = note[0] == 6, .ip = note[3..19].*, .port = number };
+            // Behind address translation the server knows only its inner address.
+            if (Address.parse(reached)) |real| {
+                if (real.v6 == self.to.v6) self.to.ip = real.ip;
+            } else |_| {}
+            // Never a whole network, whatever the server says.
+            if (self.to.ip[0] >= @as(u8, if (self.to.v6) 0xff else 224)) return error.Failed;
             self.close();
             self.fd = try net.open(self.to.v6);
             self.state = .{ .key = key, .random = mem.readInt(u64, key[0..8], .little) *% 0x9e3779b97f4a7c15 };

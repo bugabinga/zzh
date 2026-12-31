@@ -444,6 +444,9 @@ pub fn diagnostics(buf: []u8) []const u8 {
     if (!isConsole(err)) _ = send(err, buf[0..n]);
     return buf[0..n];
 }
+pub fn reached() []const u8 {
+    return "";
+}
 pub fn exitStatus() u8 {
     var status: DWORD = 255;
     rx.end();

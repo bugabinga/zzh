@@ -362,6 +362,20 @@ def main():
                 "a program's end is prompt before, during and after the change",
                 flush=True,
             )
+            # A cloud server knows only an inner address nobody can reach.
+            outer = run.read_text()
+            run.write_text(outer.replace("1 10.9.0.2 2222", "1 172.31.0.5 2222"))
+            with login() as app:
+                ready(app)
+                app.cut()
+                app.send(b"echo clo''ud\r")
+                app.read(b"cloud", timeout=1)
+                app.send(b"exit\r")
+                app.finish()
+                said = app.app.stderr.read()
+                assert b"Authenticated" not in said and b"Transferred" not in said, said
+            run.write_text(outer)
+            print("server behind address translation: datagrams find it", flush=True)
             net.seen.clear()
             net.firewall = True
             with login() as app:

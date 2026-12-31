@@ -188,8 +188,12 @@ pub fn Fast(comptime role: wire.Role) type {
                 }
             }
             if (len != 0) {
-                self.unreported += 1;
-                self.ack_at = self.ack_at orelse now + 15;
+                // Delivered and an old number: a replay, which buys no answer. With a
+                // new number the other side still waits for our receipt.
+                if (newest or offset + len > w.delivered) {
+                    self.unreported += 1;
+                    self.ack_at = self.ack_at orelse now + 15;
+                }
                 // Repeats, and anything after a gap, only cost an answer.
                 if (offset <= w.delivered and w.ready.len == 0) {
                     const piece = plain[head..][0..len];
@@ -909,7 +913,13 @@ test "forged, foreign and replayed datagrams change nothing" {
     try std.testing.expect(n.fb.received(n.b, packet, n.now).?.newest);
     try std.testing.expectEqualStrings("secret", n.b.sinkBuf());
     n.b.consumed(6);
-    // A replay must not move the session to the attacker's address.
+    // A replay must not move the session to the attacker's address, nor buy an
+    // answer.
+    while (n.fb.transmit(n.b, n.now, &wait) != null) {}
+    const answers = n.fb.sent;
     try std.testing.expect(!n.fb.received(n.b, packet, n.now).?.newest);
     try std.testing.expectEqualStrings("", n.b.sinkBuf());
+    for (0..5) |_| try std.testing.expect(n.fb.received(n.b, packet, n.now) != null);
+    try std.testing.expectEqual(null, n.fb.transmit(n.b, n.now + 16, &wait));
+    try std.testing.expectEqual(answers, n.fb.sent);
 }

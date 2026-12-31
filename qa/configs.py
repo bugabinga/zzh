@@ -268,6 +268,10 @@ def verdict(d, tty, lines, args):
         return "took over a login that ssh rejects"
     if why := reason(args, wanted):
         return f"took over despite {why}"
+    # From the usual log level zzh goes one up, to learn the server's address. It
+    # hides what that adds. Whoever chose a level keeps it.
+    if ("loglevel", "INFO") in wanted:
+        got = [("loglevel", "INFO") if p == ("loglevel", "VERBOSE") else p for p in got]
     keep = [[p for p in side if p[0] not in PINNED] for side in (wanted, got)]
     if keep[0] != keep[1]:
         return f"changed {set(keep[0]) ^ set(keep[1])}"
