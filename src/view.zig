@@ -15,7 +15,7 @@ var said: []const u8 = ""; // the notice on the screen
 pub var since: ?i64 = null;
 
 pub fn start() void {
-    if (ready) return;
+    if (ready or @hasDecl(@import("root"), "fake_sys")) return; // the simulator compares bytes
     model.start(std.heap.page_allocator, client.peer.size.cols, client.peer.size.rows) catch return;
     ready = true;
     client.peer.tap = feed;

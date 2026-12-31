@@ -53,6 +53,7 @@ fn simulation(b: *std.Build, test_step: *std.Build.Step) void {
     const step = b.step("sim", "Run both ends over an invented network and clock");
     if (b.graph.host.result.os.tag != .linux) return;
     const root = b.createModule(.{ .root_source_file = b.path("src/sim.zig"), .target = b.graph.host, .optimize = .ReleaseSafe });
+    if (terminal(b, b.graph.host, .ReleaseSafe, true)) |vt| root.addImport("ghostty-vt", vt);
     // Never uploaded here, only told apart.
     const files = b.addWriteFiles();
     for (0..targets.len) |i| root.addAnonymousImport(b.fmt("owner{d}.gz", .{i}), .{ .root_source_file = files.add(b.fmt("{d}", .{i}), b.fmt("{d}", .{i})) });
