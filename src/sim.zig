@@ -161,6 +161,7 @@ fn revents(p: *const Proc, fd: i32, events: i16) i16 {
 }
 fn runnable(p: *const Proc) bool {
     if (p.dead or now < p.asleep) return false;
+    if (p.name == .program and ending and met()) return true;
     if (p.interrupted or p.doomed or now >= p.deadline) return true;
     for (p.wants) |fd| if (revents(p, fd.fd, fd.events) != 0) return true;
     return false;
@@ -788,12 +789,9 @@ fn program() void {
     }
     take(&heard, if (dice(@as(u8, 2)) == 0) 5 else 40_000, unread);
     // The end comes while a returned user's screen is restored, or under a notice.
-    const patience = now + 60_000;
-    while (now < patience and switch (habits.aim) {
-        .restore => habits.returns and !owner.mate.skip.restoring,
-        .notice => !noticed,
-        else => false,
-    }) take(&heard, 1, unread);
+    ending = true;
+    take(&heard, 60_000, unread);
+    ending = false;
     // The user quits meanwhile, unless the key went to us: then we end after all.
     if (habits.quits) take(&heard, 60_000, unread);
     exited = .{ .at = now, .code = dice(@as(u8, 100)) };
@@ -813,11 +811,19 @@ fn scribble(out: []u8) usize {
     };
     return w.end;
 }
+var ending = false; // the program waits for its moment to end
+fn met() bool {
+    return switch (habits.aim) {
+        .restore => !habits.returns or owner.mate.skip.restoring,
+        .notice => noticed,
+        else => true,
+    };
+}
 // Reads fd 0 into `list` for `ms`, but no more than a terminal holds unread.
 // Without a list it only takes: what a terminal gets is judged as it is written.
 fn take(list: ?*std.ArrayList(u8), ms: i64, most: usize) void {
     const until = now +| ms;
-    while (now < until) {
+    while (now < until and !(me.name == .program and ending and met())) {
         const room = if (list) |l| l.items.len < most else true;
         var fd = [_]linux.pollfd{.{ .fd = me.stdio[0], .events = if (room) IN else 0, .revents = 0 }};
         wait(&fd, until);
