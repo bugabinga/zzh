@@ -5,6 +5,7 @@ const routing = @import("route.zig");
 const bundle = @import("bundle.zig");
 const view = @import("view.zig");
 const wire = @import("wire.zig");
+const pack = @import("pack.zig");
 pub const os = if (@import("builtin").os.tag == .windows) @import("win32.zig") else @import("unix.zig");
 const Event = @import("io.zig").Event;
 pub const main = os.main;
@@ -126,8 +127,10 @@ fn handshake(resuming: bool, silent: bool, offer: bool, helper: *?*const bundle.
             helper.* = image;
             ours = true;
         }
-        if (!ours) if (bundle.requested(last)) |data| {
-            if (!os.write(data)) return .failed;
+        if (!ours) if (bundle.requested(last)) |image| {
+            const data = pack.whole(image.name);
+            var size: [16]u8 = undefined;
+            if (!os.write(std.fmt.bufPrint(&size, "{d:6}", .{data.len}) catch unreachable) or !os.write(data)) return .failed;
             ours = true;
         };
         if (offer and ours and found > 0 and !returning and std.mem.eql(u8, last, "ZZH1:pick\n")) {
@@ -196,9 +199,15 @@ fn connected() Event {
     const deadline = quiet + sync_ms;
     while (!os.stopped()) {
         const before = os.millis();
-        var wait: i32 = 500;
+        var wait: i32 = if (peer.lack != null) 0 else 500;
         view.tick(&wait);
+        const shown = peer.delivered;
         const event = os.pump(true, wait);
+        // The server lacks its companion. Everything else comes first.
+        if (peer.lack) |want| if (peer.delivered == shown) if (pack.piece(want)) |piece| {
+            peer.lack = null;
+            peer.piece = piece;
+        };
         const now = os.millis();
         if (now - before > 2000) {
             // The computer slept. Its silence says nothing about the line: ask first.

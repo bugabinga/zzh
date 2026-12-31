@@ -617,6 +617,18 @@ def return_to_abandoned(d):
     print("abandoned sessions: offered, adopted, declined, never stolen", flush=True)
 
 
+def screens(d):
+    import pictures
+
+    def login():
+        return Session(d, None, argv=[BIN, "-F", d / "cfg", "lab"])
+
+    with login():
+        spare = pictures.copy(d)
+    pictures.back(d, login, spare)
+    pictures.faults(d, lambda cmd: Session(d, cmd))
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--recovery"]:
         with lab() as directory:
@@ -630,3 +642,6 @@ if __name__ == "__main__":
 
     with lab() as directory:
         notice.live(directory)
+    if not os.getenv("ZZH_OWNER_QEMU") and sys.platform == "linux":
+        with lab() as directory:
+            screens(directory)

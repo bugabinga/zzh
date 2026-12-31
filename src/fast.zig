@@ -6,6 +6,7 @@ const std = @import("std");
 const mem = std.mem;
 const wire = @import("wire.zig");
 const codec = @import("block");
+const skipping = @import("skip.zig");
 const Aead = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
 
 pub const key_length = Aead.key_length;
@@ -345,6 +346,10 @@ pub fn Fast(comptime role: wire.Role) type {
             return self.build(w, now, .{ .ask = !owner }, false);
         }
 
+        pub fn inquire(self: *Self, w: *Peer, now: i64) []const u8 {
+            return self.build(w, now, .{ .ask = true }, false);
+        }
+
         fn build(self: *Self, w: *Peer, now: i64, given: Flags, big: bool) []const u8 {
             var flags = given;
             flags.live = self.live;
@@ -433,7 +438,7 @@ pub fn Fast(comptime role: wire.Role) type {
 
 // Both ends over a simulated network. Every byte must arrive once, in order,
 // whatever the network does.
-const Net = struct {
+pub const Net = struct {
     // Each direction of an ssh connection. A frozen one still takes bytes.
     const Pipe = struct {
         const room = 200_000;
@@ -464,6 +469,8 @@ const Net = struct {
     brought: usize = 0, // by ssh, beside datagrams
     log: std.ArrayList(struct { from: u8, at: i64, len: usize }) = .empty,
     got: [2]std.ArrayList(u8) = .{ .empty, .empty },
+    skip: ?*skipping.Skip = null,
+    toy: skipping.Toy = undefined,
 
     const gpa = std.testing.allocator;
     fn init(seed: u64) !*Net {
@@ -478,7 +485,7 @@ const Net = struct {
         const typed = a.buffers.log.len - 40;
         const shown = 3 * b.buffers.log.len - 100;
         inline for (.{ &a.base, &a.next, &a.transmitted_end, &b.delivered }) |x| x.* = typed;
-        inline for (.{ &b.base, &b.next, &b.transmitted_end, &a.delivered }) |x| x.* = shown;
+        inline for (.{ &b.base, &b.next, &b.read, &b.transmitted_end, &a.delivered }) |x| x.* = shown;
         n.fa.start(a, n.now);
         return n;
     }
@@ -567,6 +574,10 @@ const Net = struct {
             if (spin > most) return error.Spinning;
             try n.log.append(gpa, .{ .from = 'c', .at = n.now, .len = data.len });
             n.put(1, data);
+        }
+        if (n.skip) |s| {
+            s.turn(n.b, n.now, &wait);
+            try n.toy.turn(s, n.b, n.now);
         }
         while (n.fb.transmit(n.b, n.now, &wait)) |data| {
             spin += 1;
@@ -673,6 +684,90 @@ test "output is whole whichever way it comes, and whatever happens to ssh" {
         try std.testing.expectEqual(7, n.a.completion());
     }
     try std.testing.expect(both > 10);
+}
+
+// A program that outruns the line, with a companion. Whatever the network, ssh
+// and the companion do, the user sees every byte that was not skipped, once.
+fn outrun(seed: u64, fate: enum { none, death, storm }, times: []i64) !void {
+    errdefer std.debug.print("seed {d}, {t}\n", .{ seed, fate });
+    const n = try Net.initSsh(seed);
+    defer n.deinit();
+    inline for (.{ &n.b.base, &n.b.next, &n.b.read, &n.b.transmitted_end, &n.a.delivered }) |x| x.* = 0;
+    n.a.reconnect();
+    n.b.reconnect();
+    var skip: skipping.Skip = .{ .buffer = try Net.gpa.create([1 << 20]u8) };
+    defer Net.gpa.destroy(skip.buffer);
+    const r = n.random.random();
+    skip.resize(n.b, n.a.size);
+    n.toy = .{ .random = r, .willing = fate == .none };
+    n.skip = &skip;
+    n.speed = 125;
+    n.holds = 100_000;
+    if (fate == .storm) {
+        n.loss = @intCast(seed % 4 * 10);
+        n.jitter = @intCast(seed % 3 * 15);
+        n.speed = ([_]usize{ 60, 125, 600, 3000 })[r.uintLessThan(usize, 4)];
+    }
+    const death = if (fate == .death) 700 + r.uintLessThan(u32, 1500) else 1 << 30;
+    const cut = if (fate == .storm) 700 + r.uintLessThan(u32, 1500) else 1 << 30;
+    var user: skipping.Reader = .{};
+    const made_at = try Net.gpa.alloc(u64, 6000);
+    defer Net.gpa.free(made_at);
+    var made: u64 = 0;
+    const begin = n.now;
+    var next: usize = 0;
+    while (true) {
+        const now: usize = @intCast(n.now - begin);
+        if (now == 5) try std.testing.expect(skip.start(n.b, n.now));
+        if (now == 300) n.fa.start(n.a, n.now);
+        if (now == death) if (seed % 2 == 0) {
+            n.toy.dead = true;
+        } else {
+            n.toy.silent = true;
+        };
+        if (now == cut) switch (seed % 3) {
+            0 => n.frozen = true,
+            1 => n.a.leave(),
+            else => if (n.b.beside) n.b.leave(),
+        };
+        if (now < made_at.len) {
+            var left: usize = 1000;
+            while (left != 0) {
+                const buf = n.b.sourceBuf();
+                const size = @min(buf.len, left);
+                if (size == 0) break;
+                for (buf[0..size], made..) |*byte, i| byte.* = skipping.Toy.byte(i);
+                n.b.sourced(size);
+                made += size;
+                left -= size;
+            }
+            made_at[now] = made;
+        } else {
+            n.loss = 0;
+            if (n.b.base == n.b.read) break;
+        }
+        try n.step();
+        try user.read(n.got[0].items);
+        n.got[0].clearRetainingCapacity();
+        // When was that made which the user sees now?
+        while (next < @min(now, made_at.len) and made_at[next] <= user.at) next += 1;
+        if (now >= 1000 and now < 1000 + times.len) times[now - 1000] = @intCast(now - next);
+        if (now > 400_000) return error.Stalled;
+    }
+    try std.testing.expectEqual(made, user.at);
+    if (fate == .none) try std.testing.expect(user.skipped > made / 2);
+    std.mem.sort(i64, times, {}, std.sort.asc(i64));
+}
+
+test "a program that outruns the line: outdated output is skipped, nothing else is lost" {
+    var times: [4000]i64 = undefined;
+    for (0..4) |seed| {
+        try outrun(seed, .none, &times);
+        // The way there takes 20 ms. Without skipping it is seconds.
+        try std.testing.expect(times[2000] < 100 and times[3960] < 200);
+    }
+    for (0..12) |seed| try outrun(seed, .death, &times);
+    for (0..24) |seed| try outrun(seed, .storm, &times);
 }
 
 test "much output stays with ssh, also on a slow line, until ssh freezes" {

@@ -32,6 +32,18 @@ FAULTS = [
     ("half record", " or self.pending.len != 0);", ");"),
     ("untold jump", "self.frame(.skip, 8);", ""),
     ("jump beyond", "or place > self.delivered", ""),
+    ("patch told as output", "self.told = w.next;", ""),
+    ("skipped twice", "self.place = position;", ""),
+    ("rest behind a long patch", "if (to < from) i else rest - 1 - i", "i"),
+    (
+        "patch for a newcomer",
+        'if (self.restoring and question == .patch) "" else ',
+        "",
+    ),
+    ("companion behind", "end -% (self.held orelse end)", "0"),
+    ("size too early", "change.at = change.at + patch.len - count;", "_ = change;"),
+    ("silence", "if (now >= end) return self.stop(w);", ""),
+    ("companion died", "w.read = w.next else w.next = w.read;", "w.read = w.next;"),
     ("bad direction", "if (owner or data.len != 1)", "if (data.len != 1)"),
 ]
 
@@ -41,7 +53,9 @@ def prepare(count, directory, sources):
         raise ValueError("Update mutation count in build.zig")
     files = {path.name: path.read_text() for path in map(Path, sources)}
     for i, (name, old, new) in enumerate(FAULTS):
-        hits = sum(files[src].count(old) for src in ("wire.zig", "block.zig"))
+        hits = sum(
+            files[src].count(old) for src in ("wire.zig", "block.zig", "skip.zig")
+        )
         if hits != 1:
             raise ValueError(f"{name}: expected one mutation site, found {hits}")
         out = Path(directory) / str(i)

@@ -374,7 +374,7 @@ pub fn geometry() ?wire.Window {
     return if (size.rows != 0 and size.cols != 0) size else null;
 }
 pub fn pump(active: bool, timeout: i32) io.Event {
-    return io.pump(peer, &udp, .{ .rx = channel, .tx = channel }, if (active) 0 else -1, if (active) 1 else -1, -1, timeout);
+    return io.pump(peer, &udp, .{ .rx = channel, .tx = channel }, if (active) 0 else -1, if (active) 1 else -1, -1, timeout, null);
 }
 
 pub fn finish(drain: bool) void {

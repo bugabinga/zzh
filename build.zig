@@ -1,6 +1,6 @@
 const std = @import("std");
 const targets = @import("src/bundle.zig").targets;
-const Bundle = [targets.len]std.Build.LazyPath;
+const Images = [targets.len]std.Build.LazyPath;
 const python = &.{ "python3", "-ESB" };
 
 // The codec is the only hot loop; everything else is built for size.
@@ -11,13 +11,16 @@ fn codec(b: *std.Build, m: *std.Build.Module, source: std.Build.LazyPath) *std.B
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{ .default_target = .{ .cpu_model = .baseline } });
-    var images: Bundle = undefined;
-    for (targets, &images) |entry, *image| {
+    const mates = companions(b);
+    const names = pack(b, "names", &mates);
+    var helpers: Images = undefined;
+    for (targets, &helpers, 0..) |entry, *image, i| {
         const os, const arch, _ = entry;
-        const gzip = b.addSystemCommand(&.{ "gzip", "-nc9" });
-        gzip.addFileArg2(finished(b, program(b, "owner", remote(b, os, arch))), .{});
-        image.* = gzip.captureStdOut(.{});
+        const owner = program(b, "owner", remote(b, os, arch));
+        owner.root_module.addAnonymousImport("companion.name", .{ .root_source_file = names.path(b, b.fmt("{d}", .{i})) });
+        image.* = finished(b, owner);
     }
+    const images = pack(b, "pack", &(helpers ++ mates));
     const name = if (target.result.os.tag == .windows) "zzh.exe" else "zzh";
     b.getInstallStep().dependOn(&b.addInstallBinFile(nativeClient(b, target, images), name).step);
     const fast = b.step("fast", "Routing, codec and deterministic replay without SSH");
@@ -43,7 +46,7 @@ pub fn build(b: *std.Build) void {
     fuzz.addArg("--fuzz");
     b.step("fuzz", "Run 16 replay schedules and 16,384 compressed record cases").dependOn(&fuzz.step);
     mutations(b, &baseline.step);
-    platforms(b, images);
+    platforms(b, images, helpers);
     screen(b);
     simulation(b, test_step);
 }
@@ -63,14 +66,44 @@ fn simulation(b: *std.Build, test_step: *std.Build.Step) void {
     test_step.dependOn(step);
 }
 
-// Ghostty is fetched and configured only for these steps, in a build of its own.
+// Runs the step below only when a companion may have changed.
+fn companions(b: *std.Build) Images {
+    const make = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "-Dghostty", "companions", "-p" });
+    make.setCwd(b.path("."));
+    const made = make.addOutputDirectoryArg2("made", .{});
+    for ([_][]const u8{ "build.zig", "build.zig.zon" }) |file| make.addFileInput(b.path(file));
+    for ([_][]const u8{ "bundle.zig", "openbsd.zig", "companion.zig", "screen.zig", "io.zig", "wire.zig", "udp.zig", "fast.zig", "block.zig", "ghostty-osc.patch", "ghostty-print.patch" }) |file| make.addFileInput(b.path(b.fmt("src/{s}", .{file})));
+    var result: Images = undefined;
+    for (targets, &result) |entry, *image| image.* = made.path(b, b.fmt("companions/{s}/companion", .{title(b, entry)}));
+    return result;
+}
+
+fn title(b: *std.Build, target: anytype) []const u8 {
+    return b.fmt("{s}-{s}", .{ @tagName(target[1]), @tagName(target[0]) });
+}
+
+fn pack(b: *std.Build, mode: []const u8, files: []const std.Build.LazyPath) std.Build.LazyPath {
+    const run = b.addSystemCommand(python);
+    run.addFileArg2(b.path("src/pack.py"), .{});
+    run.addArg(mode);
+    const result = run.addOutputDirectoryArg2(mode, .{});
+    if (files.len != targets.len) {
+        var titles: [targets.len][]const u8 = undefined;
+        for (targets, &titles) |entry, *text| text.* = title(b, entry);
+        run.addArg(std.mem.join(b.allocator, ",", &titles) catch @panic("OOM"));
+    }
+    for (files) |file| run.addFileArg2(file, .{});
+    return result;
+}
+
+// Ghostty is fetched and configured only in a build of its own.
 fn screen(b: *std.Build) void {
     const tests = b.step("screen", "Test skipping of outdated output (downloads Ghostty, records nvim, top and less)");
     const faults = b.step("screen-faults", "Check that the screen tests notice deliberate faults");
     const bench = b.step("screen-bench", "Measure skipping on simulated slow lines");
-    const companions = b.step("companions", "Build the screen companion for every remote into zig-out/companions");
+    const all = b.step("companions", "Build the screen companion for every remote into zig-out/companions");
     if (!(b.option(bool, "ghostty", "Used by the four steps about the screen") orelse false)) {
-        for ([_]*std.Build.Step{ tests, faults, bench, companions }) |step| {
+        for ([_]*std.Build.Step{ tests, faults, bench, all }) |step| {
             const again = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "-Dghostty", step.name });
             again.setCwd(b.path("."));
             again.has_side_effects = true;
@@ -118,9 +151,8 @@ fn screen(b: *std.Build) void {
 
     for (targets) |entry| {
         const os, const arch, _ = entry;
-        const place = b.fmt("companions/{s}-{s}", .{ @tagName(arch), @tagName(os) });
         const exe = companion(b, remote(b, os, arch)) orelse return;
-        companions.dependOn(&b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = .{ .custom = place } } }).step);
+        all.dependOn(&b.addInstallFile(finished(b, exe), b.fmt("companions/{s}/companion", .{title(b, entry)})).step);
     }
 }
 
@@ -214,11 +246,12 @@ fn finished(b: *std.Build, exe: *std.Build.Step.Compile) std.Build.LazyPath {
     return mark.addOutputFileArg2(exe.name, .{});
 }
 
-fn nativeClient(b: *std.Build, target: std.Build.ResolvedTarget, images: Bundle) std.Build.LazyPath {
+fn nativeClient(b: *std.Build, target: std.Build.ResolvedTarget, images: std.Build.LazyPath) std.Build.LazyPath {
     const exe = program(b, "client", target);
     // Null: Zig fetches Ghostty and starts over.
     if (terminal(b, target, .ReleaseSmall, true)) |vt| exe.root_module.addImport("ghostty-vt", vt);
-    for (images, 0..) |image, i| exe.root_module.addAnonymousImport(b.fmt("owner{d}.gz", .{i}), .{ .root_source_file = image });
+    exe.root_module.addAnonymousImport("programs", .{ .root_source_file = images.path(b, "stream") });
+    exe.root_module.addAnonymousImport("programs.index", .{ .root_source_file = images.path(b, "index") });
     return finished(b, exe);
 }
 
@@ -238,10 +271,10 @@ fn oracle(b: *std.Build, source: std.Build.LazyPath) *std.Build.Step.Compile {
 fn mutations(b: *std.Build, baseline: *std.Build.Step) void {
     const prepare = b.addSystemCommand(python);
     prepare.addFileArg2(b.path("qa/mutate.py"), .{});
-    const count = 17;
+    const count = 25;
     prepare.addArg(b.fmt("{d}", .{count}));
     const dir = prepare.addOutputDirectoryArg2("mutants", .{});
-    for ([_][]const u8{ "wire", "block", "protocol" }) |name| prepare.addFileArg2(b.path(b.fmt("src/{s}.zig", .{name})), .{});
+    for ([_][]const u8{ "wire", "block", "skip", "protocol" }) |name| prepare.addFileArg2(b.path(b.fmt("src/{s}.zig", .{name})), .{});
     prepare.step.dependOn(baseline);
     const check = b.addSystemCommand(python);
     check.addArg("qa/mutate.py");
@@ -250,10 +283,10 @@ fn mutations(b: *std.Build, baseline: *std.Build.Step) void {
     b.step("mutate", "Check the protocol oracle against deliberate faults").dependOn(&check.step);
 }
 
-fn platforms(b: *std.Build, images: Bundle) void {
+fn platforms(b: *std.Build, images: std.Build.LazyPath, helpers: Images) void {
     const run = b.addSystemCommand(python);
     run.addArg("qa/platforms.py");
-    run.addArg(b.fmt("{d}", .{images.len}));
+    run.addFileArg2(images.path(b, "index"), .{});
     const clients = b.step("clients", "Cross-link all clients into zig-out/platforms");
     for (targets, 0..) |entry, i| {
         const os, const arch, _ = entry;
@@ -261,7 +294,7 @@ fn platforms(b: *std.Build, images: Bundle) void {
         if (os == .freebsd) {
             const guest = installed(b, "freebsd");
             guest.addArg(@tagName(arch));
-            guest.addFileArg2(images[i], .{});
+            guest.addFileArg2(helpers[i], .{});
             guest.addFileArg2(exe, .{});
             b.step(if (arch == .aarch64) "freebsd-arm" else "freebsd", "Recover both SSH roles in a FreeBSD VM (≈600 MiB download)").dependOn(&guest.step);
         }
@@ -272,7 +305,7 @@ fn platforms(b: *std.Build, images: Bundle) void {
     b.step("platforms", "Compare client payloads and exercise Linux pairs under QEMU").dependOn(&run.step);
 }
 
-fn addPlatform(b: *std.Build, clients: *std.Build.Step, run: *std.Build.Step.Run, images: Bundle, target: std.Build.ResolvedTarget) std.Build.LazyPath {
+fn addPlatform(b: *std.Build, clients: *std.Build.Step, run: *std.Build.Step.Run, images: std.Build.LazyPath, target: std.Build.ResolvedTarget) std.Build.LazyPath {
     const os = target.result.os.tag;
     const name = b.fmt("{s}-{s}", .{ @tagName(target.result.cpu.arch), @tagName(os) });
     const exe = nativeClient(b, target, images);

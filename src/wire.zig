@@ -12,14 +12,13 @@ pub const patience_ms = 24 * 60 * 60 * 1000;
 // A client says something at least this often. Without a word for four times as
 // long the owner counts it as gone: a dead laptop sends no goodbye.
 pub const heartbeat_ms = 5000;
-// While connected the owner reads only this far ahead of what it sends. The rest
-// waits in the program: anything here would still be printed after Ctrl-C.
-const ahead = 1 << 16;
-// Beside datagrams, ssh takes output as soon as this much is unconfirmed.
-const much = 16384;
-const Kind = enum(u8) { sync = 1, bytes, ack, resize, exit, finished, stop, compressed, note, skip };
+const Kind = enum(u8) { sync = 1, bytes, ack, resize, exit, finished, stop, compressed, note, skip, want, piece };
 // Introduces the two ends of the fast path. Only between equal versions.
 pub const Note = [35]u8;
+// Asks for a program that the server lacks: its name, and from where on. Goes only
+// to the client that started the session, which is always as old as its owner.
+pub const Want = struct { name: u64, from: u32 };
+pub const piece_size = block; // delays a key by 0.13 s at 1 Mbit/s
 pub const Window = extern struct {
     rows: u16,
     cols: u16,
@@ -84,6 +83,17 @@ pub fn Wire(comptime role: Role) type {
         // against retyping a command whose last ACK disappeared with the connection.
         base: u64 = 0,
         next: u64 = 0,
+        // Owner: PTY output up to `read` waits behind the journal, in the same
+        // ring. While `holds`, src/skip.zig decides what becomes of it. It still
+        // needs the bytes from `held` on.
+        read: u64 = 0,
+        holds: bool = false,
+        held: ?u64 = null,
+        // While connected the owner reads only this far ahead of what it sends. The
+        // rest waits in the program: anything here would still be printed after Ctrl-C.
+        ahead: u64 = 1 << 16,
+        // Beside datagrams, ssh takes output as soon as this much is unconfirmed.
+        much: u64 = 16384,
         // A peer cannot have delivered an incomplete frame or offline type-ahead.
         // Keep the high-water mark across reconnects, including a lost receipt.
         transmitted_end: u64 = 0,
@@ -107,6 +117,8 @@ pub fn Wire(comptime role: Role) type {
         resize: bool = false,
         note: ?Note = null, // to send
         noted: ?Note = null, // received
+        lack: ?Want = null, // to send, or received
+        piece: ?[]const u8 = null, // the same. Received ones are valid until the next call.
         finished: bool = false,
         final_sent: bool = false,
         pending: []const u8 = "",
@@ -127,9 +139,11 @@ pub fn Wire(comptime role: Role) type {
             self.greeting = true;
             self.synced = false;
             self.beside = false;
-            self.resize = self.size.rows != 0;
+            self.resize = !owner and self.size.rows != 0;
             self.note = null;
             self.noted = null;
+            self.lack = null;
+            self.piece = null;
             self.finished = false;
             self.final_sent = false;
             self.pending = "";
@@ -157,7 +171,7 @@ pub fn Wire(comptime role: Role) type {
         // Output stays with ssh until the client has all that ssh was given. A
         // record is finished even if datagrams were faster.
         pub fn streaming(self: *const Self) bool {
-            return self.beside and (self.next - self.base >= much or self.sent > self.base or self.pending.len != 0);
+            return self.beside and (self.next - self.base >= self.much or self.sent > self.base or self.pending.len != 0);
         }
 
         pub fn setSize(self: *Self, value: Window) void {
@@ -168,26 +182,49 @@ pub fn Wire(comptime role: Role) type {
         // Callers borrow these slices for exactly one read/write. Completion is reported
         // separately because even a writable PTY can accept just one byte.
         pub fn sourceBuf(self: *Self) []u8 {
-            const free = journal - (self.next - self.base);
-            const space = if (owner and self.synced) @min(free, ahead -| (self.next - self.transmitted_end)) else free;
+            const end = if (owner) self.read else self.next;
+            const free = journal - @max(end - self.base, if (owner) end -% (self.held orelse end) else 0);
+            const space = if (owner and self.synced) @min(free, self.ahead -| (end - self.transmitted_end)) else free;
             if (!owner and self.escapes) {
                 const n: usize = @intCast(@min(space - @as(u64, @intFromBool(self.tilde)), block));
                 return self.buffers.keys[0..n];
             }
-            const pos: usize = @intCast(self.next % journal);
+            const pos: usize = @intCast(end % journal);
             const n: usize = @intCast(@min(space, journal - pos, block));
             return self.buffers.log[pos..][0..n];
+        }
+        // Owner: `patch` enters the journal instead of the first `count` bytes that
+        // wait. The others move. False: there is no room.
+        pub fn replace(self: *Self, count: u64, patch: []const u8) bool {
+            const log = &self.buffers.log;
+            const from = self.next + count;
+            const to = self.next + patch.len;
+            const rest = self.read - from;
+            if (to + rest - self.base > journal) return false;
+            for (0..@intCast(rest)) |i| {
+                const n = if (to < from) i else rest - 1 - i;
+                log[@intCast((to + n) % journal)] = log[@intCast((from + n) % journal)];
+            }
+            for (patch, 0..) |c, i| log[@intCast((self.next + i) % journal)] = c;
+            self.next = to;
+            self.read = to + rest;
+            return true;
         }
         fn key(self: *Self, c: u8) void {
             self.buffers.log[@intCast(self.next % journal)] = c;
             self.next += 1;
         }
         pub fn sourced(self: *Self, n: usize) void {
+            if (owner) {
+                self.read += n;
+                if (!self.holds) self.next = self.read;
+                return;
+            }
             if (self.offline and quits(self.sourceBuf()[0..n])) {
                 self.closing = true;
                 return;
             }
-            if (owner or !self.escapes) {
+            if (!self.escapes) {
                 self.next += n;
                 return;
             }
@@ -281,6 +318,14 @@ pub fn Wire(comptime role: Role) type {
                     if (place < self.place or place > self.delivered) return .invalid;
                     self.place = place;
                 },
+                .want => {
+                    if (owner or data.len != 12) return .invalid;
+                    self.lack = .{ .name = mem.readInt(u64, data[0..8], .big), .from = mem.readInt(u32, data[8..12], .big) };
+                },
+                .piece => {
+                    if (!owner or data.len > piece_size) return .invalid;
+                    self.piece = data;
+                },
                 .stop => if (!owner or data.len != 0) return .invalid,
             }
             if (!self.beside) self.base = ack;
@@ -343,8 +388,17 @@ pub fn Wire(comptime role: Role) type {
                 self.buffers.outgoing[header..][0..note.len].* = note;
                 self.note = null;
                 self.frame(.note, note.len);
+            } else if (if (owner) self.lack else null) |want| {
+                mem.writeInt(u64, self.buffers.outgoing[header..][0..8], want.name, .big);
+                mem.writeInt(u32, self.buffers.outgoing[header + 8 ..][0..4], want.from, .big);
+                self.lack = null;
+                self.frame(.want, 12);
             } else if (self.sent < self.next) {
                 self.bytes();
+            } else if (if (owner) null else self.piece) |piece| {
+                @memcpy(self.buffers.outgoing[header..][0..piece.len], piece);
+                self.piece = null;
+                self.frame(.piece, piece.len);
             } else if (self.status) |code| {
                 self.buffers.outgoing[header] = code;
                 self.frame(.exit, 1);
@@ -444,6 +498,7 @@ fn checkWrap(comptime W: type) !void {
     const start = (@as(u64, 1) << 32) - 1;
     w.base = start;
     w.next = start;
+    w.read = start;
     w.transmitted_end = start;
     var ptr = w.sourceBuf();
     try expectEqual(1, ptr.len);

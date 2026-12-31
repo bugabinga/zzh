@@ -1,5 +1,5 @@
-//! One source, compiled for each supported remote ABI. Only one gzip stream
-//! crosses SSH. The user command is never interpolated into shell syntax.
+//! One source, compiled for each supported remote ABI. Only one of them crosses
+//! SSH before the shell runs. The user command is never interpolated into shell syntax.
 const std = @import("std");
 const Target = struct { std.Target.Os.Tag, std.Target.Cpu.Arch, []const u8 };
 
@@ -34,30 +34,16 @@ pub const targets = [_]Target{
     .{ .openbsd, .aarch64, "OpenBSD:arm64" },
 };
 
-pub const Image = struct {
-    pattern: []const u8,
-    data: []const u8,
-
-    // Names a version in a private directory. Not a security boundary.
-    fn version(self: Image) u64 {
-        return std.hash.Wyhash.hash(0, self.data);
-    }
-};
+pub const Image = struct { pattern: []const u8, name: u64 };
 const images = blk: {
     var result: [targets.len]Image = undefined;
-    var total: usize = 0;
-    for (targets, 0..) |target, i| {
-        const data = @embedFile(std.fmt.comptimePrint("owner{d}.gz", .{i}));
-        total += data.len;
-        result[i] = .{ .pattern = target[2], .data = data };
-    }
-    if (total >= 2_000_000) @compileError("remote helpers exceed the 2 MB budget");
+    for (targets, &result, 0..) |target, *image, i| image.* = .{ .pattern = target[2], .name = @import("pack.zig").helper(i) };
     break :blk result;
 };
 
-pub fn requested(marker: []const u8) ?[]const u8 {
-    const image = indexed(marker, "ZZH1:up") orelse return null;
-    return image.data;
+// This host lacks the helper.
+pub fn requested(marker: []const u8) ?*const Image {
+    return indexed(marker, "ZZH1:up");
 }
 // The helper this host runs. Null until the first script announces it.
 pub fn announced(marker: []const u8) ?*const Image {
@@ -76,7 +62,7 @@ pub fn script(buf: []u8, id: []const u8, resuming: bool, known: ?*const Image, o
     // Our bytes must pass the ssh server's terminal untouched.
     try out.writeAll("exec sh -c 'if test -t 0 && ! stty raw -echo; then echo ZZH1:skip; exit; fi; ");
     if (known) |image| {
-        try out.print("cd \"$HOME/.cache/zzh\" && f=h-{x:0>16} && test -x $f || {{ echo ZZH1:skip; exit; }}; ", .{image.version()});
+        try out.print("cd \"$HOME/.cache/zzh\" && f=h-{x:0>16} && test -x $f || {{ echo ZZH1:skip; exit; }}; ", .{image.name});
     } else try prepare(&out);
     // Name abandoned sessions and let the client pick one. Its owner decides
     // whether we get it; if not, carry on with a new shell.
@@ -93,7 +79,7 @@ fn prepare(out: *std.Io.Writer) !void {
         "Linux) set -- $(od -An -N20 -tu1 /bin/sh 2>/dev/null); test $# = 20 || skip; abi=$5:$6:${19}:${20};; " ++
         "NetBSD) abi=$os:$(uname -p);; *) abi=$os:$(uname -m);; esac; case $abi in ");
     for (&images, 0..) |*image, i| {
-        try out.print("{s}) f=h-{x:0>16}; n={d}; u={d:0>2};; ", .{ image.pattern, image.version(), image.data.len, i });
+        try out.print("{s}) f=h-{x:0>16}; u={d:0>2};; ", .{ image.pattern, image.name, i });
     }
     try out.writeAll("*) skip;; esac; " ++
         "for utool in dd wc gzip stat id chmod mv; do command -v $utool >/dev/null || skip; done; " ++
@@ -106,7 +92,8 @@ fn prepare(out: *std.Io.Writer) !void {
         "if ! probe $f; then " ++
         "echo ZZH1:up$u; t=incoming-$$; trap \"rm -f $t $t.gz; echo ZZH1:skip\" EXIT; " ++
         // OpenBSD head has no -c. dd must count bytes, not short pipe reads.
-        "if head -c 0 </dev/null 2>/dev/null; then head -c $n; else dd bs=1 count=$n 2>/dev/null; fi >$t.gz; " ++
+        "take() { if head -c 0 </dev/null 2>/dev/null; then head -c $1; else dd bs=1 count=$1 2>/dev/null; fi; }; " ++
+        "n=$(take 6); take $n >$t.gz; " ++
         "test $(wc -c <$t.gz) -eq $n; " ++
         "gzip -dc $t.gz >$t; chmod 700 $t; probe $t; mv -f $t \"$f\"; rm -f $t.gz; trap - EXIT; fi; echo ZZH1:go$u; ");
 }

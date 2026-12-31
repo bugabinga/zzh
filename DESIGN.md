@@ -25,10 +25,12 @@ Every client carries the same set of native helpers, built from one source tree.
 OpenBSD builds [opt out of branch-target enforcement](src/openbsd.zig), because Zig emits no landing pads.
 ssh runs a terminal session (`-tt`) so that it hides the rhythm of typing; the bootstrap sets that terminal to raw, and the owner gives the shell another one.
 Shells inherit the limits, umask and signals that stock SSH would give them; `compat` compares the two.
-Separate gzip streams let the client send one image directly without extracting an archive.
-The build rejects a combined compressed payload of 2 MB or more.
-In a Zig 0.17.1 build the 26 helpers totalled 237,786 bytes compressed.
-The first upload to Linux x86-64 was 8,013 bytes before SSH overhead.
+[All programs for remotes](src/pack.py), 26 helpers and 26 companions, form one LZMA stream.
+Relatives share most of their code there, and big-endian programs do so once their words are turned around.
+The [client unpacks it](src/pack.zig) up to the one that a server lacks, in small steps, and sends that as gzip.
+Unpacking and gzip cost 19 kB of client code.
+The build rejects a stream of 2 MB or more; with Zig 0.17.1 it has 1,901,212 bytes.
+A server receives 22 kB before the first login and 118 kB during it (Linux x86-64).
 
 ## Start once, attach many times
 
@@ -40,6 +42,8 @@ The first upload to Linux x86-64 was 8,013 bytes before SSH overhead.
    Only the shell's process claims the terminal; an owner that did so would receive its signals.
 3. A replacement SSH connection passes its descriptors to the owner via `SCM_RIGHTS` on a private Unix socket.
    No relay is needed.
+   Another client that takes an abandoned session gets the whole screen from the companion.
+   Without one the program is made to redraw by a smaller window size.
    Resume never starts a replacement shell.
    It runs the helper the first login chose and repeats the bootstrap checks only if that file is gone.
 
@@ -58,13 +62,13 @@ All integers are big-endian.
   A lost receipt must not repeat a keystroke.
 - While connected, read at most 64 KiB more from the PTY than was sent.
   Whatever waits here would still be printed after Ctrl-C.
+  While patches skip it, 256 KiB: a large picture should be whole.
 - After PTY closure, discard undeliverable type-ahead so the exit handshake can finish.
   The client reports the exit status only after writing the final receipt.
 
 [Compression](src/block.zig) uses independent output blocks only when smaller than raw bytes.
 No dictionary crosses a disconnect; encrypted lengths can still reveal repetition.
 The local terminal retains scrollback, graphics and partial escape sequences, so exact output needs no redraw.
-The retired Ghostty experiment is in Git at `c0b7088`.
 
 ## The fast path
 
@@ -97,6 +101,7 @@ ssh stays the login, the introduction, the way back and, as long as it works, th
   If the client answers that ssh brought nothing, not even a part of a record, the owner drops ssh and repeats the rest by datagram.
   A paused terminal does not answer, so it does not cost the connection.
   Only a new login brings ssh back.
+- If a new login asks for abandoned sessions, ssh is gone and the client does not answer two datagrams within about a round trip, it counts as gone.
 - Every datagram of the client says whether it still reads ssh.
   Clients before 0.0.7 never say so, and get everything by datagram.
 - After 3 seconds without an answer to typing, or 12 while idle, the client logs in by ssh again.
@@ -106,9 +111,31 @@ ssh stays the login, the introduction, the way back and, as long as it works, th
 
 ## Skipping outdated output
 
-Not connected yet: this is the core of 0.0.7 and its proof.
 While the line keeps up, exact bytes flow and nothing here matters.
 When it does not, zzh sends a patch that turns what the user sees into the newest screen, and skips the bytes between.
+
+**The journal carries what is sent**, exact bytes or patches.
+PTY output waits behind it in the same ring until [the owner](src/skip.zig) lets it in, or a patch takes its place.
+What is in the journal never changes, so offsets, receipts, replay, ssh and datagrams know nothing of patches.
+
+- Receipts tell what arrived, socket buffers do not.
+  As much may be on its way as the line delivers in 200 ms or two round trips.
+- If output has waited that long, the line is behind.
+  Then the owner asks for a patch as often as the line gets rid of one, until the user has seen everything.
+- Up to 1 KiB goes out as it is: a patch would be longer, and the last line of a flood stays intact.
+- The companion must answer within 100 ms when the owner waits for it.
+  If it is silent, dies or talks nonsense, the owner ends it and sends what waits.
+- The companion reads all output, and once more what the user was given.
+  That caps floods at about 60 MB/s; only a line of more than 500 Mbit/s notices.
+
+**Where it comes from.**
+The owner knows the name of its companion, a hash, and starts it from the cache before the shell says anything.
+If it is not there, the owner asks the client for it by ssh, 16 KiB at a time, and offers datagrams afterwards.
+Only the client that started the session is ever asked, and that one is as old as its owner.
+So no peer sees a record that it does not know, and nobody can bring a companion that speaks another language.
+A piece that takes longer than a second ends the upload: the line has better things to do.
+What was printed meanwhile is still in the journal, unless it was more than 4 MiB.
+A companion that does not work is removed, and the next login brings another.
 
 [The library](src/screen.zig) paints the difference between two Ghostty terminals: the newest has read all PTY output, the shown one is what the user's terminal was given.
 [The companion](src/companion.zig) wraps it in a program with two pipes, so that the owner stays small and survives its death.
@@ -156,7 +183,7 @@ Lost are the scrollback, images, prompt marks and changes to the 256 colors.
 **Ghostty.**
 Two [small](src/ghostty-osc.patch) [patches](src/ghostty-print.patch) leave out parts of it that we do not use.
 The build applies them without fuzz and stops when they no longer fit.
-The first build downloads it, for the client and for the steps about the screen.
+Every step but `fast`, `fuzz` and `mutate` downloads it once.
 
 `zig build screen` compares patches with two terminals of the unchanged Ghostty: one reads everything, the other exact bytes, patches, notices and repairs.
 It uses random streams, arbitrary bytes and recordings of nvim, top and less, and needs those programs for the last part.
@@ -174,6 +201,9 @@ Use Linux and executable temporary space.
 **No SSH required.**
 `zig build fast` checks routing, compression, frame snapshots, rejection rules and journal wrap at 4 GiB.
 [Replay tests](src/protocol.zig) interrupt data and exit records at every byte boundary and compare both sinks with the original input streams.
+A toy companion patches, refuses, falls silent and dies at random, while the line is cut and users come and go.
+Its patches only name a position, so one wrong, lost or repeated byte is noticed.
+[The same toy](src/fast.zig) runs over datagrams and ssh that lose, reorder and freeze.
 
 - `zig build fuzz` expands the run to 16 schedules and 16,384 compressed record cases.
   Set `ZZH_SEED` to replay a schedule (decimal or hex, default `0x7a7a68`).
@@ -206,15 +236,17 @@ The fixtures supply disposable keys and private homes.
   `compat` checks the PID, arguments and streams handed to a stand-in `ssh`, then uses real OpenSSH for configuration, fallback and alias recovery.
   It needs Bash and Nushell.
   Set `ZZH_CUTS` for more disconnects; process timing and packet loss are not deterministic.
+  `live` also kills, stops, damages and removes the companion, and compares the [screen after a return](qa/pictures.py) with the one before.
 - `zig build network` puts client, sshd and server into a namespace behind a [device that loses, delays and readdresses packets](qa/network.py).
-  It compares echo times, large output and Ctrl-C with ssh, blocks each path in turn, freezes and kills ssh in the middle of output, and moves the client to another address.
+  It compares echo times, large output, Ctrl-C and the age of an animation with ssh, compares the user's screen after less, nvim and a shell with what they drew, blocks each path in turn, freezes and kills ssh in the middle of output, and moves the client to another address.
   It needs unprivileged user namespaces and `/dev/net/tun`.
 - `zig build hangup` exercises terminal loss over TCP; `zig build bench` reports byte-checked five-trial medians.
 
 ## Platform evidence
 
 The client target does not determine the remote target.
-The [platform matrix](qa/platforms.py) checks that each linked client contains the same 26 distinct helpers by SHA-256.
+The [platform matrix](qa/platforms.py) unpacks each linked client and checks all 52 programs in it by SHA-256.
+The companions of all 18 Linux targets draw a test picture under QEMU, but recovery there runs without them.
 
 - Linux x86-64: native client and real SSH to the x86-64 helper.
 - `zig build platforms -j4` exercises 18 Linux client targets, including 17 under QEMU user emulation, with matching Linux helpers using the host kernel, shell and OpenSSH.
@@ -291,9 +323,10 @@ Update that list with every change to [routing](src/route.zig).
   An offline quit cannot notify the helper: the remote shell and its programs keep running until the 24 hours are over.
 - **Return:** if zzh ended while offline, log in again without a command.
   zzh asks before starting a new shell: `a session you left 9 h ago is still running here. Return to it? [Y/n]`.
-  Programs redraw at the new size; press Enter if a shell shows no prompt.
-  Output from while you were away and mouse mode are gone.
-  The client says something every 5 seconds; after 20 seconds of silence the helper counts it as gone.
+  You see the whole screen as it is now.
+  Lines that scrolled away meanwhile are gone.
+  Without a companion, programs redraw at the new size; press Enter if a shell shows no prompt.
+  The client says something every 5 seconds; after 20 seconds of silence, or if it does not answer when you log in, the helper counts it as gone.
   Anyone who logs in to the same account sees the question.
 
 Resume requires the same host and account, a known host key and noninteractive authentication.
@@ -306,16 +339,17 @@ zzh never resubmits your command after sending it.
 
 ## Build and test
 
-On Linux x86-64 use Zig 0.17.1 and gzip.
+On Linux x86-64 use Zig 0.17.1, Python 3.11+ and patch.
 All Python must use only the standard library and zzh’s own modules.
-The build launches Python 3.11+ with `-ESB` to ignore Python environment overrides, skip site packages and avoid writing bytecode.
-No helper download or remote compiler is needed.
+The build launches Python with `-ESB` to ignore Python environment overrides, skip site packages and avoid writing bytecode.
+No remote compiler is needed.
+The first build downloads Ghostty for the companions; they are built again only if their sources change.
 
 | Goal | Command |
 |---|---|
 | Edit and check locally, no SSH | `zig build fast` |
 | Test the default client | `zig build test` |
-| Test patches, with a download | `zig build screen` |
+| Test patches | `zig build screen` |
 | Cross-compile the local client | `zig build -Dtarget=aarch64-linux-musl` |
 
 Builds share `zig-out/bin`; use `-p` for a separate prefix or rerun `zig build` to restore the default client.

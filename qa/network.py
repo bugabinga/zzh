@@ -26,6 +26,7 @@ if "--inside" not in sys.argv:
     os.execvp(here[0], [*here, sys.executable, "-ESB", *sys.argv, "--inside"])
 
 import notice
+import pictures
 from live import BIN, Session, lab, until
 
 US, THEM, MOVED = (bytes((10, 9, 0, n)) for n in (1, 2, 3))
@@ -58,7 +59,8 @@ class Net:
         # sshd refuses to run a user who could become someone else.
         ctypes.CDLL(None).prctl(47, 4, 0, 0, 0)  # drop ambient capabilities
         self.delay, self.loss = 0.02, 0.0
-        self.rate = None  # bytes per second, with a queue of 50 ms
+        self.rate = None  # bytes per second
+        self.queue = 0.05  # seconds that packets may wait for the line
         self.line = {}  # when each direction is free again
         self.tcp = self.udp = self.moved = self.firewall = False
         self.tcp = self.udp = True
@@ -82,7 +84,7 @@ class Net:
                     # The server sends from its port, whoever its peer is.
                     down = len(packet) > 28 and self.downwards(packet)
                     at = max(at, self.line.get(down, 0)) + len(packet) / self.rate
-                    if at - time.monotonic() > 0.05:
+                    if at - time.monotonic() > self.queue:
                         continue
                     self.line[down] = at
                 count += 1
@@ -225,12 +227,15 @@ def output(net, d, login, ready):
     for name, program in (("ssh", "ssh"), ("zzh", BIN)):
         with login(program) as app:
             ready(app, name == "zzh")
-            app.pending = b""
             net.loss = 0.05
-            start = time.monotonic()
-            app.send(b"seq 1000000; echo do''ne\r")
-            app.read(b"done", timeout=40)
-            took[name] = time.monotonic() - start
+            times = []  # one unlucky packet can cost either of them 3 s
+            for _ in range(3):
+                app.pending = b""
+                start = time.monotonic()
+                app.send(b"seq 1000000; echo do''ne\r")
+                app.read(b"done", timeout=40)
+                times.append(time.monotonic() - start)
+            took[name] = statistics.median(times)
             net.loss = 0
     print(
         f"7 MB with 5% lost: ssh {took['ssh']:.1f} s, zzh {took['zzh']:.1f} s",
@@ -329,6 +334,26 @@ def main():
             if "ZZH_TERMINAL" in os.environ:
                 notice.network(net, d)
             output(net, d, login, ready)
+            with login():
+                spare = pictures.copy(d)
+            pictures.programs(net, d, login, ready, spare)
+            pictures.movies(net, d, login, ready, spare)
+            took = pictures.back(
+                d, lambda: Session(d, None, argv=[BIN, "-F", d / "cfg", "lab"]), spare
+            )
+            assert took < 5, "nobody answers datagrams any more"
+            # Without ssh, but alive: the shell must not be offered to others.
+            with login() as app:
+                ready(app)
+                app.cut()
+                time.sleep(0.3)
+                with Session(d, None, argv=[BIN, "-F", d / "cfg", "lab"]) as other:
+                    other.send(b"echo oth''er; exit\r")
+                    assert b"Return to it?" not in other.read(b"other")
+                    other.finish()
+                app.send(b"echo mi''ne; exit\r")
+                app.read(b"mine")
+                app.finish()
             with login() as app:
                 app.send(b"while :; do echo tick; sleep .1; done\r")
                 app.read(b"tick\r\n", timeout=20)
