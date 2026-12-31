@@ -1052,7 +1052,7 @@ fn shown(data: []const u8) void {
         // Before any output it is no notice but part of what was there.
         if (!begun) bare.stream.nextSlice(data) else dirty = true;
         // Only a repaint of all rows begins by scrolling them all away.
-        if (begun and habits.mate != .real and std.mem.find(u8, data, "\x1b[999H") != null) users = &truth;
+        if (habits.mate != .real and std.mem.find(u8, data, "\x1b[999H") != null) users = &truth;
         return;
     }
     if (dirty and !tainted) check_screens("a notice or its repair left traces", users, &glass, false);
