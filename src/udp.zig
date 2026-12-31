@@ -180,8 +180,9 @@ pub fn Udp(comptime role: wire.Role) type {
         pub fn answers(self: *Self, w: *Peer) bool {
             const s = &self.state.?;
             const seen = s.seen;
-            // One whose terminal is paused cannot read this, but asks four times a second.
-            const pause = 200;
+            // Too far away to find out while somebody waits for the login.
+            if (s.rtt > 500) return true;
+            const pause = std.math.clamp(s.rtt, 200, 400);
             for (0..2) |_| {
                 self.send(s.inquire(w, net.millis()));
                 const until = net.millis() + pause;
@@ -200,9 +201,10 @@ pub fn Udp(comptime role: wire.Role) type {
         pub fn turn(self: *Self, w: *Peer, timeout: *i32) wire.Result {
             const s = &(self.state orelse return .ok);
             var buf: [2048]u8 = undefined;
-            // While the sink is busy datagrams wait in the socket.
+            // While the program takes no input datagrams wait in the socket. A client
+            // always listens: output that its terminal does not take is sent again.
             for (0..64) |_| {
-                if (w.sinkBuf().len != 0) break;
+                if (role == .owner and w.sinkBuf().len != 0) break;
                 if (s.ending) return .end;
                 var storage: Storage = undefined;
                 const got = net.receive(self.fd, &buf, &storage) catch |err|

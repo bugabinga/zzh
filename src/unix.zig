@@ -349,8 +349,17 @@ pub fn nonblock() bool {
 }
 const libc = struct {
     extern "c" fn cfmakeraw(t: *posix.termios) void;
+    extern "c" fn ttyname(fd: c_int) ?[*:0]const u8;
 };
+// The terminal, opened once more: a write to it must never wait, but the mode
+// of descriptor 1 also belongs to the shell that started us.
+var screen: i32 = 1;
+
 pub fn raw() bool {
+    if (screen == 1) {
+        const path = if (linux) "/proc/self/fd/1" else libc.ttyname(1) orelse "";
+        screen = io.open(path, .{ .ACCMODE = .WRONLY, .NOCTTY = true, .NONBLOCK = true, .CLOEXEC = true }) catch 1;
+    }
     var t = original.?;
     if (@import("builtin").link_libc) libc.cfmakeraw(&t) else {
         inline for (.{ "IGNBRK", "BRKINT", "PARMRK", "ISTRIP", "INLCR", "IGNCR", "ICRNL", "IXON" }) |flag| @field(t.iflag, flag) = false;
@@ -377,7 +386,7 @@ pub fn geometry() ?wire.Window {
     return if (size.rows != 0 and size.cols != 0) size else null;
 }
 pub fn pump(active: bool, timeout: i32) io.Event {
-    return io.pump(peer, &udp, .{ .rx = channel, .tx = channel }, if (active) 0 else -1, if (active) 1 else -1, -1, timeout, null);
+    return io.pump(peer, &udp, .{ .rx = channel, .tx = channel }, if (active) 0 else -1, if (active) screen else -1, -1, timeout, null);
 }
 
 pub fn finish(drain: bool) void {

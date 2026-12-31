@@ -467,6 +467,8 @@ const Fake = struct {
             program_end = ends[1];
             return @intCast(master);
         }
+        // Our terminals never make a write wait, so descriptor 1 will do.
+        if (std.mem.eql(u8, asked, "/proc/self/fd/1")) return @bitCast(-@as(isize, @backingInt(linux.E.NOENT)));
         if (!std.mem.eql(u8, asked, "/dev/urandom")) return @intCast(me.own(@intCast(devnull())));
         var fds: [2]i32 = undefined;
         _ = linux.pipe(&fds);

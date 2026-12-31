@@ -63,7 +63,8 @@ pub fn Fast(comptime role: wire.Role) type {
         burst: u32 = 0,
         burst_at: i64 = 0,
         arrived: u64 = 0, // the newest of ours the other side has seen
-        rtt: i64 = 200,
+        rtt: i64 = 200, // a guess until measured
+        measured: bool = false,
         jitter: i64 = 100,
         timeout: i64 = 400,
         resend_at: ?i64 = null,
@@ -111,7 +112,10 @@ pub fn Fast(comptime role: wire.Role) type {
             if (datagram.len < seal + head or datagram.len > max) return null;
             const number = mem.readInt(u64, datagram[0..8], .big);
             const text = datagram[8 .. datagram.len - Aead.tag_length];
-            const plain = self.plain[0..text.len];
+            // What the sink has not taken yet lies in `plain`. Beside it only the
+            // state of a datagram counts, its data comes again.
+            var beside: [head + large]u8 = undefined;
+            const plain = (if (w.ready.len == 0) &self.plain else &beside)[0..text.len];
             Aead.decrypt(plain, text, datagram[8 + text.len ..][0..Aead.tag_length].*, "", nonce(number, !owner), self.key) catch return null;
             const newest = number > self.seen;
             const flags: Flags = @bitCast(plain[0]);
@@ -175,7 +179,10 @@ pub fn Fast(comptime role: wire.Role) type {
                         // A part of a record, on a slow line.
                         self.flowed_at = @max(self.flowed_at orelse now, now - (stalled - again));
                         self.question = null;
-                    } else if (self.question) |q| if (seen >= q.number) w.leave();
+                    } else if (self.question) |q| if (seen >= q.number) {
+                        w.stuck = true;
+                    };
+                    if (flags.moved) w.stuck = false;
                     // Clients before 0.0.7 never say so.
                     if (w.beside and !flags.stream) w.leave();
                     if (flags.ask) self.answer_at = self.answer_at orelse now + settle;
@@ -188,6 +195,7 @@ pub fn Fast(comptime role: wire.Role) type {
                 } else {
                     self.joined = flags.live;
                     if (flags.ask) self.ack_at = now;
+                    if (flags.typing) self.answer_at = now;
                     if (flags.exited) {
                         w.status = plain[1];
                         w.finished = true;
@@ -213,8 +221,14 @@ pub fn Fast(comptime role: wire.Role) type {
         }
 
         fn measure(self: *Self, sample: i64) void {
-            self.jitter = @divTrunc(3 * self.jitter + @as(i64, @intCast(@abs(self.rtt - sample))), 4);
-            self.rtt = @divTrunc(7 * self.rtt + sample, 8);
+            if (self.measured) {
+                self.jitter = @divTrunc(3 * self.jitter + @as(i64, @intCast(@abs(self.rtt - sample))), 4);
+                self.rtt = @divTrunc(7 * self.rtt + sample, 8);
+            } else {
+                self.measured = true;
+                self.jitter = @divTrunc(sample, 2);
+                self.rtt = sample;
+            }
             self.timeout = std.math.clamp(self.rtt + 4 * self.jitter + tick, 60, 2000);
         }
 
@@ -306,6 +320,7 @@ pub fn Fast(comptime role: wire.Role) type {
                     due = first(due, if (self.exit_told == null) now else self.spoke_at + @min(self.timeout, 250));
             } else {
                 if (typing or news) due = self.tick_at;
+                if (self.answer_at) |at| due = first(due, at);
                 if (!std.meta.eql(self.our_size, w.size)) due = first(due, now);
                 // Without an answer ask again soon, but not all night.
                 due = first(due, self.spoke_at + if (self.asked_at) |at|
@@ -346,8 +361,10 @@ pub fn Fast(comptime role: wire.Role) type {
             return self.build(w, now, .{ .ask = !owner }, false);
         }
 
+        // Is anybody there? From the owner `typing` means that also a client whose
+        // terminal takes nothing has to answer.
         pub fn inquire(self: *Self, w: *Peer, now: i64) []const u8 {
-            return self.build(w, now, .{ .ask = true }, false);
+            return self.build(w, now, .{ .ask = true, .typing = true }, false);
         }
 
         fn build(self: *Self, w: *Peer, now: i64, given: Flags, big: bool) []const u8 {
@@ -371,7 +388,8 @@ pub fn Fast(comptime role: wire.Role) type {
                 const pos: usize = @intCast(from % journal);
                 const there: usize = @intCast(@min(w.next - from, journal - pos));
                 var taken: usize = @intCast(@min(w.next - from, room));
-                if (owner and big) {
+                // A half sent record of ssh may still lie where we compress.
+                if (owner and big and w.pending.len == 0) {
                     var n = @min(there, 8192);
                     while (n > room / 2) : (n /= 2) if (codec.encode(&w.buffers.outgoing, w.buffers.log[pos..][0..n])) |size| if (size <= room and n > taken / 2) {
                         @memcpy(plain[head..][0..size], w.buffers.outgoing[0..size]);
@@ -793,7 +811,7 @@ test "much output stays with ssh, also on a slow line, until ssh freezes" {
         const begin = n.now;
         const had = n.got[0].items.len;
         while (n.got[0].items.len < had + 100_000) : (try n.step()) if (n.now - begin > 1200) return error.Frozen;
-        try std.testing.expect(!n.b.beside);
+        try std.testing.expect(n.b.stuck);
     }
 }
 
@@ -1018,6 +1036,23 @@ test "a dropped owner follows only a client that has heard it since" {
     try std.testing.expect(!n.fb.live);
     const begin = n.now;
     while (!n.fb.live) : (try n.step()) if (n.now - begin > 200) return error.Deaf;
+}
+
+test "a client whose terminal takes nothing answers, and loses nothing" {
+    const n = try Net.init(9);
+    defer n.deinit();
+    for (0..300) |_| try n.step();
+    _ = Net.feed(n.b, "first");
+    var wait: i32 = 0;
+    const first = n.fb.transmit(n.b, n.now, &wait).?;
+    _ = n.fa.received(n.a, first, n.now);
+    try std.testing.expectEqualStrings("first", n.a.sinkBuf());
+    _ = n.fa.transmit(n.a, n.now + 1, &wait);
+    // Nobody takes it. More arrives, and the owner asks whether we are there.
+    _ = Net.feed(n.b, "second");
+    _ = n.fa.received(n.a, n.fb.inquire(n.b, n.now + 2), n.now + 2);
+    try std.testing.expectEqualStrings("first", n.a.sinkBuf());
+    try std.testing.expect(n.fa.transmit(n.a, n.now + 2, &wait) != null);
 }
 
 test "keys that arrive with the goodbye are delivered first" {

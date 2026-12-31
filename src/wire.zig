@@ -108,6 +108,7 @@ pub fn Wire(comptime role: Role) type {
         place: u64 = 0, // where the next bytes from ssh belong
         beside: bool = false, // datagrams are live, ssh only brings more output
         moved: bool = false, // it did, since the last datagram
+        stuck: bool = false, // ssh brings nothing just now: datagrams stand in
         reported: u64 = 0,
         synced: bool = false,
         heard: bool = false, // set by any received byte, cleared by the caller
@@ -158,6 +159,7 @@ pub fn Wire(comptime role: Role) type {
         pub fn join(self: *Self) void {
             if (!self.synced) self.reconnect();
             self.beside = self.synced;
+            self.stuck = false;
             self.synced = true;
             self.greeting = false;
             self.final_sent = false;
@@ -171,7 +173,7 @@ pub fn Wire(comptime role: Role) type {
         // Output stays with ssh until the client has all that ssh was given. A
         // record is finished even if datagrams were faster.
         pub fn streaming(self: *const Self) bool {
-            return self.beside and (self.next - self.base >= self.much or self.sent > self.base or self.pending.len != 0);
+            return self.beside and !self.stuck and (self.next - self.base >= self.much or self.sent > self.base or self.pending.len != 0);
         }
 
         pub fn setSize(self: *Self, value: Window) void {

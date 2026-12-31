@@ -391,6 +391,23 @@ def main():
                 "a program's end is prompt before, during and after the change",
                 flush=True,
             )
+            # Nobody else is offered a shell in use, though its terminal takes nothing.
+            with login() as app:
+                ready(app)
+                app.send(b"yes 0123456789 | head -n 1000000; echo fi''nished\r")
+                time.sleep(2)
+                for _ in range(3):
+                    with Session(d, None, argv=[BIN, "-F", d / "cfg", "lab"]) as other:
+                        other.send(b"echo mi''ne\r")
+                        other.read(b"mine", timeout=9)
+                        assert b"Return to it" not in other.pending
+                        other.send(b"exit\r")
+                        other.finish()
+                app.pending = b""
+                app.read(b"finished", timeout=40)
+                app.send(b"exit\r")
+                app.finish()
+            print("paused terminal: the shell stays with its user", flush=True)
             # Close the laptop. Its network comes back a moment after it wakes.
             net.seen.clear()
             with login() as app:
