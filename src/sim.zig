@@ -706,6 +706,7 @@ fn ssh(near: i32, log: i32) *Proc {
     const p = spawn(.ssh, relay, .{ dup(near), server[0], dup(log) });
     if (!net.reachable) {
         p.owned.set(@intCast(server[1])); // ssh holds its end meanwhile
+        if (logins.items.len == visible) broke = visible; // zzh tries that only once
         return p;
     }
     const script: *const fn () void = if (logins.items.len == 1) start_helper else if (returned and offered == 0) offer_helper else resume_helper;
@@ -1124,6 +1125,11 @@ fn late(since: i64) bool {
     return net.reachable and now - @max(since, calm) > 12 * net.delay + slack;
 }
 
+var cut_at: i64 = 0; // the upload, by an outage
+fn outage() void {
+    sleep(15_000);
+    net.reachable = true;
+}
 // Whenever everyone waits and the clock is about to move.
 fn judge() void {
     // The connection breaks while the companion is on its way.
@@ -1133,6 +1139,13 @@ fn judge() void {
         broke = logins.items.len;
         calm = @max(calm, now);
         p.doomed = true;
+        // Sometimes the line is gone for longer than a piece may take.
+        if (!habits.returns and dice(@as(u8, 2)) == 0) {
+            cut_at = now;
+            net.reachable = false;
+            calm = @max(calm, now + 28_000);
+            _ = spawn(.misfortune, outage, @splat(-1));
+        }
     };
     if (!returned and !std.mem.startsWith(u8, typed.items, heard.items)) fail("WRONG KEYS at the program", .{});
     const at = if (habits.mate == .real or seen.blind) seen.bytes else seen.reader.at;
@@ -1203,6 +1216,7 @@ fn ended(status: u8, synced: bool) void {
         if (seen.reader.at != printed_len) fail("LOST output at exit", .{});
         if (!tainted) check_screens("a notice stayed at the end", users, &glass, false);
     }
+    if (cut_at != 0 and habits.mate == .fine and !returned and faults == 1 and net.loss == 0 and net.rate == 0 and paused_until == 0 and x.at > cut_at + 60_000 and !installed) fail("an interrupted upload was given up", .{});
     // On a good line the companion has to arrive and stay.
     if (habits.mate == .fine and !returned and faults == 0 and paused_until == 0 and net.loss == 0 and net.rate == 0 and x.at > 30_000 and !installed) fail("the companion never arrived", .{});
     finish_world();
