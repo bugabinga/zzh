@@ -416,7 +416,8 @@ fn serve(init: std.process.Init.Minimal) !void {
         _ = try io.check(sys.connect(socket, @ptrCast(&address), @sizeOf(posix.sockaddr.un)));
         try io.writeAll(socket, "?");
         var answer = [_]posix.pollfd{.{ .fd = socket, .events = posix.POLL.IN, .revents = 0 }};
-        if (try io.poll(&answer, 500) == 0) return error.Failed;
+        // Longer than Udp.answers takes, also on a slow machine.
+        if (try io.poll(&answer, 1000) == 0) return error.Failed;
         var minutes: u32 = undefined;
         try io.readAll(socket, mem.asBytes(&minutes));
         var line: [64]u8 = undefined;
