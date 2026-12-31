@@ -5,7 +5,8 @@ const std = @import("std");
 const vt = @import("ghostty-vt");
 const screen = @import("screen");
 const mem = std.mem;
-const Mirror = screen.Mirror;
+const Pair = screen.Pair;
+const Own = @FieldType(screen.Model, "terminal"); // from a changed Ghostty
 const reasons = @typeInfo(screen.Reason).@"enum".field_names;
 
 pub const std_options: std.Options = .{ .logFn = quiet };
@@ -13,17 +14,37 @@ fn quiet(comptime _: std.log.Level, comptime _: @EnumLiteral(), comptime _: []co
 
 const say = std.debug.print;
 
+fn open(gpa: mem.Allocator, cols: u16, rows: u16) !*Pair {
+    const pair = try gpa.create(Pair);
+    errdefer gpa.destroy(pair);
+    try pair.start(gpa, cols, rows);
+    return pair;
+}
+fn close(gpa: mem.Allocator, pair: *Pair) void {
+    pair.stop();
+    gpa.destroy(pair);
+}
+// The states that a patch does not promise to carry.
+fn usual(t: anytype) bool {
+    const m = &t.modes.values;
+    const s = t.screens.active;
+    const c = s.charset;
+    return s.cursor.hyperlink == null and !(m.insert or m.origin or m.enable_left_and_right_margin or m.alt_screen_legacy or m.alt_screen or m.@"132_column" or
+        m.enable_mode_3 or m.reverse_wrap or m.reverse_wrap_extended) and c.gl == .G0 and c.single_shift == null and
+        (c.charsets.g0 == .utf8 or c.charsets.g0 == .ascii) and s.protected_mode == .off and t.status_display == .main;
+}
+
 const Tally = struct {
     patches: usize = 0,
     repairs: usize = 0,
-    unrepairable: usize = 0,
     restores: usize = 0,
+    inexact: usize = 0,
     refused: [reasons.len]usize = @splat(0),
     skipped: u64 = 0,
     patched: u64 = 0,
 
     fn show(self: *const Tally, name: []const u8) void {
-        say("{s}: {d} patches ({d} bytes for {d}), {d} repairs ({d} impossible), {d} restores; refused:", .{ name, self.patches, self.patched, self.skipped, self.repairs, self.unrepairable, self.restores });
+        say("{s}: {d} patches ({d} bytes for {d}), {d} repairs, {d} restores ({d} inexact); refused:", .{ name, self.patches, self.patched, self.skipped, self.repairs, self.restores, self.inexact });
         for (reasons, self.refused) |reason, n| if (n != 0) say(" {s} {d}", .{ reason, n });
         say("\n", .{});
     }
@@ -61,9 +82,9 @@ const Judge = struct {
         return "";
     }
 
-    const View = struct { effects: bool = true, wrapped: bool = true, saved: bool = true, primary: bool = true, alternate: bool = true, hold: bool = true };
+    const View = struct { effects: bool = true, wrapped: bool = true, saved: bool = true, primary: bool = true, alternate: bool = true, hold: bool = true, titles: bool = true };
     // One line for each fact, so that a difference explains itself.
-    fn dump(t: *vt.Terminal, w: *std.Io.Writer, view: View) !void {
+    fn dump(t: anytype, w: *std.Io.Writer, view: View) !void {
         const key = t.screens.active_key;
         try w.print("active {t} margins {any}\n", .{ key, t.scrolling_region });
         inline for (@typeInfo(vt.ModePacked).@"struct".field_names) |name| {
@@ -71,15 +92,18 @@ const Judge = struct {
             const seen = view.hold or comptime !mem.eql(u8, name, "synchronized_output");
             if (seen and @field(t.modes.values, name)) try w.print("mode {s}\n", .{name});
         }
-        try w.print("mouse {t} {t} shift {t} keys {} title {s}\n", .{ t.flags.mouse_event, t.flags.mouse_format, t.flags.mouse_shift_capture, t.flags.modify_other_keys_2, t.title.items });
+        try w.print("mouse {t} {t} keys {}\n", .{ t.flags.mouse_event, t.flags.mouse_format, t.flags.modify_other_keys_2 });
+        // The library passes these on without following them.
+        if (view.titles) try w.print("title {s}\n", .{t.title.items});
+        if (view.titles and view.effects) try w.print("shift {t}\n", .{t.flags.mouse_shift_capture});
         try w.writeAll("tabs");
         for (0..t.cols) |x| if (t.tabstops.get(x)) try w.print(" {d}", .{x});
-        for ([_]vt.ScreenSet.Key{ .primary, .alternate }) |k| {
+        for ([_]@TypeOf(t.screens.active_key){ .primary, .alternate }) |k| {
             const s = t.screens.get(k) orelse continue;
             if (k == .alternate and key != .alternate) continue; // entering clears it
             if (k == .primary and !view.primary or k == .alternate and !view.alternate) continue;
             try w.print("\nscreen {t} keys {any}\n", .{ k, s.kitty_keyboard.flags[0 .. @as(usize, s.kitty_keyboard.idx) + 1] });
-            if (view.effects and k == .primary) try w.print("history {d}\n", .{s.pages.total_rows - s.pages.rows});
+            if (view.effects and view.titles and k == .primary) try w.print("history {d}\n", .{s.pages.total_rows - s.pages.rows});
             if (view.saved) if (s.saved_cursor) |c|
                 try w.print("saved {d},{d} {x} {} {} {any}\n", .{ c.x, c.y, @as(u128, @bitCast(c.style)), c.pending_wrap, c.origin, sets(c.charset) });
             if (k == key) {
@@ -134,10 +158,10 @@ const Case = struct {
     gpa: mem.Allocator,
     random: std.Random,
     tally: *Tally,
-    mirror: *Mirror,
+    pair: *Pair,
     client: *Judge,
     reference: *Judge,
-    alone: screen.Copy, // repairs on the client, without the server
+    alone: screen.Model, // repairs on the client, without the server
     solo: *Judge,
     ahead: *Judge, // reads what the newest terminal reads
     stream: []const u8,
@@ -145,6 +169,12 @@ const Case = struct {
     at: usize = 0,
     view: Judge.View = .{},
     unsure: [2]u64 = @splat(0),
+    patched: bool = false, // since the last resize
+    // A copy that was painted anew has another scrollback, so a resize puts its
+    // cursor elsewhere. The primary screen is not trusted then anyway.
+    renewed: bool = false,
+    reflowed: bool = false,
+    elsewhere: bool = false, // his new terminal has another scrollback
     history: std.ArrayList(u8) = .empty,
 
     fn note(self: *Case, comptime format: []const u8, args: anytype) void {
@@ -164,13 +194,18 @@ const Case = struct {
         if (self.torn()) return;
         try self.equal(&self.reference.terminal, &a.terminal, self.view, what);
         // The library also has to know what the user sees.
-        if (self.mirror.user.damage == null) try self.equal(&self.reference.terminal, &self.mirror.user.side.terminal, self.view, "copy on the server");
+        if (!self.pair.stale and self.pair.shown.damage == null and !self.reflowed) {
+            var view = self.view;
+            view.titles = false;
+            view.hold = false; // every patch begins and ends a hold itself
+            try self.equal(&self.reference.terminal, &self.pair.shown.terminal, view, "copy on the server");
+        }
         if (self.view.effects and (a.bells != self.reference.bells or a.asked != self.reference.asked)) {
             say("The {s} rang {d} and asked {d} times instead of {d} and {d}.\n", .{ what, a.bells, a.asked, self.reference.bells, self.reference.asked });
             return error.Different;
         }
     }
-    fn equal(self: *Case, a: *vt.Terminal, b: *vt.Terminal, wanted: Judge.View, what: []const u8) !void {
+    fn equal(self: *Case, a: anytype, b: anytype, wanted: Judge.View, what: []const u8) !void {
         var x: std.Io.Writer.Allocating = .init(self.gpa);
         defer x.deinit();
         var y: std.Io.Writer.Allocating = .init(self.gpa);
@@ -178,7 +213,8 @@ const Case = struct {
         var view = wanted;
         inline for (.{ "primary", "alternate" }, &self.unsure, 0..) |name, *until, i| {
             // After a resize the client shows anything until it is cleared.
-            if (!self.mirror.resized[i] and until.* == std.math.maxInt(u64)) until.* = self.mirror.lost_at;
+            const known = if (i == 0) !self.pair.newest.blind[0] else self.patched;
+            if (known and until.* == std.math.maxInt(u64)) until.* = if (i == 0) self.pair.newest.lost_at else self.at;
             @field(view, name) = self.at >= until.*;
         }
         try Judge.dump(a, &x.writer, view);
@@ -198,7 +234,7 @@ const Case = struct {
     // Exact bytes for everybody.
     fn serve(self: *Case, to: usize) void {
         const bytes = self.stream[self.at..to];
-        self.mirror.served(bytes);
+        self.pair.served(bytes);
         self.alone.feed(bytes);
         self.client.stream.nextSlice(bytes);
         self.solo.stream.nextSlice(bytes);
@@ -215,13 +251,20 @@ const Case = struct {
         self.reference.stream.nextSlice(self.stream[self.at..to]);
         self.at = to;
         // Repeating a character that was not the last output means nothing.
-        if (!exact) for ([_]*Judge{ self.client, self.solo, self.reference }) |j| if (!self.mirror.newest.stream.handler.typing()) {
+        const t = &self.reference.terminal;
+        const c = &t.screens.active.cursor;
+        const left = if (c.pending_wrap) 0 else @min(c.x, 1);
+        var cell: [*]const vt.Cell = @ptrCast(c.page_cell);
+        cell -= left;
+        if (c.x > left and cell[0].wide == .spacer_tail) cell -= 1;
+        const last = cell[0].hasText() and cell[0].codepoint() == t.previous_char;
+        if (!exact and !last) for ([_]*Judge{ self.client, self.solo, self.reference }) |j| {
             j.terminal.previous_char = null;
         };
     }
     // A patch loses the marks of wrapped lines on the alternate screen. Ghostty
     // looks at them again when it erases there, so all terminals lose them.
-    fn unwrap(t: *vt.Terminal, really: bool) bool {
+    fn unwrap(t: anytype, really: bool) bool {
         var found = false;
         for (0..t.rows) |y| {
             const pin = t.screens.active.pages.pin(.{ .active = .{ .y = @intCast(y) } }).?;
@@ -235,56 +278,56 @@ const Case = struct {
         }
         return found;
     }
+    // What a program left behind on the alternate screen is not carried along
+    // while nobody sees it. Its text goes anyway when the next program enters.
+    fn forget(self: *Case) void {
+        if (self.reference.terminal.screens.active_key == .alternate) return;
+        inline for (self.all()) |t| if (t.screens.get(.alternate)) |s| {
+            s.saved_cursor = null;
+            s.kitty_keyboard = .{};
+            s.cursor.style = .{};
+            s.manualStyleUpdate() catch unreachable;
+        };
+    }
+    fn all(self: *Case) struct { *vt.Terminal, *vt.Terminal, *vt.Terminal, *vt.Terminal, *Own, *Own, *Own } {
+        return .{ &self.client.terminal, &self.solo.terminal, &self.reference.terminal, &self.ahead.terminal, &self.pair.newest.terminal, &self.pair.shown.terminal, &self.alone.terminal };
+    }
     fn catchUp(self: *Case) !void {
         const next = self.random.uintAtMost(usize, @min(self.fed - self.at, 4000));
         const before = self.at;
-        const got = self.mirror.catchUp(self.stream[self.at..][0..next], self.random.boolean());
-        self.answer(self.mirror.user.out.items, got.position, got.refused != null or got.position == before);
+        const got = self.pair.catchUp(self.stream[self.at..][0..next], self.random.boolean());
+        self.answer(self.pair.shown.out.items, got.position, got.refused != null or got.position == before);
         if (got.refused) |reason| {
             self.tally.refused[@backingInt(reason)] += 1;
-            if (reason == .failed) return error.Failed;
-            if (self.mirror.user.damage != null) return error.Unrepairable;
+            self.renewed = self.renewed or reason == .failed;
         } else {
             self.tally.patches += 1;
+            self.patched = true;
+            if (self.at != before) self.forget();
             if (self.reference.terminal.screens.active_key == .alternate and self.at != before) {
-                for ([_]*vt.Terminal{ &self.client.terminal, &self.solo.terminal, &self.reference.terminal, &self.ahead.terminal, &self.mirror.newest.terminal, &self.mirror.user.side.terminal, &self.alone.side.terminal }) |t| _ = unwrap(t, true);
+                inline for (self.all()) |t| _ = unwrap(t, true);
             }
-            self.tally.patched += self.mirror.user.out.items.len;
+            self.tally.patched += self.pair.shown.out.items.len;
             self.tally.skipped += self.at - before;
         }
         try self.compare(self.client, "client");
     }
     fn notice(self: *Case) !void {
-        if (self.gone() or unwrap(&self.reference.terminal, false)) return;
+        if (!self.alone.calm() or self.gone() or unwrap(&self.reference.terminal, false)) return;
         const row = self.random.uintLessThan(u16, self.client.terminal.rows);
-        self.view.effects = false; // an interrupted sequence comes twice
         self.view.wrapped = false; // the notice breaks the mark of a wrapped line
-        var buf: [256]u8 = undefined;
-        const text = try std.fmt.bufPrint(&buf, "{s}\x1b[{d}H\x1b[7mzzh: no connection for {d} s\x1b[K", .{ screen.Copy.notice, row + 1, self.random.int(u8) });
-        self.note("notice {d} ", .{row});
-        const server = self.random.boolean();
-        if (server) {
-            self.client.stream.nextSlice(text);
-            self.mirror.user.disturb(row);
-            if (self.random.boolean()) return self.catchUp();
-            const refused = self.mirror.user.repair();
-            self.client.stream.nextSlice(self.mirror.user.out.items);
-            self.note("r:'{f}' ", .{std.ascii.hexEscape(self.mirror.user.out.items, .lower)});
-            if (refused) |reason| return if (reason == .failed) error.Failed else error.Unrepairable;
-            try self.compare(self.client, "client after a repair");
-        }
-        // The same without any help from the server.
-        self.solo.stream.nextSlice(text);
-        self.alone.disturb(row);
-        if (self.alone.repair()) |reason| return if (reason == .failed) error.Failed else error.Unrepairable;
+        self.solo.stream.nextSlice(screen.Model.neutral);
+        var buf: [64]u8 = undefined;
+        self.solo.stream.nextSlice(try std.fmt.bufPrint(&buf, "\x1b[{d}H\x1b[7m{s}\x1b[K", .{ row + 1, "no connection"[0..@min(self.client.terminal.cols, 13)] }));
+        self.alone.repair(row, row);
         self.solo.stream.nextSlice(self.alone.out.items);
-        self.note("alone:'{f}' ", .{std.ascii.hexEscape(self.alone.out.items, .lower)});
+        self.note("notice {d}:'{f}' ", .{ row, std.ascii.hexEscape(self.alone.out.items, .lower) });
         self.tally.repairs += 1;
         try self.compare(self.solo, "client that repaired itself");
     }
 
     // A full line about to wrap, but its last character is erased. No sequence
-    // makes that. A skip is refused, a repair or a return ignores the wrap.
+    // makes that. A skip is refused, a return ignores the wrap.
     fn gone(self: *Case) bool {
         const cursor = &self.reference.terminal.screens.active.cursor;
         const edge = @min(self.reference.terminal.scrolling_region.right, self.reference.terminal.cols - 1);
@@ -295,9 +338,9 @@ const Case = struct {
     // The user comes back with another terminal.
     fn restore(self: *Case) !void {
         const t = &self.client.terminal;
-        if (self.mirror.newest.stream.handler.odd) return;
-        const got = try self.mirror.restore();
-        if (got.refused) |reason| return if (reason == .failed) error.Failed;
+        if (!usual(&self.pair.newest.terminal)) return;
+        const got = try self.pair.restore();
+        if (got.refused != null) return;
         const cols, const rows = .{ t.cols, t.rows };
         for ([_]**Judge{ &self.client, &self.solo }) |judge| {
             judge.*.destroy(self.gpa);
@@ -306,14 +349,20 @@ const Case = struct {
         }
         self.alone.stop();
         try self.alone.start(self.gpa, cols, rows);
-        self.view = .{ .effects = false, .wrapped = false, .saved = false, .hold = false };
+        // The byte 9d begins a title only within another, broken sequence.
+        const titles = mem.findScalar(u8, self.stream, 0x9d) == null;
+        self.view = .{ .effects = false, .hold = false, .titles = titles };
         self.unsure = @splat(0);
-        self.answer(self.mirror.user.out.items, got.position, false);
+        self.answer(self.pair.shown.out.items, got.position, false);
         self.tally.restores += 1;
-        if (self.gone()) return error.Done;
+        self.elsewhere = true;
+        self.forget();
+        // It says itself that this picture is not exact.
+        if (self.pair.stale) {
+            self.tally.inexact += 1;
+            return error.Done;
+        }
         try self.compare(self.client, "restored client");
-        // Where the program saved its cursor is lost. Later output may show it.
-        inline for (.{ .primary, .alternate }) |key| if (self.reference.terminal.screens.get(key)) |s| if (s.saved_cursor != null) return error.Done;
     }
 
     fn resize(self: *Case) !void {
@@ -321,13 +370,15 @@ const Case = struct {
         const cols = self.random.intRangeAtMost(u16, 2, 60);
         const rows = self.random.intRangeAtMost(u16, 2, 16);
         self.note("resize {d}x{d} ", .{ cols, rows });
-        try self.mirror.resize(cols, rows);
+        try self.pair.resize(cols, rows);
         try self.alone.resize(cols, rows);
         self.unsure = @splat(std.math.maxInt(u64));
+        self.patched = false;
+        self.reflowed = self.renewed;
         for ([_]*Judge{ self.reference, self.ahead, self.client, self.solo }) |judge| {
             try judge.terminal.resize(self.gpa, .{ .cols = cols, .rows = rows });
             // Keep the character that an accent may still join.
-            if (!self.mirror.newest.stream.handler.typing() and (judge == self.client or judge == self.solo)) judge.terminal.screens.active.clearRows(.{ .active = .{} }, null, false);
+            if ((judge == self.client or judge == self.solo)) judge.terminal.screens.active.clearRows(.{ .active = .{} }, null, false);
         }
     }
 
@@ -335,9 +386,9 @@ const Case = struct {
         const r = self.random;
         while (self.at < self.stream.len) {
             const piece = @min(self.stream.len - self.fed, if (r.boolean()) r.uintAtMost(usize, 40) else r.uintAtMost(usize, @max(1, self.stream.len / 6)));
-            self.mirror.feed(self.stream[self.fed..][0..piece]);
+            self.pair.feed(self.stream[self.fed..][0..piece]);
             self.ahead.stream.nextSlice(self.stream[self.fed..][0..piece]);
-            if (wild) try self.equal(&self.ahead.terminal, &self.mirror.newest.terminal, .{ .saved = true }, "newest terminal");
+            if (wild) try self.equal(&self.ahead.terminal, &self.pair.newest.terminal, .{ .titles = false }, "newest terminal");
             self.fed += piece;
             self.note("f{d} ", .{self.fed});
             switch (r.uintLessThan(u8, 16)) {
@@ -345,8 +396,9 @@ const Case = struct {
                 3...8 => try self.catchUp(),
                 9 => try self.notice(),
                 10 => if (r.uintLessThan(u8, 4) == 0) try self.restore(),
-                // Without the marks of wrapped lines a resize moves the cursor elsewhere.
-                11 => if (wild and self.view.wrapped and self.unsure[0] <= self.at and r.uintLessThan(u8, 4) == 0) try self.resize(),
+                // Without the same wrapped lines and scrollback a resize moves the cursor
+                // elsewhere.
+                11 => if (wild and self.view.wrapped and !self.elsewhere and self.unsure[0] <= self.at and r.uintLessThan(u8, 4) == 0) try self.resize(),
                 else => {},
             }
             if (self.fed == self.stream.len and r.boolean()) {
@@ -357,23 +409,27 @@ const Case = struct {
         try self.compare(self.client, "client at the end");
         try self.compare(self.solo, "other client at the end");
         // He gives up while offline.
-        self.alone.quit();
+        if (!usual(&self.reference.terminal)) return;
+        try self.alone.quit();
         self.solo.stream.nextSlice(self.alone.out.items);
         const t = &self.solo.terminal;
-        const usual = &self.solo.terminal.modes.default;
-        if (self.mirror.newest.stream.handler.odd) return;
         var left = t.modes.values;
         left.save_cursor = false;
-        if (!std.meta.eql(left, usual.*) or t.screens.active_key != .primary or t.screens.active.kitty_keyboard.current().int() != 0 or
-            t.flags.mouse_event != .none or !t.screens.active.cursor.style.default() or t.scrolling_region.bottom != t.rows - 1) return error.NotQuit;
+        left.alt_screen_save_cursor_clear_enter = false; // the screen itself is compared
+        if (!std.meta.eql(left, t.modes.default) or t.screens.active_key != .primary or t.screens.active.kitty_keyboard.current().int() != 0 or
+            t.flags.mouse_event != .none or !t.screens.active.cursor.style.default() or t.scrolling_region.bottom != t.rows - 1)
+        {
+            say("quit '{f}'\nleft {any}\n{t} {} {t} {}\n", .{ std.ascii.hexEscape(self.alone.out.items, .lower), left, t.screens.active_key, t.screens.active.kitty_keyboard, t.flags.mouse_event, t.scrolling_region });
+            return error.NotQuit;
+        }
     }
 };
 
 fn case(gpa: mem.Allocator, seed: u64, stream: []const u8, cols: u16, rows: u16, wild: bool, tally: *Tally) !void {
     var prng: std.Random.DefaultPrng = .init(seed);
-    const mirror = try Mirror.create(gpa, cols, rows);
-    defer mirror.destroy();
-    var self: Case = .{ .gpa = gpa, .random = prng.random(), .tally = tally, .mirror = mirror, .client = try .create(gpa, cols, rows), .reference = try .create(gpa, cols, rows), .solo = try .create(gpa, cols, rows), .ahead = try .create(gpa, cols, rows), .alone = undefined, .stream = stream };
+    const pair = try open(gpa, cols, rows);
+    defer close(gpa, pair);
+    var self: Case = .{ .gpa = gpa, .random = prng.random(), .tally = tally, .pair = pair, .client = try .create(gpa, cols, rows), .reference = try .create(gpa, cols, rows), .solo = try .create(gpa, cols, rows), .ahead = try .create(gpa, cols, rows), .alone = undefined, .stream = stream };
     try self.alone.start(gpa, cols, rows);
     defer {
         self.alone.stop();
@@ -382,9 +438,7 @@ fn case(gpa: mem.Allocator, seed: u64, stream: []const u8, cols: u16, rows: u16,
     }
     self.run(wild) catch |err| switch (err) {
         error.Done => {},
-        error.Unrepairable => tally.unrepairable += 1,
         else => {
-            if (err == error.Failed) self.equal(&mirror.newest.terminal, &mirror.user.side.terminal, .{}, "patched copy") catch {};
             const from = self.at -| 400;
             say("seed {d}, {d}x{d}, position {d} of {d}: {t}\nhistory: {s}\nbytes from {d}: {f}\n", .{ seed, cols, rows, self.at, stream.len, err, self.history.items[self.history.items.len -| 3000..], from, std.ascii.hexEscape(stream[from..@min(stream.len, @max(self.at, self.fed) + 40)], .lower) });
             return err;
@@ -579,8 +633,8 @@ const Film = struct {
 // most one record more, which needs receipts, not a full socket buffer.
 fn simulate(gpa: mem.Allocator, film: *const Film, rate: u64, way: Way, tally: *Tally) !struct { sent: u64, shown: f64, age: f64, oldest: f64 } {
     const flying = rate * round_trip / 8 / 1_000_000; // bytes within one round trip
-    const mirror = try Mirror.create(gpa, 160, 50);
-    defer mirror.destroy();
+    const pair = try open(gpa, 160, 50);
+    defer close(gpa, pair);
     const End = struct { time: u64, position: usize, size: u64 };
     var air: std.ArrayList(End) = .empty;
     defer air.deinit(gpa);
@@ -616,7 +670,7 @@ fn simulate(gpa: mem.Allocator, film: *const Film, rate: u64, way: Way, tally: *
                 delay += tick;
                 break;
             }
-            if (way == .skipping) mirror.feed(film.bytes.items[made..next.end]);
+            if (way == .skipping) pair.feed(film.bytes.items[made..next.end]);
             made = next.end;
             piece += 1;
             while (made_frames < film.frames.items.len and film.frames.items[made_frames].end <= made) : (made_frames += 1) made_at[made_frames] = now;
@@ -632,15 +686,15 @@ fn simulate(gpa: mem.Allocator, film: *const Film, rate: u64, way: Way, tally: *
         }
         while (unconfirmed <= flying) {
             if (patch_at == patch.items.len and way == .skipping and made - at > flying and at >= again) {
-                const got = mirror.catchUp(film.bytes.items[at..@min(made, at + 65536)], if (held) |since| now - since > 100_000 else false);
+                const got = pair.catchUp(film.bytes.items[at..@min(made, at + 65536)], if (held) |since| now - since > 100_000 else false);
                 patch.clearRetainingCapacity();
                 patch_at = 0;
-                try patch.appendSlice(gpa, mirror.user.out.items);
+                try patch.appendSlice(gpa, pair.shown.out.items);
                 if (got.refused == null) tally.skipped += got.position - at;
                 at = @intCast(got.position);
                 if (got.refused) |reason| {
                     tally.refused[@backingInt(reason)] += 1;
-                    if (reason == .frame) {
+                    if (reason == .soon) {
                         held = held orelse now;
                         if (patch.items.len == 0) break;
                     } else again = @intCast(got.again);
@@ -662,7 +716,7 @@ fn simulate(gpa: mem.Allocator, film: *const Film, rate: u64, way: Way, tally: *
             } else {
                 at += raw.len;
                 position = at;
-                if (way == .skipping) mirror.served(raw);
+                if (way == .skipping) pair.served(raw);
             }
             var packed_buf: [16384]u8 = undefined;
             const size = header + if (way == .exact) raw.len else @import("block").encode(&packed_buf, raw) orelse raw.len;
@@ -689,25 +743,23 @@ fn measure(gpa: mem.Allocator, io: std.Io, dir: []const u8) !void {
     say("Sequences that stop a skip once, by program:\n", .{});
     for (programs) |name| {
         const all = try plain(gpa, load(gpa, io, dir, name) catch continue);
-        const mirror = try Mirror.create(gpa, 160, 50);
-        defer mirror.destroy();
-        var count: [reasons.len]usize = @splat(0);
+        const pair = try open(gpa, 160, 50);
+        defer close(gpa, pair);
+        var count: usize = 0;
         const some = all[0..@min(all.len, 3_000_000)];
         for (some) |*byte| {
-            const before = mirror.lost_at;
-            mirror.feed(byte[0..1]);
-            if (mirror.lost_at != before) count[@backingInt(mirror.lost)] += 1;
+            const before = pair.newest.lost_at;
+            pair.feed(byte[0..1]);
+            if (pair.newest.lost_at != before) count += 1;
         }
-        say("{s}, {d} kB:", .{ name, some.len / 1000 });
-        for (reasons, count) |reason, n| if (n != 0) say(" {s} {d}", .{ reason, n });
-        say("\n", .{});
+        say("{s}, {d} kB: {d}\n", .{ name, some.len / 1000, count });
     }
     say("Age: how long the oldest picture that the user has not seen yet has been waiting.\n", .{});
     say("| program | Mbit/s | way | kB sent | pictures/s | age ms, mean | age ms, max |\n|---|---:|---|---:|---:|---:|---:|\n", .{});
     for (programs) |name| {
         const film: Film = try .load(gpa, load(gpa, io, dir, name) catch continue, name[0] != 'p' and name[0] != 'd');
         var tally: Tally = .{};
-        for ([_]u64{ 500_000, 2_000_000, 10_000_000 }) |rate| for ([_]Way{ .exact, .compressed, .skipping }) |way| {
+        for ([_]u64{ 100_000, 500_000, 2_000_000, 10_000_000 }) |rate| for ([_]Way{ .exact, .compressed, .skipping }) |way| {
             const r = try simulate(gpa, &film, rate, way, &tally);
             say("| {s} | {d} | {t} | {d} | {d:.1} | {d:.0} | {d:.0} |\n", .{ name, @as(f64, @floatFromInt(rate)) / 1e6, way, r.sent / 1000, r.shown, r.age, r.oldest });
         };
@@ -719,42 +771,42 @@ fn measure(gpa: mem.Allocator, io: std.Io, dir: []const u8) !void {
         const all = film.bytes.items;
         var spent: [2]u64 = undefined;
         inline for (&spent, .{ "feed", "served" }) |*time, method| {
-            const mirror = try Mirror.create(gpa, 160, 50);
-            defer mirror.destroy();
+            const pair = try open(gpa, 160, 50);
+            defer close(gpa, pair);
             const before = clock();
             for (0..3) |_| {
                 var rest: []const u8 = all;
                 while (rest.len != 0) {
                     const n = @min(rest.len, 16384);
-                    @field(Mirror, method)(mirror, rest[0..n]);
+                    @field(Pair, method)(pair, rest[0..n]);
                     rest = rest[n..];
                 }
             }
             time.* = clock() - before;
         }
         // One patch for each picture, as on a line that is a little too slow.
-        const mirror = try Mirror.create(gpa, 160, 50);
-        defer mirror.destroy();
+        const pair = try open(gpa, 160, 50);
+        defer close(gpa, pair);
         var total: u64 = 0;
         var most: u64 = 0;
         var count: u64 = 0;
         var size: u64 = 0;
         var from: usize = 0;
         for (film.frames.items) |frame| {
-            mirror.feed(all[from..frame.end]);
+            pair.feed(all[from..frame.end]);
             from = frame.end;
-            const at: usize = @intCast(mirror.user.side.at);
+            const at: usize = @intCast(pair.shown.at);
             const before = clock();
-            const got = mirror.catchUp(all[at..@min(from, at + 65536)], true);
+            const got = pair.catchUp(all[at..@min(from, at + 65536)], true);
             const time = clock() - before;
             if (got.refused != null) {
-                mirror.served(all[@intCast(got.position)..from]);
+                pair.served(all[@intCast(got.position)..from]);
                 continue;
             }
             total += time;
             most = @max(most, time);
             count += 1;
-            size += mirror.user.out.items.len;
+            size += pair.shown.out.items.len;
         }
         const megabytes = @as(f64, @floatFromInt(all.len)) * 3 / 1e6;
         const n = @as(f64, @floatFromInt(@max(count, 1)));

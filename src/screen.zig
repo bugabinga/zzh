@@ -1,489 +1,115 @@
-//! Skips outdated output. Two terminals run here: the newest has seen all PTY
-//! output, the shown one is what the user's terminal has been given. A patch is
-//! a VT sequence that turns the shown screen into the newest one.
+//! Skips outdated output. One terminal reads all PTY output, another only what
+//! the user's terminal was given. A patch paints the difference between two.
 //!
-//! Every patch is also fed to our own shown terminal, step by step. Later steps
-//! look at what earlier steps really did, and nothing leaves before both
-//! terminals are equal. What a repaint would lose is refused or sent verbatim.
+//! The shown terminal executes every patch before it leaves, and both must then
+//! be equal. That check replaces knowledge about rare cases: they are refused.
 const std = @import("std");
 const ghostty = @import("ghostty-vt");
 const mem = std.mem;
 const meta = std.meta;
 const Action = ghostty.StreamAction;
+const Terminal = ghostty.Terminal;
+const Screen = ghostty.Screen;
 const Style = ghostty.Style;
 const Cell = ghostty.Cell;
-const Screen = ghostty.Screen;
-const Key = ghostty.ScreenSet.Key;
 const esc = 0x1b;
+const longest = 65536; // of a sequence that we keep
 
 /// Why there is no patch. The order is part of the companion's protocol.
 pub const Reason = enum(u8) {
-    /// The newest or the shown output ends inside a sequence that has begun to act.
-    sequence,
-    /// The program is drawing a synchronized frame. Ask again when it is complete.
-    frame,
-    /// Lines went into the user's scrollback, or may have.
-    scroll,
-    /// Only the user's terminal can answer, and the answer depends on the moment.
-    query,
-    /// An image or another string that only the user's terminal understands.
-    string,
-    /// A sequence or a mode that Ghostty does not know.
-    unknown,
-    /// A reset, saved modes, a status line, shell prompt marks and other rarities.
-    rare,
-    /// The screen may hold something we cannot see. Until it is cleared.
+    /// The output stopped at an awkward point. Ask again after more of it.
+    soon,
+    /// Only exact bytes do what the program asked for, up to `again`.
+    exact,
+    /// The screen may hold something unknown to us, until it is cleared.
     blind,
-    /// The user's terminal has reflowed the primary screen in its own way.
-    resized,
-    /// Painting would break a line that the terminal wrapped itself.
-    wrapped,
-    /// A cursor state that no portable sequence reproduces.
-    cursor,
-    /// Too much to repeat verbatim.
-    big,
-    /// The patch did not work here. This companion is of no more use.
+    /// The patch was wrong. Possible again when the user has seen everything.
     failed,
 };
 
-/// Every answer comes with bytes in `out`, possibly none. The user's terminal
-/// must get them next, whatever the answer says.
+/// Every answer comes with bytes in `out`. The user's terminal must get them
+/// next, whatever the answer says. Then exact output continues at `position`.
 pub const Answer = struct {
-    /// Exact output continues here after those bytes.
     position: u64,
     refused: ?Reason = null,
-    /// After a refusal: asking before the terminal got this far is useless.
     again: u64 = 0,
 };
 
+// Ghostty's own handler does the work. This one notes what a repaint would lose.
 const Handler = struct {
-    terminal: *ghostty.Terminal,
-    newest: bool,
-    // About the current sequence or run of text.
-    acted: bool = false,
-    verbatim: bool = false,
-    lost: ?Reason = null,
-    blind: bool = false,
-    cleared: bool = false,
-    // About the whole session.
-    printed: ?[2]u16 = null, // where the last character left the cursor
-    homed: bool = true, // absolute position since the last resize
-    frames: bool = false, // the program uses synchronized output
-    odd: bool = false, // state that no patch can carry
+    inner: ghostty.TerminalStream.Handler,
+    saw: struct {
+        anything: bool = false,
+        verbatim: bool = false,
+        lost: bool = false,
+        image: bool = false,
+        cleared: bool = false,
+    } = .{},
 
-    pub fn deinit(_: *Handler) void {}
-
+    pub fn deinit(self: *Handler) void {
+        self.inner.deinit();
+    }
     pub fn vtPrintAscii(self: *Handler, bytes: []const u8) void {
-        const top = self.edge();
-        self.acted = true;
-        self.terminal.printSliceAscii(bytes) catch {};
-        self.remember();
-        self.compare(top);
+        self.saw.anything = true;
+        self.inner.vtPrintAscii(bytes);
     }
     pub fn vt(self: *Handler, comptime action: Action.Tag, value: Action.Value(action)) void {
-        const top = self.edge();
-        self.acted = true;
-        self.act(action, value) catch {};
-        if (action == .print or action == .print_slice or action == .print_repeat) self.remember();
-        self.compare(top);
-    }
-
-    fn remember(self: *Handler) void {
-        const c = &self.terminal.screens.active.cursor;
-        self.printed = .{ c.x, c.y };
-    }
-    /// A repetition or an accent may follow: the cursor has not moved since.
-    pub fn typing(self: *const Handler) bool {
-        const c = &self.terminal.screens.active.cursor;
-        const at = self.printed orelse return false;
-        return at[0] == c.x and at[1] == c.y;
-    }
-
-    // The first visible line moves exactly when a line enters the scrollback.
-    // One action scrolls less than a page, so an equal pin means no scrolling.
-    fn edge(self: *Handler) ?ghostty.Pin {
-        if (!self.newest or self.terminal.screens.active_key != .primary) return null;
-        return self.terminal.screens.active.pages.getTopLeft(.active);
-    }
-    fn compare(self: *Handler, before: ?ghostty.Pin) void {
-        const old = before orelse return;
-        const now = self.terminal.screens.get(.primary).?.pages.getTopLeft(.active);
-        if (old.node != now.node or old.y != now.y) self.lose(.scroll);
-    }
-    fn lose(self: *Handler, reason: Reason) void {
-        self.lost = self.lost orelse reason;
-    }
-
-    fn color(self: *Handler, target: ghostty.osc.color.Target, value: ?ghostty.color.RGB) void {
-        const colors = &self.terminal.colors;
-        switch (target) {
-            .palette => |i| if (value) |v| colors.palette.set(i, v) else colors.palette.reset(i),
-            .dynamic => |which| switch (which) {
-                .foreground => colors.foreground.override = value,
-                .background => colors.background.override = value,
-                .cursor => colors.cursor.override = value,
-                else => {},
-            },
-            .special => {},
-        }
-    }
-
-    fn mode(self: *Handler, m: ghostty.Mode, on: bool) !void {
-        const t = self.terminal;
-        const flags = &t.flags;
-        t.modes.set(m, on);
-        switch (m) {
-            .origin => t.setCursorPos(1, 1),
-            .enable_left_and_right_margin => if (!on) {
-                t.scrolling_region.left = 0;
-                t.scrolling_region.right = t.cols - 1;
-            },
-            .alt_screen_save_cursor_clear_enter => {
-                // Ghostty clears with a color that it left there, others with this one.
-                const old = t.screens.get(.alternate);
-                if (on and (t.screens.active.cursor.style.bg_color != Style.Color.none or
-                    (old != null and old.?.cursor.style.bg_color != Style.Color.none))) self.blind = true;
-                try t.switchScreenMode(.@"1049", on);
-                if (on) self.cleared = true;
-            },
-            // These two leave old text on a screen that nobody sees.
-            .alt_screen_legacy, .alt_screen => {
-                try t.switchScreenMode(if (m == .alt_screen) .@"1047" else .@"47", on);
-                self.odd = true;
-            },
-            .save_cursor => if (on) t.saveCursor() else t.restoreCursor(),
-            .@"132_column", .enable_mode_3 => {
-                self.odd = true;
-                self.lose(.rare);
-            },
-            .mouse_event_x10 => flags.mouse_event = if (on) .x10 else .none,
-            .mouse_event_normal => flags.mouse_event = if (on) .normal else .none,
-            .mouse_event_button => flags.mouse_event = if (on) .button else .none,
-            .mouse_event_any => flags.mouse_event = if (on) .any else .none,
-            .mouse_format_utf8 => flags.mouse_format = if (on) .utf8 else .x10,
-            .mouse_format_sgr => flags.mouse_format = if (on) .sgr else .x10,
-            .mouse_format_urxvt => flags.mouse_format = if (on) .urxvt else .x10,
-            .mouse_format_sgr_pixels => flags.mouse_format = if (on) .sgr_pixels else .x10,
-            .synchronized_output => self.frames = true,
-            else => {},
-        }
-    }
-
-    // No else: a new Ghostty action must get a decision here.
-    inline fn act(self: *Handler, comptime action: Action.Tag, value: Action.Value(action)) !void {
-        const t = self.terminal;
+        // A new Ghostty has to be looked through for actions like these.
+        comptime std.debug.assert(@typeInfo(Action.Tag).@"enum".field_names.len == 109);
+        const screens = &self.inner.terminal.screens;
+        self.saw.anything = true;
         switch (action) {
-            .print => try t.print(value.cp),
-            .print_slice => try t.printSlice(value.cps),
-            .print_repeat => {
-                if (value > 4096) self.lose(.scroll); // might scroll whole pages
-                try t.printRepeat(value);
-            },
-            .backspace => t.backspace(),
-            .carriage_return => t.carriageReturn(),
-            .linefeed => try t.linefeed(),
-            .index => try t.index(),
-            .next_line => {
-                try t.index();
-                t.carriageReturn();
-            },
-            .reverse_index => t.reverseIndex(),
-            .back_index => t.backIndex(),
-            .forward_index => t.forwardIndex(),
-            .cursor_up => t.cursorUp(value.value),
-            .cursor_down => t.cursorDown(value.value),
-            .cursor_left => t.cursorLeft(value.value),
-            .cursor_right => t.cursorRight(value.value),
-            .cursor_pos => {
-                t.setCursorPos(value.row, value.col);
-                self.homed = true;
-            },
-            .cursor_col => t.setCursorCol(value.value),
-            .cursor_row => t.setCursorRow(value.value),
-            .cursor_col_relative => t.cursorColRelative(value.value),
-            .cursor_row_relative => t.cursorRowRelative(value.value),
-            .cursor_style => t.setCursorStyle(value),
-            .erase_display_below => t.eraseDisplay(.below, value),
-            .erase_display_above => t.eraseDisplay(.above, value),
-            .erase_display_complete => {
-                // Several terminals first move the primary screen into the scrollback.
-                if (t.screens.active_key == .primary) self.lose(.scroll);
-                if (self.homed or t.screens.active_key == .alternate) self.cleared = true;
-                t.eraseDisplay(.complete, value);
-            },
-            .erase_display_scroll_complete => {
-                self.lose(.scroll);
-                t.eraseDisplay(.scroll_complete, value);
-            },
-            .erase_display_scrollback => {
-                // On the alternate screen some terminals keep the scrollback, and
-                // a patch might repeat this before it gets there.
-                if (t.screens.active_key == .primary) self.verbatim = true else self.lose(.scroll);
-                t.eraseDisplay(.scrollback, value);
-            },
-            .erase_line_right => t.eraseLine(.right, value),
-            .erase_line_left => t.eraseLine(.left, value),
-            .erase_line_complete => t.eraseLine(.complete, value),
-            .erase_line_right_unless_pending_wrap => t.eraseLine(.right_unless_pending_wrap, value),
-            .delete_chars => t.deleteChars(value),
-            .erase_chars => t.eraseChars(value),
-            .insert_lines => t.insertLines(value),
-            .insert_blanks => t.insertBlanks(value),
-            .insert_columns => t.insertColumns(value),
-            .delete_columns => t.deleteColumns(value),
-            .delete_lines => t.deleteLines(value),
-            .scroll_up => try t.scrollUp(value),
-            .scroll_down => t.scrollDown(value),
-            .horizontal_tab => for (0..@min(value, t.cols)) |_| t.horizontalTab(),
-            .horizontal_tab_back => for (0..@min(value, t.cols)) |_| t.horizontalTabBack(),
-            .tab_clear_current => t.tabClear(.current),
-            .tab_clear_all => t.tabClear(.all),
-            .tab_set => t.tabSet(),
-            .tab_reset => t.tabReset(),
-            .set_mode => try self.mode(value.mode, true),
-            .reset_mode => try self.mode(value.mode, false),
-            .restore_mode => try self.mode(value.mode, t.modes.restore(value.mode)),
-            .save_mode => {
-                t.modes.save(value.mode);
-                self.lose(.rare);
-            },
-            .top_and_bottom_margin => t.setTopAndBottomMargin(value.top_left, value.bottom_right),
-            .left_and_right_margin => t.setLeftAndRightMargin(value.top_left, value.bottom_right),
-            .left_and_right_margin_ambiguous => if (t.modes.get(.enable_left_and_right_margin))
-                t.setLeftAndRightMargin(0, 0)
-            else
-                t.saveCursor(),
-            .save_cursor => t.saveCursor(),
-            .restore_cursor => t.restoreCursor(),
-            .invoke_charset => t.invokeCharset(value.bank, value.charset, value.locking),
-            .configure_charset => t.configureCharset(value.slot, value.charset),
-            .set_attributes => try t.setAttributes(value.parser()),
-            .kitty_keyboard_push => t.screens.active.kitty_keyboard.push(value.flags),
-            .kitty_keyboard_pop => t.screens.active.kitty_keyboard.pop(value),
-            .kitty_keyboard_set => t.screens.active.kitty_keyboard.set(.set, value.flags),
-            .kitty_keyboard_set_or => t.screens.active.kitty_keyboard.set(.@"or", value.flags),
-            .kitty_keyboard_set_not => t.screens.active.kitty_keyboard.set(.not, value.flags),
-            .decaln => try t.decaln(),
-            .start_hyperlink => try t.screens.active.startHyperlink(value.uri, value.id),
-            .end_hyperlink => t.screens.active.endHyperlink(),
+            // OSC. Model.finish decides about them by number.
+            .window_title, .report_pwd, .show_desktop_notification, .progress_report, .program_status => {},
+            .clipboard_contents, .kitty_clipboard, .kitty_dnd, .mouse_shape, .mouse_shape_reset => {},
+            .color_operation, .kitty_color_report, .semantic_prompt, .osc_unknown => {},
 
-            // Independent of the screen. Send them as they are, in their order.
-            .window_title => {
-                try t.setTitle(value.title);
-                self.verbatim = true;
-            },
-            .report_pwd => {
-                try t.setPwd(value.url);
-                self.verbatim = true;
-            },
-            .mouse_shape, .mouse_shape_reset => {
-                t.mouse_shape = if (action == .mouse_shape) value else .text;
-                self.verbatim = true;
-            },
-            .color_operation => {
-                self.verbatim = true;
-                var it = value.requests.constIterator(0);
-                while (it.next()) |request| switch (request.*) {
-                    .set => |set| self.color(set.target, set.color),
-                    .reset => |target| self.color(target, null),
-                    .reset_palette => t.colors.palette.resetAll(),
-                    .query, .reset_special => {},
-                };
-            },
-            .kitty_color_report => {
-                self.verbatim = true;
-                for (value.list.items) |request| switch (request) {
-                    .query => {},
-                    inline .set, .reset => |v, tag| {
-                        const which = if (tag == .set) v.key else v;
-                        const rgb = if (tag == .set) v.color else null;
-                        switch (which) {
-                            .palette => |i| self.color(.{ .palette = i }, rgb),
-                            .special => |special| switch (special) {
-                                .foreground => self.color(.{ .dynamic = .foreground }, rgb),
-                                .background => self.color(.{ .dynamic = .background }, rgb),
-                                .cursor => self.color(.{ .dynamic = .cursor }, rgb),
-                                else => {},
-                            },
-                        }
-                    },
-                };
-            },
+            // Independent of the screen: sent as they are.
+            .bell, .title_push, .title_pop, .xtversion, .device_attributes, .size_report, .mouse_shift_capture => self.saw.verbatim = true,
             .modify_key_format => {
-                t.flags.modify_other_keys_2 = value == .other_keys_numeric;
-                self.verbatim = true;
+                self.inner.vt(action, value);
+                self.saw.verbatim = true;
             },
-            .mouse_shift_capture => {
-                t.flags.mouse_shift_capture = if (value) .true else .false;
-                self.verbatim = true;
-            },
-            .bell,
-            .title_push,
-            .title_pop,
-            .show_desktop_notification,
-            .progress_report,
-            .program_status,
-            .clipboard_contents,
-            .kitty_clipboard,
-            .xtversion,
-            .device_attributes,
-            .size_report,
-            => self.verbatim = true,
             .device_status => switch (value.request) {
-                .operating_status, .color_scheme => self.verbatim = true,
-                else => self.lose(.query),
+                .operating_status, .color_scheme => self.saw.verbatim = true,
+                else => self.saw.lost = true,
+            },
+            .erase_display_scrollback => if (screens.active_key == .primary) {
+                self.saw.verbatim = true;
+            } else {
+                self.saw.lost = true;
             },
 
-            .enquiry,
-            .request_mode,
-            .request_mode_unknown,
-            .request_xt_checksum,
-            .kitty_keyboard_query,
-            .modify_key_query,
-            => self.lose(.query),
-            // Ghostty may drop an image here, but the user's terminal draws it.
+            // The answer depends on the moment, or only the user's terminal understands.
+            .enquiry, .request_mode, .request_mode_unknown, .request_xt_checksum => self.saw.lost = true,
+            .kitty_keyboard_query, .modify_key_query, .resize_window, .xt_checksum_extension => self.saw.lost = true,
+            .dcs_put, .dcs_unhook, .apc_start, .apc_put, .apc_put_slice, .apc_end => self.saw.lost = true,
             .dcs_hook => {
-                if (value.final == 'q' and value.intermediates.len == 0) self.blind = true;
-                self.lose(.string);
+                self.saw.lost = true;
+                self.saw.image = value.final == 'q' and value.intermediates.len == 0;
             },
-            .dcs_put, .dcs_unhook, .apc_start, .apc_put, .apc_put_slice, .apc_end => self.lose(.string),
-            .kitty_dnd, .osc_unknown => self.lose(.string),
-            .semantic_prompt => {
-                // Some terminals begin a new line here, others do not.
-                if (t.screens.active.cursor.x != 0) self.blind = true;
-                self.lose(.rare);
+            .save_mode, .soft_reset, .full_reset => {
+                self.inner.vt(action, value);
+                self.saw.lost = true;
+                self.saw.cleared = action == .full_reset;
             },
-            .resize_window, .xt_checksum_extension => self.lose(.rare),
-            .protected_mode_off => t.setProtectedMode(.off), // odd before, odd after
-            .protected_mode_iso, .protected_mode_dec => {
-                t.setProtectedMode(if (action == .protected_mode_iso) .iso else .dec);
-                self.odd = true;
+            .erase_display_complete, .erase_display_scroll_complete => {
+                // Several terminals first move the primary screen into the scrollback.
+                const primary = screens.active_key == .primary;
+                const cursor = &screens.active.cursor;
+                self.saw.lost = primary;
+                self.saw.cleared = !primary or (cursor.x == 0 and cursor.y == 0);
+                self.inner.vt(action, value);
             },
-            .active_status_display => {
-                t.status_display = value;
-                self.odd = true;
+            .set_mode => {
+                self.inner.vt(action, value);
+                self.saw.cleared = value.mode == .alt_screen_save_cursor_clear_enter;
             },
-            .soft_reset => {
-                t.softReset();
-                self.lose(.rare);
-            },
-            .full_reset => {
-                t.fullReset();
-                self.homed = true;
-                self.cleared = true;
-                self.lose(.rare);
-            },
+            else => self.inner.vt(action, value),
         }
     }
 };
 const Stream = ghostty.Stream(Handler);
-
-const Side = struct {
-    terminal: ghostty.Terminal,
-    stream: Stream,
-    /// All output so far. Everything before `base` is complete, and `pending`
-    /// is the rest: the start of a sequence or of a character.
-    at: u64 = 0,
-    base: u64 = 0,
-    open: bool = false,
-    pending: std.ArrayList(u8) = .empty,
-    broken: bool = false,
-
-    fn start(self: *Side, gpa: mem.Allocator, cols: u16, rows: u16, newest: bool) !void {
-        self.at = 0;
-        self.base = 0;
-        self.open = false;
-        self.pending = .empty;
-        self.broken = false;
-        // Zero would disable the scrollback and with it the check for scrolling.
-        self.terminal = try .init(std.Io.failing, gpa, .{ .cols = cols, .rows = rows, .max_scrollback_bytes = 1 });
-        self.stream = .init(.{ .allocator = gpa, .handler = .{ .terminal = &self.terminal, .newest = newest } });
-        self.stream.parser.osc_parser.max_allocating_bytes = longest;
-    }
-    fn stop(self: *Side, gpa: mem.Allocator) void {
-        self.stream.deinit();
-        self.terminal.deinit(gpa);
-        self.pending.deinit(gpa);
-    }
-    fn advance(side: *Side, watch: ?*Mirror, input: []const u8) void {
-        const stream = &side.stream;
-        const h = &stream.handler;
-        var rest = input;
-        while (rest.len != 0) {
-            if (side.open) {
-                var n: usize = 0;
-                while (n < rest.len) {
-                    stream.next(rest[n]);
-                    n += 1;
-                    if (stream.ground()) break;
-                }
-                side.at += n;
-                const whole = side.pending.items.len == 0 and stream.ground();
-                if (!whole) side.collect(rest[0..n]);
-                if (!stream.ground()) return;
-                if (watch) |mirror| mirror.finish(if (whole) rest[0..n] else side.pending.items);
-                side.pending.clearRetainingCapacity();
-                side.open = false;
-                side.base = side.at;
-                rest = rest[n..];
-                continue;
-            }
-            const n = mem.findScalar(u8, rest, esc) orelse rest.len;
-            begin(h);
-            if (n != 0) {
-                side.run(rest[0..n]);
-                if (watch) |mirror| if (h.verbatim) {
-                    for (rest[0..n], 1..) |byte, end| if (byte == 7) mirror.repeat(side.at + end, "\x07");
-                };
-                const before = side.at;
-                side.at += n;
-                if (watch) |mirror| if (h.lost) |reason| mirror.lose(reason);
-                if (stream.ground()) {
-                    side.base = side.at;
-                    side.pending.clearRetainingCapacity();
-                } else {
-                    // The last character is incomplete and may be older than this piece.
-                    const lead = mem.findLastAny(u8, rest[0..n], &leads);
-                    if (lead) |i| {
-                        side.base = before + i;
-                        side.pending.clearRetainingCapacity();
-                    }
-                    side.collect(rest[lead orelse 0 .. n]);
-                }
-                rest = rest[n..];
-                begin(h);
-            }
-            if (rest.len == 0) return;
-            side.open = true;
-            side.pending.clearRetainingCapacity();
-        }
-    }
-    const leads = blk: {
-        var result: [64]u8 = undefined;
-        for (&result, 0xc0..) |*c, i| c.* = i;
-        break :blk result;
-    };
-    fn begin(h: *Handler) void {
-        h.acted = false;
-        h.verbatim = false;
-        h.lost = null;
-        h.blind = false;
-        h.cleared = false;
-    }
-    fn collect(side: *Side, piece: []const u8) void {
-        const room = longest - side.pending.items.len;
-        side.pending.appendSlice(side.terminal.gpa(), piece[0..@min(room, piece.len)]) catch {
-            side.broken = true;
-        };
-    }
-    noinline fn run(self: *Side, bytes: []const u8) void {
-        self.stream.nextSlice(bytes);
-    }
-};
-
-/// Exact bytes that a patch repeats. `end` is their position in the output.
-const Verbatim = struct { end: u64, len: usize };
-const longest = 65536;
 
 const Row = struct {
     page: *ghostty.Page,
@@ -500,95 +126,77 @@ const Row = struct {
         return if (cell.style_id == 0) .{} else self.page.styles.get(self.page.memory, cell.style_id).*;
     }
     // An empty cell shows nothing but its background.
-    fn background(self: Row, cell: *const Cell) Style.Color {
-        return switch (cell.content_tag) {
+    fn background(self: Row, cell: *const Cell) Style {
+        const rgb = cell.content.color_rgb;
+        return .{ .bg_color = switch (cell.content_tag) {
             .bg_color_palette => .palette(cell.content.color_palette.data),
-            .bg_color_rgb => .rgb(.{ .r = cell.content.color_rgb.r, .g = cell.content.color_rgb.g, .b = cell.content.color_rgb.b }),
+            .bg_color_rgb => .rgb(.{ .r = rgb.r, .g = rgb.g, .b = rgb.b }),
             else => self.style(cell).bg_color,
-        };
+        } };
     }
-    fn link(self: Row, cell: *const Cell) ?Link {
-        if (!cell.hyperlink) return null;
-        const id = self.page.lookupHyperlink(cell) orelse return null;
+    fn link(self: Row, cell: *const Cell) Link {
+        const id = self.page.lookupHyperlink(cell) orelse return .{};
         const entry = self.page.hyperlink_set.get(self.page.memory, id);
         return .{ .uri = entry.uri.slice(self.page.memory), .id = switch (entry.id) {
             .explicit => |s| s.slice(self.page.memory),
             .implicit => "",
         } };
     }
-    fn combining(self: Row, cell: *const Cell) []const u21 {
+    fn accents(self: Row, cell: *const Cell) []const u21 {
         return if (cell.hasGrapheme()) self.page.lookupGrapheme(cell) orelse &.{} else &.{};
+    }
+
+    fn sameCell(a: Row, b: Row, x: usize) bool {
+        const p = &a.cells[x];
+        const q = &b.cells[x];
+        if (p.style_id == 0 and @as(u64, @bitCast(p.*)) == @as(u64, @bitCast(q.*)) and !p.hyperlink and !p.hasGrapheme()) return true;
+        if ((p.wide == .spacer_tail) != (q.wide == .spacer_tail)) return false;
+        if (p.wide == .spacer_tail) return true; // the wide half speaks for both
+        if (!p.hasText()) return !q.hasText() and a.background(p).eql(b.background(q));
+        return q.hasText() and p.codepoint() == q.codepoint() and (p.wide == .wide) == (q.wide == .wide) and
+            a.style(p).eql(b.style(q)) and mem.eql(u21, a.accents(p), b.accents(q)) and a.link(p).eql(b.link(q));
+    }
+    fn same(a: Row, b: Row) bool {
+        for (0..a.cells.len) |x| if (!a.sameCell(b, x)) return false;
+        return true;
     }
 };
 const Link = struct {
-    uri: []const u8,
-    id: []const u8,
+    uri: []const u8 = "",
+    id: []const u8 = "",
 
-    fn eql(a: ?Link, b: ?Link) bool {
-        const x = a orelse return b == null;
-        const y = b orelse return false;
-        return mem.eql(u8, x.uri, y.uri) and mem.eql(u8, x.id, y.id);
-    }
-    fn ofCursor(screen: *const Screen) ?Link {
-        const h = screen.cursor.hyperlink orelse return null;
-        return .{ .uri = h.uri, .id = switch (h.id) {
-            .explicit => |s| s,
-            .implicit => "",
-        } };
+    fn eql(a: Link, b: Link) bool {
+        return mem.eql(u8, a.uri, b.uri) and mem.eql(u8, a.id, b.id);
     }
 };
 
-fn sameCell(a: Row, b: Row, x: usize) bool {
-    const p = &a.cells[x];
-    const q = &b.cells[x];
-    if ((p.wide == .spacer_tail) != (q.wide == .spacer_tail)) return false;
-    if (p.wide == .spacer_tail) return true; // the wide half speaks for both
-    if (!p.hasText()) return !q.hasText() and a.background(p) == b.background(q);
-    return q.hasText() and p.codepoint() == q.codepoint() and (p.wide == .wide) == (q.wide == .wide) and
-        a.style(p).eql(b.style(q)) and mem.eql(u21, a.combining(p), b.combining(q)) and Link.eql(a.link(p), b.link(q));
-}
-fn sameRow(a: Row, b: Row) bool {
-    const plain = !(a.head.managedMemory() or b.head.managedMemory());
-    // A small build of mem.eql would compare byte by byte.
-    if (plain) for (a.cells, b.cells) |p, q| {
-        if (@as(u64, @bitCast(p)) != @as(u64, @bitCast(q))) break;
-    } else return true;
-    // Both terminals number their styles alone, and neighbors often share one.
-    var known: [2]u16 = .{ 0, 0 };
-    for (a.cells, b.cells, 0..) |*p, *q, x| {
-        const simple = look(p) == look(q) and !p.hyperlink and !q.hyperlink and !p.hasGrapheme();
-        if (simple and p.style_id == known[0] and q.style_id == known[1]) continue;
-        if (!sameCell(a, b, x)) return false;
-        if (simple and p.hasText()) known = .{ p.style_id, q.style_id };
+fn sameScreen(a: *const Screen, b: *const Screen, primary: bool) bool {
+    if (a == b) return true;
+    if (!sameSaved(a, b) or !meta.eql(a.kitty_keyboard, b.kitty_keyboard)) return false;
+    for (0..a.pages.rows) |y| {
+        const p: Row = .of(a, y);
+        const q: Row = .of(b, y);
+        if (!p.same(q) or (primary and p.head.wrap != q.head.wrap)) return false;
     }
     return true;
-}
-// A cell without what only its own terminal understands.
-fn look(cell: *const Cell) u64 {
-    var copy = cell.*;
-    copy.style_id = 0;
-    copy.protected = false;
-    copy.semantic_content = .output;
-    if (copy.wide == .spacer_head) copy.wide = .narrow;
-    return @bitCast(copy);
-}
-
-fn plainSet(set: ghostty.Charset) bool {
-    return set == .utf8 or set == .ascii;
-}
-fn sameCharset(a: *const @FieldType(Screen, "charset"), b: *const @FieldType(Screen, "charset")) bool {
-    inline for (.{ "g0", "g1", "g2", "g3" }) |slot| {
-        const x = @field(a.charsets, slot);
-        const y = @field(b.charsets, slot);
-        if (x != y and !(plainSet(x) and plainSet(y))) return false;
-    }
-    return a.gl == b.gl;
 }
 fn sameSaved(a: *const Screen, b: *const Screen) bool {
     const x = a.saved_cursor orelse return b.saved_cursor == null;
     const y = b.saved_cursor orelse return false;
     return x.x == y.x and x.y == y.y and x.style.eql(y.style) and x.pending_wrap == y.pending_wrap and
-        x.origin == y.origin and sameCharset(&x.charset, &y.charset);
+        x.origin == y.origin and plainSet(x.charset) == plainSet(y.charset) and meta.eql(sets(x.charset), sets(y.charset));
+}
+// What designates the character sets G1 to G3. G0 is plain when we paint.
+fn sets(c: @FieldType(Screen, "charset")) [9]u8 {
+    var result = "\x1b)B\x1b*B\x1b+B".*;
+    for ([_]ghostty.Charset{ c.charsets.g1, c.charsets.g2, c.charsets.g3 }, 0..) |set, i| {
+        if (set == .dec_special) result[i * 3 + 2] = '0';
+        if (set == .british) result[i * 3 + 2] = 'A';
+    }
+    return result;
+}
+fn plainSet(c: @FieldType(Screen, "charset")) bool {
+    return c.gl == .G0 and c.single_shift == null and (c.charsets.g0 == .utf8 or c.charsets.g0 == .ascii);
 }
 
 const Bits = @Int(.unsigned, @bitSizeOf(ghostty.ModePacked));
@@ -603,955 +211,616 @@ fn modeBits(comptime names: []const []const u8) Bits {
     for (names) |name| @field(set, name) = true;
     return @bitCast(set);
 }
-const mouse_modes = modeBits(&.{ "mouse_event_x10", "mouse_event_normal", "mouse_event_button", "mouse_event_any", "mouse_format_utf8", "mouse_format_sgr", "mouse_format_urxvt", "mouse_format_sgr_pixels" });
-// Everything here has its own step. The screen modes only say how we got here.
-const special_modes = mouse_modes | screen_modes | modeBits(&.{ "origin", "insert", "wraparound", "enable_left_and_right_margin", "cursor_blinking", "synchronized_output", "keypad_keys" });
-const alternate_modes = modeBits(&.{ "alt_screen_legacy", "alt_screen", "alt_screen_save_cursor_clear_enter" });
-const screen_modes = alternate_modes | modeBits(&.{ "save_cursor", "132_column", "enable_mode_3" });
+const mouse = modeBits(&.{ "mouse_event_x10", "mouse_event_normal", "mouse_event_button", "mouse_event_any", "mouse_format_utf8", "mouse_format_sgr", "mouse_format_urxvt", "mouse_format_sgr_pixels" });
+// Model.neutral ends the first three, the rest says how we got here.
+const passing = modeBits(&.{ "insert", "origin", "enable_left_and_right_margin", "alt_screen_legacy", "alt_screen", "132_column", "enable_mode_3" });
+// Programs leave these soon. A patch and a notice wait for that.
+const awkward = passing | modeBits(&.{ "reverse_wrap", "reverse_wrap_extended" });
+// Steps of their own.
+const separate = passing | modeBits(&.{ "alt_screen_save_cursor_clear_enter", "save_cursor", "cursor_blinking", "synchronized_output", "keypad_keys", "wraparound" });
 
-/// A position to restore: the real cursor or the one that DECSC saved.
-const Target = struct {
-    x: u16,
-    y: u16,
-    pending: bool,
-    origin: bool,
-    style: Style,
-    charset: *const @FieldType(Screen, "charset"),
-};
+fn plain(t: *const Terminal) bool {
+    const s = t.screens.active;
+    return @as(Bits, @bitCast(t.modes.values)) & awkward == 0 and plainSet(s.charset) and
+        s.cursor.hyperlink == null and s.protected_mode == .off and t.status_display == .main;
+}
 
-/// One terminal: what the user's terminal should show now. It repairs what
-/// somebody else has written there. Do not move: the stream points into it.
-pub const Copy = struct {
+/// A terminal that reads output, and a pen to change it. Used alone it is the
+/// client's copy of the user's terminal. The stream points into it: do not move.
+pub const Model = struct {
     gpa: mem.Allocator,
-    side: Side = undefined,
-    /// The bytes of the last answer.
-    out: std.ArrayList(u8) = .empty,
-    /// The first and the last disturbed row.
-    damage: ?[2]u16 = null,
+    terminal: Terminal,
+    stream: Stream,
     broken: bool = false,
 
-    // While something is painted.
-    wanted: *Side = undefined, // the picture we want, usually our own
-    fed: usize = 0,
+    // All output so far. Everything before `base` is complete, `pending` is the
+    // start of a sequence or of a character after it.
+    at: u64 = 0,
+    base: u64 = 0,
+    open: bool = false,
+    pending: std.ArrayList(u8) = .empty,
+    /// The last thing that a repaint would lose ended here.
+    lost_at: u64 = 0,
+    /// By screen: it may show what Ghostty did not draw.
+    blind: [2]bool = @splat(false),
+    /// What a patch repeats, all of it between two positions.
+    verbatim: std.ArrayList(u8) = .empty,
+    verbatim_from: u64 = 0,
+    verbatim_to: u64 = 0,
+    /// The last title, directory, foreground, background and cursor color.
+    settings: [5]std.ArrayList(u8) = @splat(.empty),
+
+    /// The bytes of the last answer. The terminal has executed `done` of them.
+    out: std.ArrayList(u8) = .empty,
+    done: usize = 0,
+    /// The first and the last row that somebody else has written to.
+    damage: ?[2]usize = null,
     pen: Style = .{},
-    link: ?Link = null,
+    link: Link = .{},
     row: usize = none,
     col: usize = none,
-    careful: bool = false,
-    /// Let wrapped lines wrap again. Only on an empty primary screen.
-    flow: bool = false,
-    clusters: bool = false,
-    const none = std.math.maxInt(usize);
+    joins: bool = false, // mode 2027 is on
+    wraps: bool = false, // the next character begins the next row by itself
+    const none = 1 << 20;
 
-    pub fn start(self: *Copy, gpa: mem.Allocator, cols: u16, rows: u16) !void {
-        self.* = .{ .gpa = gpa };
-        self.wanted = &self.side;
-        try self.side.start(gpa, cols, rows, false);
+    pub fn start(self: *Model, gpa: mem.Allocator, cols: u16, rows: u16) !void {
+        self.* = .{
+            .gpa = gpa,
+            .stream = undefined,
+            // Zero would disable the scrollback and with it the check for scrolling.
+            .terminal = try .init(std.Io.failing, gpa, .{ .cols = cols, .rows = rows, .max_scrollback_bytes = 1 }),
+        };
+        self.stream = .init(.{ .handler = .{ .inner = .init(&self.terminal) } });
     }
-    pub fn stop(self: *Copy) void {
-        self.side.stop(self.gpa);
-        self.out.deinit(self.gpa);
+    pub fn stop(self: *Model) void {
+        self.stream.deinit();
+        self.terminal.deinit(self.gpa);
+        for ([_]*std.ArrayList(u8){ &self.pending, &self.verbatim, &self.out }) |list| list.deinit(self.gpa);
+        for (&self.settings) |*list| list.deinit(self.gpa);
     }
-    /// What the user's terminal gets, except the bytes of answers.
-    pub fn feed(self: *Copy, input: []const u8) void {
-        self.side.advance(null, input);
-    }
-    pub fn resize(self: *Copy, cols: u16, rows: u16) !void {
-        try self.side.terminal.resize(self.gpa, .{ .cols = cols, .rows = rows });
-    }
-
-    /// May a notice be drawn now? Not within a sequence, a character or a
-    /// synchronized frame. A repair works anywhere, but there the user might
-    /// not see the notice, or see it only together with a torn sequence.
-    pub fn calm(self: *const Copy) bool {
-        return self.side.stream.ground() and !self.side.terminal.modes.get(.synchronized_output) and
-            self.side.terminal.screens.active.charset.single_shift == null;
-    }
-    /// Somebody wrote to this row of the user's terminal and left the cursor
-    /// and the colors anywhere. To hit the right row a notice has to begin like
-    /// `notice`; the repair undoes that too.
-    pub fn disturb(self: *Copy, row: u16) void {
-        const old = self.damage orelse .{ row, row };
-        self.damage = .{ @min(old[0], row), @max(old[1], row) };
-    }
-    pub const notice = "\x18\x1b[?69l\x1b[r\x1b[?6l\x1b[4l\x1b[?7l\x1b(B\x0f\x1b[m";
-    /// The bytes in `out` undo every disturbance. Exact output goes on after them.
-    pub fn repair(self: *Copy) ?Reason {
-        self.out.clearRetainingCapacity();
-        return self.mend();
+    pub fn resize(self: *Model, cols: u16, rows: u16) !void {
+        try self.terminal.resize(self.gpa, .{ .cols = cols, .rows = rows });
     }
 
-    fn switches(self: *Copy, which: Bits, values: Bits) void {
-        for (mode_tags, 0..) |tag, i| {
-            const bit = @as(Bits, 1) << @intCast(i);
-            if (which & bit == 0) continue;
-            self.print("\x1b[{s}{d}{s}", .{ if (tag.ansi) "" else "?", tag.value, if (values & bit != 0) "h" else "l" });
+    /// Output in any pieces.
+    pub fn feed(self: *Model, input: []const u8) void {
+        const h = &self.stream.handler;
+        var rest = input;
+        while (rest.len != 0) {
+            // One run of text or one sequence, which may have begun earlier.
+            const text = !self.open and rest[0] != esc;
+            if (!self.open) h.saw = .{};
+            if (!self.open and !text) self.pending.clearRetainingCapacity();
+            const top = self.terminal.screens.get(.primary).?.pages.getTopLeft(.active);
+            const serial = top.node.serial;
+            var n: usize = 0;
+            if (text) {
+                n = mem.findScalar(u8, rest, esc) orelse rest.len;
+                self.run(rest[0..n]);
+            } else while (n < rest.len) {
+                self.stream.next(rest[n]);
+                n += 1;
+                if (self.stream.ground()) break;
+            }
+            const piece = rest[0..n];
+            rest = rest[n..];
+            self.at += n;
+            // The first visible line moves when a line enters the scrollback.
+            const now = self.terminal.screens.get(.primary).?.pages.getTopLeft(.active);
+            if (top.node != now.node or serial != now.node.serial or top.y != now.y) h.saw.lost = true;
+            self.open = !text and !self.stream.ground();
+            if (text and h.saw.verbatim) for (piece) |byte| if (byte == 7) self.repeat("\x07", n);
+            if (self.stream.ground()) {
+                const whole = self.pending.items.len == 0;
+                if (!whole) self.append(&self.pending, piece);
+                if (!text) self.finish(if (whole) piece else self.pending.items);
+                self.base = self.at;
+                self.pending.clearRetainingCapacity();
+            } else {
+                // An incomplete character may be older than this piece.
+                const lead = for (1..n + 1) |back| {
+                    if (text and piece[n - back] >= 0xc0) break n - back;
+                } else null;
+                if (lead) |i| {
+                    self.base = self.at - (n - i);
+                    self.pending.clearRetainingCapacity();
+                }
+                self.append(&self.pending, piece[lead orelse 0 ..]);
+            }
+            if (h.saw.lost) self.lost_at = self.at;
         }
     }
-
-    /// The bytes in `out` switch off what the remote program has switched on, for
-    /// a user who quits while offline. The rest of the terminal stays as it is.
-    /// The copy executes them too, so call this last.
-    pub fn quit(self: *Copy) void {
-        self.out.clearRetainingCapacity();
-        self.fed = 0;
-        const t = &self.side.terminal;
-        if (!self.side.stream.ground()) self.put("\x18");
-        if (t.modes.get(.synchronized_output)) self.put("\x1b[?2026l");
-        for (0..2) |_| {
-            const s = t.screens.active;
-            const x = s.cursor.x;
-            const y = s.cursor.y;
-            const r = t.scrolling_region;
-            const homes = t.modes.get(.origin) or r.top != 0 or r.bottom != t.rows - 1 or t.modes.get(.enable_left_and_right_margin);
-            self.neutral(.known);
-            if (homes) self.go(y, x);
-            if (s.kitty_keyboard.idx != 0) self.print("\x1b[<{d}u", .{s.kitty_keyboard.idx});
-            if (s.kitty_keyboard.flags[0].int() != 0) self.put("\x1b[=0u");
-            const have: Bits = @bitCast(t.modes.values);
-            const usual: Bits = @bitCast(t.modes.default);
-            const alternate = s != t.screens.get(.primary).?;
-            self.switches((have ^ usual) & ~special_modes, usual);
-            self.switches(have & mouse_modes, 0);
-            if (t.modes.get(.keypad_keys)) self.put("\x1b>");
-            if (!t.cursor.is_default) self.put("\x1b[0 q") else if (t.modes.get(.cursor_blinking) != t.modes.default.cursor_blinking) self.put("\x1b[?12l");
-            if (alternate) self.switches(have & alternate_modes, 0);
-            self.sync();
-            if (!alternate) break;
-        }
-        if (t.flags.modify_other_keys_2) self.put("\x1b[>4m");
-        if (t.flags.mouse_shift_capture == .true) self.put("\x1b[>0s");
-        if (t.mouse_shape != .text) self.put("\x1b]22;\x1b\\");
-        if (t.colors.palette.mask.count() != 0) self.put("\x1b]104\x1b\\");
-        inline for (.{ "foreground", "background", "cursor" }, 110..) |name, number| {
-            if (@field(t.colors, name).override != null) self.print("\x1b]{d}\x1b\\", .{number});
-        }
-        self.sync();
+    noinline fn run(self: *Model, bytes: []const u8) void {
+        self.stream.nextSlice(bytes);
     }
-
-    // Paints the disturbed rows as our copy still has them. Our copy executes it
-    // only at the end, so every step here reads the state from before.
-    fn mend(self: *Copy) ?Reason {
-        if (self.broken or self.side.broken) return .failed;
-        const range = self.damage orelse return null;
-        const c = &self.side;
-        const s = c.terminal.screens.active;
-        var first: usize = range[0];
-        var last: usize = range[1];
-        if (c.pending.items.len == longest) return .big;
-        if (s.protected_mode != .off) return .rare; // erasing would skip cells
-        if (!c.stream.ground() and !c.open) {
-            // The start of a character came out as a replacement character.
-            if (s.cursor.pending_wrap) return .cursor;
-            first = @min(first, s.cursor.y);
-            last = @max(last, s.cursor.y);
-        }
-        self.careful = true;
-        if (!c.stream.ground()) self.put("\x18"); // some terminals act on half a title
-        self.neutral(.unknown);
-        for (first..@min(last + 1, c.terminal.rows)) |y| {
-            const row: Row = .of(s, y);
-            self.paintRow(y, row, null);
-        }
-        self.margins();
-        self.place(s, cursor(c), true);
-        self.finally(.ofCursor(s));
-        self.begun(c);
-        self.damage = null;
-        self.fed = 0;
-        self.sync();
-        return null;
-    }
-    // Repeat the start of an incomplete sequence or character.
-    fn begun(self: *Copy, side: *const Side) void {
-        const raw = side.pending.items;
-        // Controls outside of a string have been executed already.
-        var string = !side.open;
-        for (raw, 1..) |*byte, next| {
-            if (byte.* == esc) string = next < raw.len and mem.findScalar(u8, "]P_^X", raw[next]) != null;
-            if (string or byte.* >= 0x20 or byte.* == esc) self.put(byte[0..1]);
-        }
-    }
-
-    fn half(row: Row, x: usize) usize {
-        return if (x > 0 and row.cells[x].wide == .spacer_tail) x - 1 else x;
-    }
-
-    fn cursor(side: *const Side) Target {
-        const s = side.terminal.screens.active;
-        return .{ .x = s.cursor.x, .y = s.cursor.y, .pending = s.cursor.pending_wrap, .origin = side.terminal.modes.get(.origin), .style = s.cursor.style, .charset = &s.charset };
-    }
-    // Output.
-    fn put(self: *Copy, bytes: []const u8) void {
-        self.out.appendSlice(self.gpa, bytes) catch {
+    fn append(self: *Model, list: *std.ArrayList(u8), bytes: []const u8) void {
+        const room = if (list == &self.out) bytes.len else longest - list.items.len;
+        list.appendSlice(self.gpa, bytes[0..@min(room, bytes.len)]) catch {
             self.broken = true;
         };
     }
-
-    fn print(self: *Copy, comptime format: []const u8, args: anytype) void {
-        // Titles and links are the only long parts, and Ghostty limits both.
-        var buf: [96]u8 = undefined;
-        self.put(std.fmt.bufPrint(&buf, format, args) catch {
-            const text = std.fmt.allocPrint(self.gpa, format, args) catch {
-                self.broken = true;
-                return;
-            };
-            defer self.gpa.free(text);
-            return self.put(text);
-        });
-    }
-
-    fn rgb(self: *Copy, comptime what: []const u8, args: anytype, c: ghostty.color.RGB) void {
-        self.print("\x1b]" ++ what ++ "rgb:{x:0>2}/{x:0>2}/{x:0>2}\x1b\\", args ++ .{ c.r, c.g, c.b });
-    }
-
-    // Our copy of the user's terminal executes what we have written.
-    fn sync(self: *Copy) void {
-        self.side.run(self.out.items[self.fed..]);
-        self.fed = self.out.items.len;
-    }
-
-    fn go(self: *Copy, y: usize, x: usize) void {
-        if (self.row == y and self.col == x) return;
-        if (self.row == y) self.print("\x1b[{d}G", .{x + 1}) else if (x == 0) self.print("\x1b[{d}H", .{y + 1}) else self.print("\x1b[{d};{d}H", .{ y + 1, x + 1 });
-        self.row = y;
-        self.col = x;
-    }
-    // Painting needs plain characters, absolute positions and no margins.
-    fn neutral(self: *Copy, what: enum { known, resized, unknown }) void {
-        const c = &self.side.terminal;
-        const s = c.screens.active;
-        const r = c.scrolling_region;
-        const all = what == .unknown;
-        if (all or s.cursor.hyperlink != null) self.put("\x1b]8;;\x1b\\");
-        if (all or !s.cursor.style.default()) self.put("\x1b[m");
-        if (all or s.charset.gl != .G0) self.put("\x0f");
-        if (all or !plainSet(s.charset.charsets.g0)) self.put("\x1b(B");
-        if (all or c.modes.get(.insert)) self.put("\x1b[4l");
-        if (all or !c.modes.get(.wraparound)) self.put("\x1b[?7h");
-        if (all or c.modes.get(.origin)) self.put("\x1b[?6l");
-        if (what != .known or c.modes.get(.enable_left_and_right_margin)) self.put("\x1b[?69l");
-        if (what != .known or r.top != 0 or r.bottom != c.rows - 1) self.put("\x1b[r");
-        if (what != .unknown) self.sync();
-        self.clusters = c.modes.get(.grapheme_cluster);
-        self.pen = .{};
-        self.link = null;
-        self.row = none;
-    }
-
-    fn cluster(self: *Copy, on: bool) void {
-        if (self.clusters == on) return;
-        self.put(if (on) "\x1b[?2027h" else "\x1b[?2027l");
-        self.clusters = on;
-    }
-
-    // Without an old row every cell is drawn.
-    fn paintRow(self: *Copy, y: usize, a: Row, old: ?Row) void {
-        const cols = a.cells.len;
-        var drawn: usize = 0;
-        var x: usize = 0;
-        while (x < cols) {
-            const cell = &a.cells[x];
-            const width: usize = if (cell.wide == .wide) 2 else 1;
-            if (old) |b| if (sameCell(a, b, x) and (width == 1 or sameCell(a, b, x + 1))) {
-                x += width;
-                continue;
-            };
-            // Half of a wide character without the other: nothing to draw.
-            if (cell.wide == .spacer_tail) {
-                x += 1;
-                continue;
-            }
-            if (!cell.hasText()) {
-                x = self.erase(y, a, old, x);
-                continue;
-            }
-            // Repeating a few equal characters is shorter than moving.
-            if (self.row == y and self.col < x and x - self.col <= 3) {
-                for (a.cells[self.col..x]) |*skipped| {
-                    if (!skipped.hasText() or skipped.hyperlink or !safe(skipped) or skipped.wide != .narrow or !a.style(skipped).eql(self.pen)) break;
-                } else if (self.link == null) {
-                    for (a.cells[self.col..x]) |*skipped| self.character(skipped.codepoint());
-                    self.col = x;
-                }
-            }
-            self.go(y, x);
-            self.draw(a, x);
-            x += width;
-            // Only a known width tells where the line really is.
-            drawn = if (safe(cell)) x else 0;
-        }
-        // The next character wraps by itself, and the line stays one line.
-        if (self.flow and a.head.wrap and y + 1 < self.side.terminal.rows) {
-            const next: Row = .of(self.wanted.terminal.screens.get(.primary).?, y + 1);
-            const full = drawn == cols or (drawn != 0 and drawn == cols - 1 and a.cells[drawn].wide == .spacer_head and next.cells[0].wide == .wide);
-            if (full and next.cells[0].hasText()) {
-                self.row = y + 1;
-                self.col = 0;
-            }
-        }
-    }
-
-    fn erase(self: *Copy, y: usize, a: Row, old: ?Row, from: usize) usize {
-        const color = a.background(&a.cells[from]);
-        var end = from;
-        var changed = from;
-        while (end < a.cells.len and !a.cells[end].hasText() and a.cells[end].wide != .spacer_tail and a.background(&a.cells[end]) == color) : (end += 1) {
-            if (old == null or !sameCell(a, old.?, end)) changed = end + 1;
-        }
-        self.go(y, from);
-        var style = self.pen;
-        style.bg_color = color;
-        self.sgr(style);
-        self.hyper(null);
-        if (end == a.cells.len) self.put("\x1b[K") else if (changed - from == 1) self.put("\x1b[X") else self.print("\x1b[{d}X", .{changed - from});
-        return changed;
-    }
-
-    fn character(self: *Copy, cp: u21) void {
-        var buf: [4]u8 = undefined;
-        self.put(buf[0 .. std.unicode.utf8Encode(cp, &buf) catch return]);
-    }
-
-    fn draw(self: *Copy, row: Row, x: usize) void {
-        const cell = &row.cells[x];
-        const more = row.combining(cell);
-        if (self.careful) {
-            // Without clusters Ghostty attaches exactly the characters of no width.
-            var on = more.len != 0 and (cell.wide == .wide) != (ghostty.unicode.codepointWidth(cell.codepoint()) == 2);
-            for (more) |cp| on = on or ghostty.unicode.codepointWidth(cp) != 0;
-            self.cluster(on);
-        }
-        self.hyper(row.link(cell));
-        self.sgr(row.style(cell));
-        self.character(cell.codepoint());
-        for (more) |cp| self.character(cp);
-        self.col = x + 1 + @intFromBool(cell.wide == .wide);
-        // Terminals disagree about the width of some characters.
-        if (more.len != 0 or !safe(cell) or self.col >= row.cells.len) self.row = none;
-    }
-
-    // Every terminal gives these the same width.
-    fn safe(cell: *const Cell) bool {
-        if (cell.hasGrapheme()) return false;
-        const cp = cell.codepoint();
-        if (cell.wide == .wide) return (cp >= 0x3041 and cp <= 0x9fff) or (cp >= 0xac00 and cp <= 0xd7a3) or (cp >= 0xff01 and cp <= 0xff60);
-        return (cp >= 0x20 and cp < 0x7f) or (cp >= 0xa0 and cp < 0x300 and cp != 0xad) or (cp >= 0x370 and cp < 0x483) or
-            (cp >= 0x2010 and cp < 0x2028) or (cp >= 0x2190 and cp < 0x2300) or (cp >= 0x2500 and cp < 0x25a0) or (cp >= 0x2800 and cp < 0x2900);
-    }
-
-    fn hyper(self: *Copy, link: ?Link) void {
-        if (Link.eql(self.link, link)) return;
-        self.link = link;
-        const l = link orelse return self.put("\x1b]8;;\x1b\\");
-        self.put("\x1b]8;");
-        if (l.id.len != 0) {
-            self.put("id=");
-            self.put(l.id);
-        }
-        self.put(";");
-        self.put(l.uri);
-        self.put("\x1b\\");
-    }
-
-    fn sgr(self: *Copy, to: Style) void {
-        if (self.pen.eql(to)) return;
-        var change: [96]u8 = undefined;
-        var fresh: [96]u8 = undefined;
-        const a = codes(&change, self.pen, to);
-        // The underline color has its own sequence. Together they are too many
-        // parameters for some terminals, and unknown to others.
-        if (a.len != 0) {
-            fresh[0..2].* = "0;".*;
-            const b = fresh[0 .. 2 + codes(fresh[2..], .{}, to).len];
-            const reset = a.len > b.len or to.default();
-            self.print("\x1b[{s}m", .{if (to.default()) "" else mem.trimEnd(u8, if (reset) b else a, ";")});
-            if (reset) self.pen.underline_color = .none;
-        }
-        if (to.underline_color != self.pen.underline_color) switch (to.underline_color.value()) {
-            .none => self.put("\x1b[59m"),
-            .palette => |i| self.print("\x1b[58:5:{d}m", .{i}),
-            .rgb => |c| self.print("\x1b[58:2::{d}:{d}:{d}m", .{ c.r, c.g, c.b }),
-        };
-        self.pen = to;
-    }
-
-    fn codes(buf: []u8, from: Style, to: Style) []const u8 {
-        var w = std.Io.Writer.fixed(buf);
-        var f = from.flags;
-        const g = to.flags;
-        if ((f.bold and !g.bold) or (f.faint and !g.faint)) {
-            w.writeAll("22;") catch {};
-            f.bold = false;
-            f.faint = false;
-        }
-        inline for (.{ "bold", "faint", "italic", "blink", "inverse", "invisible", "strikethrough", "overline" }, .{ 1, 2, 3, 5, 7, 8, 9, 53 }, .{ 0, 0, 23, 25, 27, 28, 29, 55 }) |name, on, off| {
-            if (@field(f, name) != @field(g, name)) w.print("{d};", .{@as(u8, if (@field(g, name)) on else off)}) catch {};
-        }
-        if (f.underline != g.underline) switch (g.underline) {
-            .none => w.writeAll("24;") catch {},
-            .single => w.writeAll("4;") catch {},
-            else => |u| w.print("4:{d};", .{@backingInt(u)}) catch {},
-        };
-        if (from.fg_color != to.fg_color) colorCode(&w, to.fg_color, 30);
-        if (from.bg_color != to.bg_color) colorCode(&w, to.bg_color, 40);
-        return w.buffered();
-    }
-
-    fn colorCode(w: *std.Io.Writer, color: Style.Color, first: u8) void {
-        (switch (color.value()) {
-            .none => w.print("{d};", .{first + 9}),
-            .palette => |i| if (i < 8) w.print("{d};", .{first + i}) else if (i < 16) w.print("{d};", .{first + 52 + i}) else w.print("{d};5;{d};", .{ first + 8, i }),
-            .rgb => |c| w.print("{d};2;{d};{d};{d};", .{ first + 8, c.r, c.g, c.b }),
-        }) catch {};
-    }
-
-    fn margins(self: *Copy) void {
-        const t = &self.wanted.terminal;
-        const r = t.scrolling_region;
-        if (r.top != 0 or r.bottom != t.rows - 1) self.print("\x1b[{d};{d}r", .{ r.top + 1, r.bottom + 1 });
-        if (t.modes.get(.enable_left_and_right_margin)) {
-            self.put("\x1b[?69h");
-            if (r.left != 0 or r.right != t.cols - 1) self.print("\x1b[{d};{d}s", .{ r.left + 1, r.right + 1 });
-        }
-        self.row = none;
-    }
-
-    fn place(self: *Copy, screen: *const Screen, t: Target, live: bool) void {
-        const region = self.wanted.terminal.scrolling_region;
-        const row: Row = .of(screen, t.y);
-        if (t.origin) self.put("\x1b[?6h");
-        const dy = if (t.origin) region.top else 0;
-        const dx = if (t.origin) region.left else 0;
-        self.row = none;
-        var x: usize = t.x;
-        // Write the last character again. Then a full line is about to wrap, and
-        // a repetition or an accent that follows finds its character.
-        const again = t.pending or (live and self.wanted.stream.handler.typing() and x > 0 and row.cells[x - 1].wide != .spacer_head);
-        if (again) x = half(row, if (t.pending) x else x - 1);
-        const wide = row.cells[x].wide == .wide;
-        const fits = t.pending or (x + 1 + @intFromBool(wide) == t.x and t.x != region.right + 1);
-        const inside = fits and (!t.origin or (t.y >= dy and x >= dx));
-        const redraw = again and inside and row.cells[x].hasText();
-        if (!redraw) x = t.x;
-        self.go(t.y -| dy, x -| dx);
-        if (redraw) {
-            self.draw(row, x);
-            if (!t.pending and self.row == none) self.print("\x1b[{d}G", .{t.x - dx + 1});
-        }
-        self.sgr(t.style);
-        const sets = t.charset;
-        inline for (.{ "g0", "g1", "g2", "g3" }, "()*+") |slot, designate| {
-            const want = @field(sets.charsets, slot);
-            // neutral() has made the first set plain.
-            const have = if (designate == '(') .ascii else @field(self.side.terminal.screens.active.charset.charsets, slot);
-            if (want != have and !(plainSet(want) and plainSet(have))) self.put(&.{ esc, designate, switch (want) {
-                .dec_special => '0',
-                .british => 'A',
-                else => 'B',
-            } });
-        }
-        switch (sets.gl) {
-            .G0 => {},
-            .G1 => self.put("\x0e"),
-            .G2 => self.put("\x1bn"),
-            .G3 => self.put("\x1bo"),
-        }
-    }
-
-    // What would have disturbed the painting.
-    fn finally(self: *Copy, link: ?Link) void {
-        const modes = &self.wanted.terminal.modes;
-        self.hyper(link);
-        self.cluster(modes.get(.grapheme_cluster));
-        if (modes.get(.insert)) self.put("\x1b[4h");
-        if (!modes.get(.wraparound)) self.put("\x1b[?7l");
-    }
-};
-
-/// Do not move: the streams point into it.
-pub const Mirror = struct {
-    gpa: mem.Allocator,
-    newest: Side = undefined,
-    /// The shown terminal and the pen.
-    user: Copy = undefined,
-
-    /// The last thing that a repaint would lose ended here.
-    lost_at: u64 = 0,
-    lost: Reason = .sequence,
-    /// By screen: what the user sees may differ from what Ghostty drew.
-    blind: [2]bool = @splat(false),
-    resized: [2]bool = @splat(false),
-    bytes: std.ArrayList(u8) = .empty,
-    verbatim: std.ArrayList(Verbatim) = .empty,
-
-    pub fn create(gpa: mem.Allocator, cols: u16, rows: u16) !*Mirror {
-        const self = try gpa.create(Mirror);
-        errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa };
-        try self.newest.start(gpa, cols, rows, true);
-        errdefer self.newest.stop(gpa);
-        try self.user.start(gpa, cols, rows);
-        return self;
-    }
-    pub fn destroy(self: *Mirror) void {
-        self.newest.stop(self.gpa);
-        self.user.stop();
-        self.bytes.deinit(self.gpa);
-        self.verbatim.deinit(self.gpa);
-        self.gpa.destroy(self);
-    }
-
-    /// PTY output, in any pieces.
-    pub fn feed(self: *Mirror, input: []const u8) void {
-        self.newest.advance(self, input);
-    }
-    /// The user's terminal gets these exact bytes, in the order of the output.
-    pub fn served(self: *Mirror, input: []const u8) void {
-        self.user.feed(input);
-        self.forget();
-    }
-
-    fn lose(self: *Mirror, reason: Reason) void {
-        self.lost = reason;
-        self.lost_at = self.newest.at;
-    }
-    fn repeat(self: *Mirror, end: u64, raw: []const u8) void {
-        if (raw.len == longest or self.bytes.items.len + raw.len > longest) {
-            self.bytes.clearRetainingCapacity();
-            self.verbatim.clearRetainingCapacity();
-            return self.lose(.big);
-        }
-        self.bytes.appendSlice(self.gpa, raw) catch return self.lose(.big);
-        self.verbatim.append(self.gpa, .{ .end = end, .len = raw.len }) catch return self.lose(.big);
+    fn repeat(self: *Model, raw: []const u8, length: usize) void {
+        if (self.verbatim.items.len == 0) self.verbatim_from = self.at - length;
+        self.verbatim_to = self.at;
+        self.append(&self.verbatim, raw);
+        if (self.verbatim.items.len == longest) self.stream.handler.saw.lost = true;
     }
 
     // One complete sequence has been handled.
-    fn finish(self: *Mirror, raw: []const u8) void {
-        const h = &self.newest.stream.handler;
-        const screen: usize = @backingInt(self.newest.terminal.screens.active_key);
-        if (h.verbatim) self.repeat(self.newest.at, raw);
-        if (!h.acted) {
-            // Ghostty ignored it. The user's terminal may not.
-            h.lose(.unknown);
-            h.blind = mem.startsWith(u8, raw, "\x1b]1337;File") or mem.startsWith(u8, raw, "\x1b]1337;Multi") or
-                mem.startsWith(u8, raw, "\x1b]66;") or (raw[1] == '[' and mem.findScalar(u8, raw, '$') != null);
+    fn finish(self: *Model, raw: []const u8) void {
+        const h = &self.stream.handler;
+        // One sequence broke off another. Who knows what terminals make of that.
+        const inner = mem.findScalarPos(u8, raw, 1, esc) orelse raw.len;
+        h.saw.lost = h.saw.lost or !(inner == raw.len or mem.eql(u8, raw[inner..], "\x1b\\"));
+        if (raw[1] == ']') {
+            const digits = mem.findNone(u8, raw[2..], "0123456789") orelse raw.len - 2;
+            const number = std.fmt.parseInt(u16, raw[2..][0..digits], 10) catch 0;
+            switch (number) {
+                8 => {},
+                0...2, 4, 5, 7, 9...19, 22, 52, 99, 104...119, 777 => {
+                    h.saw.verbatim = true;
+                    const slot: ?usize = switch (number % 100) {
+                        0, 2 => 0,
+                        7 => 1,
+                        10...12 => |i| i - 8,
+                        else => null,
+                    };
+                    if (slot) |i| if (raw.len < 4096 and mem.findScalar(u8, raw, '?') == null) {
+                        self.settings[i].clearRetainingCapacity();
+                        self.append(&self.settings[i], raw);
+                    };
+                },
+                else => {
+                    h.saw.lost = true;
+                    h.saw.image = number == 66 or (number == 1337 and mem.find(u8, raw, "File=") != null);
+                },
+            }
+        } else if (!h.saw.anything or mem.findAny(u8, raw, "\x90\x98\x9d\x9e\x9f") != null) {
+            // Ghostty ignored it, or a string that began within. Others may not.
+            h.saw.lost = true;
+            h.saw.image = raw[1] == '[' and mem.findScalar(u8, raw, '$') != null;
+        } else if (raw[1] == '_') h.saw.image = mem.find(u8, raw, "a=q") == null;
+        if (raw[1] == 'c') for (&self.settings) |*list| list.clearRetainingCapacity();
+        const blind = &self.blind[@backingInt(self.terminal.screens.active_key)];
+        if (h.saw.cleared and blind.*) {
+            // The user's terminal has to get here before we may skip.
+            blind.* = false;
+            h.saw.lost = true;
         }
-        if (raw[1] == '_' and mem.find(u8, raw, "a=q") == null) h.blind = true;
-        if (h.lost) |reason| self.lose(reason);
-        if (h.cleared and (self.blind[screen] or self.resized[screen])) {
-            self.blind[screen] = false;
-            self.resized[screen] = false;
-            // The user's terminal has to be cleared as well before we may skip.
-            self.lose(.blind);
-        }
-        if (h.blind) self.blind[screen] = true;
+        blind.* = blind.* or h.saw.image;
+        if (h.saw.verbatim) self.repeat(raw, raw.len);
     }
 
-    fn forget(self: *Mirror) void {
-        var n: usize = 0;
-        var len: usize = 0;
-        while (n < self.verbatim.items.len and self.verbatim.items[n].end <= self.user.side.at) : (n += 1) len += self.verbatim.items[n].len;
-        if (n == 0) return;
-        self.verbatim.replaceRangeAssumeCapacity(0, n, &.{});
-        self.bytes.replaceRangeAssumeCapacity(0, len, &.{});
+    /// May a notice be drawn, and repaired later?
+    pub fn calm(self: *const Model) bool {
+        return self.stream.ground() and plain(&self.terminal) and !self.terminal.modes.get(.synchronized_output);
+    }
+    /// A notice begins with this, or it may miss its row. It must fit the row.
+    pub const neutral = "\x1b[m\x1b]8;;\x1b\\\x1b(B\x0f\x1b[4l\x1b[?6l\x1b[?7h\x1b[?69l\x1b[r";
+    /// `out` paints the rows again and puts back the cursor and the colors.
+    /// Only if it was calm before the notice.
+    pub fn repair(self: *Model, first: usize, last: usize) void {
+        self.begin();
+        self.damage = .{ first, last };
+        self.paint(&self.terminal, .difference);
     }
 
+    /// `out` switches off what the program has switched on, for a user who quits
+    /// while offline. The model changes too, so call this last.
+    pub fn quit(self: *Model) !void {
+        self.begin();
+        if (!self.stream.ground()) self.put("\x18");
+        self.put("\x1b[?2026l");
+        var usual: Model = undefined;
+        try usual.start(self.gpa, self.terminal.cols, self.terminal.rows);
+        defer usual.stop();
+        // Leaving the alternate screen puts the cursor where it was saved.
+        const s = self.terminal.screens.get(.primary).?;
+        const y, const x = if (self.terminal.screens.active == s) .{ s.cursor.y, s.cursor.x } else if (s.saved_cursor) |c| .{ c.y, c.x } else .{ 0, 0 };
+        usual.terminal.setCursorPos(y + 1, x + 1);
+        self.paint(&usual.terminal, .modes);
+        for (self.settings[2..], 110..) |*color, number| {
+            if (color.items.len > 4 and color.items[4] == ';') self.print("\x1b]{d}\x1b\\", .{number});
+        }
+    }
+
+    // Output.
+    fn begin(self: *Model) void {
+        self.out.clearRetainingCapacity();
+        self.done = 0;
+    }
+    fn put(self: *Model, bytes: []const u8) void {
+        self.append(&self.out, bytes);
+    }
+    fn print(self: *Model, comptime format: []const u8, args: anytype) void {
+        var buf: [64]u8 = undefined;
+        self.put(std.fmt.bufPrint(&buf, format, args) catch unreachable);
+    }
+    // Later steps look at what the earlier ones really did.
+    fn execute(self: *Model) void {
+        self.run(self.out.items[self.done..]);
+        self.done = self.out.items.len;
+    }
+    fn go(self: *Model, y: usize, x: usize) void {
+        const wrapped = self.wraps and y == self.row + 1 and x == 0;
+        if (!wrapped and self.row == y and self.col != x) self.print("\x1b[{d}G", .{x + 1});
+        if (!wrapped and self.row != y) self.print("\x1b[{d};{d}H", .{ y + 1, x + 1 });
+        self.wraps = false;
+        self.row = y;
+        self.col = x;
+    }
+    fn reset(self: *Model) void {
+        self.put(neutral);
+        self.pen = .{};
+        self.link = .{};
+        self.row = none;
+        self.joins = self.terminal.modes.get(.grapheme_cluster);
+    }
+
+    // Everything that differs from `want`, or from an empty terminal, or only
+    // the modes. `want` may be this terminal itself: then only damage is painted.
+    fn paint(self: *Model, want: *Terminal, what: enum { difference, empty, modes }) void {
+        const have = &self.terminal;
+        const primary = want.screens.get(.primary).?;
+        const old = have.screens.get(.primary).?;
+        self.reset();
+        const designate = sets(want.screens.active.charset);
+        if (!meta.eql(designate, sets(have.screens.active.charset))) self.put(&designate);
+        if (want.screens.active == primary or !sameScreen(primary, old, true)) {
+            if (have.screens.active_key == .alternate) {
+                self.keys(want.screens.get(.alternate) orelse primary, have.screens.active);
+                self.put("\x1b[?1049l");
+                self.execute();
+                self.reset();
+            }
+            if (what != .modes) self.cells(primary, old, what == .empty);
+            self.keys(primary, old);
+            self.save(primary, old);
+        }
+        if (want.screens.active != primary) {
+            if (have.screens.active_key == .primary) {
+                // Entering saves the cursor again. Stand where it was saved.
+                self.shape(want, primary);
+                if (primary.saved_cursor) |c| self.stand(c.y, c.x, c.style);
+                self.put("\x1b[?1049h");
+                self.execute();
+                self.reset();
+            }
+            if (self.damage == null) self.scroll(want.screens.active, have.screens.active);
+            self.cells(want.screens.active, have.screens.active, false);
+            self.keys(want.screens.active, have.screens.active);
+            self.save(want.screens.active, have.screens.active);
+        }
+        self.state(want);
+        self.damage = null;
+        self.execute();
+    }
+
+    // Moving rows is much shorter than painting them. Not on the primary screen,
+    // where they might reach the scrollback.
+    fn scroll(self: *Model, new: *const Screen, old: *const Screen) void {
+        var best: usize = 2;
+        var move: struct { usize, usize, usize, u8 } = undefined;
+        for (1..new.pages.rows) |by| for ("ST") |final| {
+            var top: usize = 0;
+            var count: usize = 0;
+            for (0..new.pages.rows - by) |y| {
+                const to, const from = if (final == 'S') .{ y, y + by } else .{ y + by, y };
+                const row: Row = .of(new, to);
+                if (!row.same(.of(old, from)) or row.same(.of(old, to))) continue;
+                if (count == 0) top = y;
+                count += 1;
+                if (count <= best) continue;
+                best = count;
+                move = .{ top + 1, y + by + 1, by, final };
+            }
+        };
+        if (best == 2) return;
+        self.print("\x1b[{d};{d}r\x1b[{d}{c}\x1b[r", move);
+        self.row = none;
+        self.execute();
+    }
+    fn cells(self: *Model, new: *const Screen, old: *const Screen, wrapping: bool) void {
+        const damage = self.damage orelse .{ 1, 0 };
+        for (0..new.pages.rows) |y| {
+            const a: Row = .of(new, y);
+            const b: ?Row = if (y >= damage[0] and y <= damage[1]) null else .of(old, y);
+            if (b == null or !a.same(b.?)) self.paintRow(y, a, b);
+            // Let the terminal wrap by itself, and the line stays one line.
+            const last = a.cells.len - 1;
+            self.wraps = wrapping and a.head.wrap and self.row == y and
+                (self.col > last or (self.col == last and a.cells[last].wide == .spacer_head));
+        }
+    }
+    fn paintRow(self: *Model, y: usize, a: Row, b: ?Row) void {
+        var x: usize = 0;
+        while (x < a.cells.len) {
+            const cell = &a.cells[x];
+            const next = x + @as(usize, if (cell.wide == .wide) 2 else 1);
+            if (b != null and a.sameCell(b.?, x)) {
+                // Repeating a few equal characters is shorter than moving.
+                const near = for (x + 1..@min(x + 4, a.cells.len)) |i| {
+                    if (!a.sameCell(b.?, i)) break true;
+                } else false;
+                if (near and self.row == y and self.col == x and cell.hasText() and safe(cell) and a.style(cell).eql(self.pen)) self.draw(a, x);
+                x = next;
+            } else if (cell.hasText()) {
+                self.go(y, x);
+                self.draw(a, x);
+                x = next;
+            } else if (cell.wide == .spacer_tail) x = next else {
+                const style = a.background(cell);
+                var end = x + 1;
+                while (end < a.cells.len and !a.cells[end].hasText() and a.cells[end].wide != .spacer_tail and
+                    a.background(&a.cells[end]).eql(style) and (b == null or !a.sameCell(b.?, end))) end += 1;
+                self.wraps = false;
+                self.go(y, x);
+                self.hyper(.{});
+                self.sgr(style);
+                self.print("\x1b[{d}X", .{end - x});
+                x = end;
+            }
+        }
+    }
+    fn draw(self: *Model, row: Row, x: usize) void {
+        const cell = &row.cells[x];
+        self.hyper(row.link(cell));
+        self.sgr(row.style(cell));
+        // Mode 2027 joins characters. Draw each cell as it was made.
+        const accents = row.accents(cell);
+        const width = ghostty.unicode.codepointWidth;
+        var joined = accents.len != 0 and (cell.wide == .wide) != (width(cell.codepoint()) == 2);
+        for (accents) |cp| joined = joined or width(cp) != 0;
+        const other = !safe(cell) and joined != self.joins;
+        if (other) self.put(if (joined) "\x1b[?2027h" else "\x1b[?2027l");
+        self.character(cell.codepoint());
+        for (accents) |cp| self.character(cp);
+        if (other) self.put(if (joined) "\x1b[?2027l" else "\x1b[?2027h");
+        self.col = x + 1 + @intFromBool(cell.wide == .wide);
+        if (!safe(cell)) self.row = none;
+    }
+    fn character(self: *Model, cp: u21) void {
+        var buf: [4]u8 = undefined;
+        self.put(buf[0 .. std.unicode.utf8Encode(cp, &buf) catch return]);
+    }
+    // Terminals disagree about the width of the others.
+    fn safe(cell: *const Cell) bool {
+        const cp = cell.codepoint();
+        return !cell.hasGrapheme() and (cp < 0x7f or (cp >= 0x2500 and cp < 0x25a0) or (cell.wide == .wide and cp >= 0x3041 and cp < 0xd7a4));
+    }
+
+    fn hyper(self: *Model, link: Link) void {
+        if (self.link.eql(link)) return;
+        self.link = link;
+        for ([_][]const u8{ "\x1b]8;", if (link.id.len != 0) "id=" else "", link.id, ";", link.uri, "\x1b\\" }) |part| self.put(part);
+    }
+    fn sgr(self: *Model, to: Style) void {
+        if (self.pen.eql(to)) return;
+        self.pen = to;
+        self.put("\x1b[0");
+        inline for (.{ "bold", "faint", "italic", "blink", "inverse", "invisible", "strikethrough", "overline" }, .{ ";1", ";2", ";3", ";5", ";7", ";8", ";9", ";53" }) |name, code| {
+            if (@field(to.flags, name)) self.put(code);
+        }
+        if (to.flags.underline == .single) self.put(";4") else if (to.flags.underline != .none) self.print(";4:{d}", .{@backingInt(to.flags.underline)});
+        for ([_]Style.Color{ to.fg_color, to.bg_color }, [_]u8{ 30, 40 }) |color, first| switch (color.value()) {
+            .none => {},
+            .palette => |i| if (i < 8) self.print(";{d}", .{first + i}) else self.print(";{d};5;{d}", .{ first + 8, i }),
+            .rgb => |c| self.print(";{d};2;{d};{d};{d}", .{ first + 8, c.r, c.g, c.b }),
+        };
+        // Its own sequence: together they are too many parameters for some terminals.
+        switch (to.underline_color.value()) {
+            .none => self.put("m"),
+            .palette => |i| self.print("m\x1b[58:5:{d}m", .{i}),
+            .rgb => |c| self.print("m\x1b[58:2::{d}:{d}:{d}m", .{ c.r, c.g, c.b }),
+        }
+    }
+
+    fn keys(self: *Model, new: *const Screen, old: *const Screen) void {
+        const stack = &new.kitty_keyboard;
+        if (meta.eql(stack.*, old.kitty_keyboard)) return;
+        self.print("\x1b[<8u\x1b[={d}u", .{stack.flags[0].int()});
+        for (stack.flags[1 .. @as(usize, stack.idx) + 1]) |flags| self.print("\x1b[>{d}u", .{flags.int()});
+    }
+    // The slot is the program's, and so is this value.
+    fn save(self: *Model, new: *const Screen, old: *const Screen) void {
+        const c = new.saved_cursor orelse return;
+        if (sameSaved(new, old)) return;
+        self.stand(c.y, c.x, c.style);
+        self.put("\x1b7");
+    }
+    fn stand(self: *Model, y: usize, x: usize, style: Style) void {
+        self.go(y, x);
+        self.sgr(style);
+    }
+    fn shape(self: *Model, want: *const Terminal, screen: *const Screen) void {
+        const blink = want.modes.get(.cursor_blinking);
+        const old = self.terminal.screens.active.cursor.cursor_style;
+        const new = screen.cursor.cursor_style;
+        if (new == old and blink == self.terminal.modes.get(.cursor_blinking)) return;
+        const steady: u8 = switch (new) {
+            .block, .block_hollow => 2,
+            .underline => 4,
+            .bar => 6,
+        };
+        // Zero is what the user prefers.
+        self.print("\x1b[{d} q", .{if (new == want.cursor.default_style and !blink) 0 else steady - @intFromBool(blink)});
+    }
+
+    fn state(self: *Model, want: *const Terminal) void {
+        const have = &self.terminal;
+        const new: Bits = @bitCast(want.modes.values);
+        const old: Bits = @bitCast(have.modes.values);
+        // Of the mouse modes the last one counts, so set all of them again.
+        var changed = (new ^ old) & ~separate;
+        if (changed & mouse != 0 or want.flags.mouse_event != have.flags.mouse_event or want.flags.mouse_format != have.flags.mouse_format) changed |= (new | old) & mouse;
+        for ([_]bool{ false, true }) |on| for (mode_tags, 0..) |tag, i| {
+            const bit = @as(Bits, 1) << @intCast(i);
+            if (changed & bit != 0 and (new & bit != 0) == on) self.print("\x1b[{s}{d}{c}", .{ if (tag.ansi) "" else "?", tag.value, @as(u8, if (on) 'h' else 'l') });
+        };
+        if (want.modes.get(.keypad_keys) != have.modes.get(.keypad_keys)) self.put(if (want.modes.get(.keypad_keys)) "\x1b=" else "\x1b>");
+        if (want.flags.modify_other_keys_2 != have.flags.modify_other_keys_2) self.put(if (want.flags.modify_other_keys_2) "\x1b[>4;2m" else "\x1b[>4m");
+        self.shape(want, want.screens.active);
+        const s = want.screens.active;
+        const tabs = for (0..want.cols) |x| {
+            if (want.tabstops.get(x) != have.tabstops.get(x)) break true;
+        } else false;
+        if (tabs) self.put("\x1b[3g");
+        if (tabs) for (0..want.cols) |x| if (want.tabstops.get(x)) self.print("\x1b[{d}G\x1bH", .{x + 1});
+        const region = want.scrolling_region;
+        if (region.top != 0 or region.bottom != want.rows - 1) self.print("\x1b[{d};{d}r", .{ region.top + 1, region.bottom + 1 });
+
+        // Write the last character again. Then a full line is about to wrap, and
+        // a repetition or an accent that follows finds its character.
+        self.row = none;
+        self.joins = want.modes.get(.grapheme_cluster);
+        const c = &s.cursor;
+        const row: Row = .of(s, c.y);
+        var x: usize = if (c.pending_wrap) c.x else c.x -| 1;
+        if (x > 0 and row.cells[x].wide == .spacer_tail) x -= 1;
+        const cell = &row.cells[x];
+        const beside = x + 1 + @intFromBool(cell.wide == .wide) == c.x and want.previous_char == cell.codepoint();
+        if (cell.hasText() and (c.pending_wrap or beside)) {
+            self.go(c.y, x);
+            self.draw(row, x);
+        }
+        if (!c.pending_wrap) self.go(c.y, c.x);
+        self.sgr(c.style);
+        self.hyper(.{});
+        if (!want.modes.get(.wraparound)) self.put("\x1b[?7l");
+    }
+};
+
+/// The newest output and what the user was given of it.
+pub const Pair = struct {
+    newest: Model,
+    shown: Model,
+    /// We no longer know what is shown.
+    stale: bool = false,
+
+    /// Do not move it afterwards.
+    pub fn start(self: *Pair, gpa: mem.Allocator, cols: u16, rows: u16) !void {
+        self.stale = false;
+        try self.newest.start(gpa, cols, rows);
+        errdefer self.newest.stop();
+        try self.shown.start(gpa, cols, rows);
+    }
+    pub fn stop(self: *Pair) void {
+        self.newest.stop();
+        self.shown.stop();
+    }
+    /// PTY output.
+    pub fn feed(self: *Pair, bytes: []const u8) void {
+        if (self.shown.at >= self.newest.verbatim_to) self.newest.verbatim.clearRetainingCapacity();
+        self.newest.feed(bytes);
+    }
+    /// The user's terminal gets these exact bytes, in the order of the output.
+    pub fn served(self: *Pair, bytes: []const u8) void {
+        if (!self.stale) return self.shown.feed(bytes);
+        self.shown.at += bytes.len;
+        if (self.shown.at == self.newest.base and self.newest.stream.ground()) self.renew() catch {};
+    }
     /// The user's terminal has a new size. What it did to its text is unknown.
-    pub fn resize(self: *Mirror, cols: u16, rows: u16) !void {
-        for ([_]*Side{ &self.newest, &self.user.side }) |side| {
-            try side.terminal.resize(self.gpa, .{ .cols = cols, .rows = rows });
-        }
-        self.newest.stream.handler.homed = false;
-        self.resized = @splat(true);
+    pub fn resize(self: *Pair, cols: u16, rows: u16) !void {
+        try self.newest.resize(cols, rows);
+        try self.shown.resize(cols, rows);
+        self.newest.blind[0] = true;
+        if (self.shown.terminal.screens.active_key == .alternate) self.shown.damage = .{ 0, rows };
     }
 
     /// `next` is output that follows the served bytes. We need it when those end
     /// inside a sequence. `anyway` accepts an incomplete synchronized frame.
-    /// The answer is binding: from here on `shown` includes it.
-    pub fn catchUp(self: *Mirror, next: []const u8, anyway: bool) Answer {
-        self.user.out.clearRetainingCapacity();
-        const c = &self.user.side;
-        const damaged = self.user.mend();
-        var n: usize = 0;
-        while (!c.stream.ground() and n < next.len) : (n += 1) self.user.feed(next[n..][0..1]);
-        self.user.put(next[0..n]);
-        self.user.fed = self.user.out.items.len;
-        self.forget();
-        const key = self.newest.terminal.screens.active_key;
-        const full = key == .alternate and self.resized[@backingInt(key)];
-        if (c.stream.ground() and self.newest.base <= c.at and !full and damaged == null) return .{ .position = c.at };
-        if (damaged orelse self.refusal(anyway)) |reason|
-            return .{ .position = c.at, .refused = reason, .again = if (c.at < self.lost_at) self.lost_at else self.newest.at };
-        if (!self.patch(if (full) .resized else .shown)) {
-            self.user.broken = true;
-            self.user.out.items.len = self.user.fed;
-            return .{ .position = c.at, .refused = .failed };
+    /// The answer is binding: nothing of it is reported as served.
+    pub fn catchUp(self: *Pair, next: []const u8, anyway: bool) Answer {
+        const n = &self.newest;
+        const c = &self.shown;
+        c.begin();
+        if (self.stale or n.broken or c.broken) return .{ .position = c.at, .refused = .failed, .again = n.at };
+        var i: usize = 0;
+        while (!c.stream.ground() and i < next.len) : (i += 1) c.feed(next[i..][0..1]);
+        c.put(next[0..i]);
+        c.done = i;
+        const now = c.stream.ground() and c.at >= n.base;
+        if (now and c.damage == null) return .{ .position = c.at };
+        if (n.lost_at > c.at) return .{ .position = c.at, .refused = .exact, .again = n.lost_at };
+        const repeats = n.verbatim.items.len != 0 and c.at < n.verbatim_to;
+        if (repeats and c.at > n.verbatim_from) return .{ .position = c.at, .refused = .exact, .again = n.verbatim_to };
+        const hold = n.terminal.modes.get(.synchronized_output);
+        if (!c.stream.ground() or (n.open and n.stream.handler.saw.anything) or !plain(&n.terminal) or (hold and !anyway))
+            return .{ .position = c.at, .refused = .soon, .again = c.at };
+        const screens = &n.terminal.screens;
+        if (n.blind[@backingInt(screens.active_key)] or (n.blind[0] and !sameScreen(screens.get(.primary).?, c.terminal.screens.get(.primary).?, true)))
+            return .{ .position = c.at, .refused = .blind, .again = n.at };
+        c.put("\x1b[?2026h");
+        if (repeats) c.put(n.verbatim.items);
+        c.execute();
+        c.paint(&n.terminal, .difference);
+        // Overwriting half of a wide character may have erased a neighbor.
+        if (!self.same()) c.paint(&n.terminal, .difference);
+        if (!hold) c.put("\x1b[?2026l");
+        c.execute();
+        self.stale = c.broken or !self.same();
+        if (self.stale) {
+            c.out.items.len = i;
+            return .{ .position = c.at, .refused = .failed, .again = n.at };
         }
         self.arrive();
         return .{ .position = c.at };
     }
-    // The shown terminal is now where the last complete output ended.
-    fn arrive(self: *Mirror) void {
-        self.user.side.at = self.newest.base;
-        self.user.side.base = self.newest.base;
-        self.forget();
+    fn arrive(self: *Pair) void {
+        self.shown.at = self.newest.base;
+        self.shown.base = self.newest.base;
+        self.newest.verbatim.clearRetainingCapacity();
     }
 
-    /// Paints everything for a user who comes back with another terminal.
-    /// What was in it moves into its own scrollback.
-    pub fn restore(self: *Mirror) !Answer {
-        self.user.out.clearRetainingCapacity();
-        const t = &self.newest.terminal;
-        const refused: ?Reason = if (self.newest.broken) .failed else if (self.newest.pending.items.len == longest) .big else null;
-        if (refused) |reason| return .{ .position = self.user.side.at, .refused = reason, .again = self.newest.at };
-        self.user.side.stop(self.gpa);
-        self.user.broken = false;
-        errdefer self.user.broken = true;
-        try self.user.side.start(self.gpa, t.cols, t.rows, false);
-        self.bytes.clearRetainingCapacity();
-        self.verbatim.clearRetainingCapacity();
-        self.user.damage = null;
-        self.user.fed = 0;
-        self.user.put(Copy.notice);
-        self.user.put("\x1b[?7h\x1b[999;1H");
-        for (0..t.rows) |_| self.user.put("\n");
-        self.user.put("\x1b[H");
-        // Ghostty ends both with a zero.
-        if (t.title.items.len != 0) self.user.print("\x1b]2;{s}\x1b\\", .{mem.trimEnd(u8, t.title.items, "\x00")});
-        if (t.pwd.items.len != 0) self.user.print("\x1b]7;{s}\x1b\\", .{mem.trimEnd(u8, t.pwd.items, "\x00")});
-        var changed = t.colors.palette.mask.iterator(.{});
-        while (changed.next()) |i| self.user.rgb("4;{d};", .{i}, t.colors.palette.current[i]);
-        inline for (.{ "foreground", "background", "cursor" }, 10..) |name, number| {
-            if (@field(t.colors, name).override) |value| self.user.rgb("{d};", .{number}, value);
-        }
-        if (t.mouse_shape != .text) self.user.print("\x1b]22;{s}\x1b\\", .{@tagName(t.mouse_shape)});
-        if (t.flags.modify_other_keys_2) self.user.put("\x1b[>4;2m");
-        if (t.flags.mouse_shift_capture == .true) self.user.put("\x1b[>1s");
-        self.user.sync();
-        // An imperfect picture beats none, and we know what is imperfect.
-        _ = self.patch(.empty);
-        self.blind = @splat(false);
-        self.resized = @splat(false);
-        self.user.begun(&self.newest);
-        self.user.feed(self.user.out.items[self.user.fed..]);
-        self.user.side.at = self.newest.at;
-        self.forget();
-        return .{ .position = self.user.side.at, .refused = if (self.user.broken) .failed else null };
-    }
-
-    fn refusal(self: *Mirror, anyway: bool) ?Reason {
+    // Start over with an empty terminal and paint everything.
+    fn renew(self: *Pair) !void {
         const n = &self.newest;
-        const c = &self.user.side;
-        const h = &n.stream.handler;
-        const key = n.terminal.screens.active_key;
-        const now = n.terminal.screens.active;
-        if (n.broken) return .failed;
-        if (!c.stream.ground() or (!n.stream.ground() and h.acted)) return .sequence;
-        if (self.lost_at > self.user.side.at) return self.lost;
-        // Reverse wrap looks at the marks of wrapped lines, and a patch loses those.
-        if (h.odd or n.terminal.modes.get(.reverse_wrap) or n.terminal.modes.get(.reverse_wrap_extended)) return .rare;
-        if (self.blind[@backingInt(key)]) return .blind;
-        if (n.terminal.modes.get(.synchronized_output) and !anyway) return .frame;
-        if (now.charset.single_shift != null or c.terminal.screens.active.charset.single_shift != null) return .cursor;
-        if (!self.possible(now, Copy.cursor(n), true)) return .cursor;
-        // DECSC would tell the user's terminal, but its slot is the program's.
-        // Only entering the alternate screen saves the cursor by itself.
-        if (key == .primary and !sameSaved(now, c.terminal.screens.get(.primary).?)) return .cursor;
-        if (n.terminal.screens.get(.alternate)) |alternate| {
-            const old = c.terminal.screens.get(.alternate);
-            if (if (old) |o| !sameSaved(alternate, o) else alternate.saved_cursor != null) return .cursor;
-            // Out of sight, but the next program there would inherit it.
-            const keyboard = if (old) |o| o.kitty_keyboard else @FieldType(Screen, "kitty_keyboard"){};
-            if (key == .primary and c.terminal.screens.active_key == .primary and (!meta.eql(alternate.kitty_keyboard, keyboard) or alternate.cursor.style.bg_color != if (old) |o| o.cursor.style.bg_color else Style.Color.none)) return .rare;
-        }
-        const primary = n.terminal.screens.get(.primary).?;
-        const old = c.terminal.screens.get(.primary).?;
-        if (key == .primary or !samePrimary(primary, old)) {
-            if (self.blind[0]) return .blind;
-            if (self.resized[0]) return .resized;
-            if (primary.saved_cursor) |*saved| if (!self.possible(primary, savedTarget(saved), false)) return .cursor;
-            if (!unwrapped(primary, old)) return .wrapped;
-        }
-        return null;
+        const c = &self.shown;
+        const damage = c.damage; // by a resize
+        self.stale = true;
+        c.stop();
+        try c.start(n.gpa, n.terminal.cols, n.terminal.rows);
+        // What was there moves into the local scrollback.
+        c.put(Model.neutral ++ "\x1b[999H");
+        for (0..n.terminal.rows) |_| c.put("\n");
+        for (&n.settings) |*raw| c.put(raw.items);
+        c.execute();
+        c.paint(&n.terminal, .empty);
+        if (!self.same()) c.paint(&n.terminal, .difference);
+        self.arrive();
+        self.stale = n.broken or c.broken or !self.same();
+        c.damage = damage;
     }
-    fn unwrapped(new: *const Screen, old: *const Screen) bool {
-        for (0..new.pages.rows) |y| {
-            const a: Row = .of(new, y);
-            const b: Row = .of(old, y);
-            if (a.head.wrap != b.head.wrap or (a.head.wrap and !sameRow(a, b))) return false;
-        }
-        return true;
-    }
-    fn samePrimary(a: *const Screen, b: *const Screen) bool {
-        if (!sameSaved(a, b) or !meta.eql(a.kitty_keyboard, b.kitty_keyboard) or a.cursor.cursor_style != b.cursor.cursor_style) return false;
-        for (0..a.pages.rows) |y| {
-            const p: Row = .of(a, y);
-            const q: Row = .of(b, y);
-            if (p.head.wrap != q.head.wrap or !sameRow(p, q)) return false;
-        }
-        return true;
-    }
-    // A pending wrap needs its character at the edge, origin mode a cursor inside the margins.
-    fn possible(self: *Mirror, screen: *const Screen, t: Target, live: bool) bool {
-        const region = self.newest.terminal.scrolling_region;
-        if (t.origin and (t.y < region.top or t.y > region.bottom or t.x < region.left or t.x > region.right)) return false;
-        const row: Row = .of(screen, t.y);
-        const edge = if (t.x <= region.right) region.right else self.newest.terminal.cols - 1;
-        if (t.pending and (t.x != edge or !row.cells[Copy.half(row, t.x)].hasText())) return false;
-        const stack = &screen.kitty_keyboard;
-        if (live) for (stack.flags[@as(usize, stack.idx) + 1 ..]) |f| if (f.int() != 0) return false;
-        return true;
-    }
-    fn savedTarget(s: *const Screen.SavedCursor) Target {
-        return .{ .x = s.x, .y = s.y, .pending = s.pending_wrap, .origin = s.origin, .style = s.style, .charset = &s.charset };
+    /// `out` paints everything for a user who comes back with another terminal.
+    pub fn restore(self: *Pair) !Answer {
+        const n = &self.newest;
+        if (n.open and n.stream.handler.saw.anything) return .{ .position = self.shown.at, .refused = .soon };
+        try self.renew();
+        n.blind = @splat(false);
+        self.shown.damage = null;
+        // Exact output continues at the end, so repeat what is incomplete.
+        const from = self.shown.out.items.len;
+        self.shown.put(n.pending.items);
+        self.shown.feed(self.shown.out.items[from..]);
+        return .{ .position = self.shown.at };
     }
 
-    fn patch(self: *Mirror, start: enum { shown, resized, empty }) bool {
-        const restoring = start == .empty;
-        self.user.wanted = &self.newest;
-        defer self.user.wanted = &self.user.side;
+    fn same(self: *Pair) bool {
         const n = &self.newest.terminal;
-        const c = &self.user.side.terminal;
-        const frames = !restoring and self.newest.stream.handler.frames;
-        if (frames and !c.modes.get(.synchronized_output)) self.user.put("\x1b[?2026h");
-        self.user.put(self.bytes.items);
-        self.verbatim.clearRetainingCapacity();
-        self.bytes.clearRetainingCapacity();
-        self.user.sync();
-        if (start == .resized) {
-            self.user.neutral(.resized);
-            self.user.put("\x1b[2J");
-            self.resized[1] = false;
-        }
-        for (0..3) |round| {
-            // Later rounds only see cells that the first could not settle.
-            self.user.careful = round != 0;
-            self.user.neutral(.known);
-            self.user.cluster(n.modes.get(.grapheme_cluster));
-            const primary = n.screens.get(.primary).?;
-            const old = c.screens.get(.primary).?;
-            if (n.screens.active_key == .primary or !samePrimary(primary, old)) {
-                if (c.screens.active_key == .alternate) {
-                    const alternate = n.screens.get(.alternate).?;
-                    self.keys(alternate, c.screens.active);
-                    self.user.sgr(alternate.cursor.style); // see Handler.mode
-                    self.user.put("\x1b[?1049l");
-                    self.user.sync();
-                    self.user.neutral(.known);
-                }
-                self.user.flow = restoring and round == 0;
-                self.paint(primary, old);
-                self.user.flow = false;
-                self.keys(primary, old);
-            }
-            if (n.screens.active_key == .alternate) {
-                if (c.screens.active_key == .primary) {
-                    // Entering saves the cursor again. Stand where it was saved.
-                    if (primary.saved_cursor) |*saved| {
-                        self.user.margins();
-                        self.user.place(primary, savedTarget(saved), false);
-                    }
-                    self.shape(primary, old);
-                    self.user.put("\x1b[?1049h");
-                    self.user.sync();
-                    self.user.neutral(.known);
-                }
-                const now = n.screens.active;
-                self.paint(now, c.screens.active);
-                self.keys(now, c.screens.active);
-            }
-            self.state(restoring);
-            if (self.user.broken) return false;
-            if (self.same(restoring)) return true;
-        }
-        return false;
-    }
-
-    fn same(self: *Mirror, restoring: bool) bool {
-        const n = &self.newest.terminal;
-        const c = &self.user.side.terminal;
+        const c = &self.shown.terminal;
         const a = n.screens.active;
         const b = c.screens.active;
-        if (n.screens.active_key != c.screens.active_key) return false;
-        const x: Bits = @bitCast(n.modes.values);
-        const y: Bits = @bitCast(c.modes.values);
-        const ignored = screen_modes | if (restoring) comptime modeBits(&.{"synchronized_output"}) else 0;
-        if ((x ^ y) & ~ignored != 0) return false;
-        if (n.flags.mouse_event != c.flags.mouse_event or n.flags.mouse_format != c.flags.mouse_format) return false;
-        if (!meta.eql(n.scrolling_region, c.scrolling_region)) return false;
-        if (a.cursor.x != b.cursor.x or a.cursor.y != b.cursor.y or a.cursor.pending_wrap != b.cursor.pending_wrap) return false;
-        if (!a.cursor.style.eql(b.cursor.style) or a.cursor.cursor_style != b.cursor.cursor_style) return false;
-        if (!sameCharset(&a.charset, &b.charset) or !Link.eql(.ofCursor(a), .ofCursor(b))) return false;
-        for (0..n.cols) |i| if (n.tabstops.get(i) != c.tabstops.get(i)) return false;
         const primary = n.screens.get(.primary).?;
-        const old = c.screens.get(.primary).?;
-        for (0..n.rows) |i| {
-            if (!sameRow(.of(primary, i), .of(old, i))) return false;
-            if (!restoring and Row.of(primary, i).head.wrap != Row.of(old, i).head.wrap) return false;
-            if (a != primary and !sameRow(.of(a, i), .of(b, i))) return false;
-        }
-        if (!restoring and !(sameSaved(primary, old) and sameSaved(a, b))) return false;
-        return meta.eql(a.kitty_keyboard, b.kitty_keyboard) and meta.eql(primary.kitty_keyboard, old.kitty_keyboard);
-    }
-
-    fn paint(self: *Mirror, new: *const Screen, old: *const Screen) void {
-        // Never on the primary screen, where it could reach the scrollback.
-        if (!self.user.careful and new != self.newest.terminal.screens.get(.primary).?) self.scroll(new, old);
-        for (0..3) |_| {
-            for (0..new.pages.rows) |y| {
-                const a: Row = .of(new, y);
-                const b: Row = .of(old, y);
-                if (!sameRow(a, b)) self.user.paintRow(y, a, b);
-            }
-            if (self.user.fed == self.user.out.items.len) break;
-            // Overwriting half of a wide character erases the other half.
-            self.user.sync();
-        }
-    }
-
-    // If most changed rows are old rows at another height, move them first.
-    fn scroll(self: *Mirror, new: *const Screen, old: *const Screen) void {
-        const rows = new.pages.rows;
-        if (rows > 256) return;
-        var changed: usize = 0;
-        for (0..rows) |y| changed += @intFromBool(!sameRow(.of(new, y), .of(old, y)));
-        if (changed < 3) return;
-        var before: [256]u64 = undefined;
-        var after: [256]u64 = undefined;
-        for (0..rows) |y| {
-            before[y] = hash(.of(old, y));
-            after[y] = hash(.of(new, y));
-        }
-        var best: usize = 2; // two rows pay for the sequence
-        var shift: usize = 0;
-        var up = true;
-        var top: usize = 0;
-        var bottom: usize = 0;
-        for (1..rows) |d| for ([_]bool{ true, false }) |direction| {
-            // The longest stretch that gains, gaps included.
-            var gain: isize = 0;
-            var start: usize = 0;
-            for (0..rows - d) |i| {
-                const to = if (direction) i else i + d;
-                const from = if (direction) i + d else i;
-                if (gain <= 0) {
-                    gain = 0;
-                    start = i;
-                }
-                if (after[to] == before[to]) gain -= 1;
-                if (after[to] == before[from] and after[to] != 0) gain += 1;
-                if (gain > best) {
-                    best = @intCast(gain);
-                    shift = d;
-                    up = direction;
-                    top = start;
-                    bottom = i + d;
-                }
-            }
-        };
-        if (shift == 0) return;
-        self.user.print("\x1b[{d};{d}r\x1b[{d}{s}\x1b[r", .{ top + 1, bottom + 1, shift, if (up) "S" else "T" });
-        self.user.row = Copy.none;
-        self.user.sync();
-    }
-    // Zero for an empty row. Equal rows of both terminals have equal hashes.
-    fn hash(row: Row) u64 {
-        var sum: u64 = 0;
-        var used: u64 = 0;
-        var id: u16 = 0;
-        var style: u64 = 0;
-        for (row.cells) |*cell| {
-            const bits = look(cell);
-            used |= bits;
-            if (cell.style_id != id) {
-                const all = row.style(cell).bits();
-                id = cell.style_id;
-                style = @truncate(all ^ (all >> 64) *% 0x9e3779b97f4a7c15);
-            }
-            sum = ((sum ^ bits) *% 0xd6e8feb86659fd93) ^ style;
-            sum ^= sum >> 32;
-        }
-        return if (used == 0) 0 else sum | 1;
-    }
-
-    fn keys(self: *Mirror, new: *const Screen, old: *const Screen) void {
-        const a = &new.kitty_keyboard;
-        if (meta.eql(a.*, old.kitty_keyboard)) return;
-        self.user.put("\x1b[<8u");
-        if (a.flags[0].int() != 0) self.user.print("\x1b[={d}u", .{a.flags[0].int()});
-        for (a.flags[1 .. @as(usize, a.idx) + 1]) |f| self.user.print("\x1b[>{d}u", .{f.int()});
-    }
-
-    // Ghostty keeps a shape for each screen, others only one.
-    fn shape(self: *Mirror, new: *const Screen, old: *const Screen) void {
-        const n = &self.newest.terminal;
-        const c = &self.user.side.terminal;
-        const a = &new.cursor;
-        const b = &old.cursor;
-        const blink = n.modes.get(.cursor_blinking);
-        if (a.cursor_style != b.cursor_style or n.cursor.is_default != c.cursor.is_default) {
-            const steady: u8 = switch (a.cursor_style) {
-                .block, .block_hollow => 2,
-                .underline => 4,
-                .bar => 6,
-            };
-            const plain = n.cursor.is_default and a.cursor_style == n.cursor.default_style;
-            self.user.print("\x1b[{d} q", .{if (plain) 0 else steady - @intFromBool(blink)});
-            if (plain and blink) self.user.put("\x1b[?12h");
-        } else if (blink != c.modes.get(.cursor_blinking)) self.user.put(if (blink) "\x1b[?12h" else "\x1b[?12l");
-    }
-
-    fn state(self: *Mirror, restoring: bool) void {
-        self.user.sync();
-        const n = &self.newest.terminal;
-        const c = &self.user.side.terminal;
-        const now = n.screens.active;
-        const want: Bits = @bitCast(n.modes.values);
-        const have: Bits = @bitCast(c.modes.values);
-        self.user.switches((want ^ have) & ~special_modes, want);
-        if (n.modes.get(.keypad_keys) != c.modes.get(.keypad_keys)) self.user.put(if (n.modes.get(.keypad_keys)) "\x1b=" else "\x1b>");
-        if ((want ^ have) & mouse_modes != 0 or n.flags.mouse_event != c.flags.mouse_event or n.flags.mouse_format != c.flags.mouse_format) {
-            // The last one set is the one that counts, and any reset stops it.
-            self.user.switches(have & mouse_modes, 0);
-            const event: Bits = switch (n.flags.mouse_event) {
-                .none => 0,
-                .x10 => comptime modeBits(&.{"mouse_event_x10"}),
-                .normal => comptime modeBits(&.{"mouse_event_normal"}),
-                .button => comptime modeBits(&.{"mouse_event_button"}),
-                .any => comptime modeBits(&.{"mouse_event_any"}),
-            };
-            const format: Bits = switch (n.flags.mouse_format) {
-                .x10 => 0,
-                .utf8 => comptime modeBits(&.{"mouse_format_utf8"}),
-                .sgr => comptime modeBits(&.{"mouse_format_sgr"}),
-                .urxvt => comptime modeBits(&.{"mouse_format_urxvt"}),
-                .sgr_pixels => comptime modeBits(&.{"mouse_format_sgr_pixels"}),
-            };
-            self.user.switches(want & mouse_modes & ~(event | format), want);
-            const events = comptime modeBits(&.{ "mouse_event_x10", "mouse_event_normal", "mouse_event_button", "mouse_event_any" });
-            for ([_]Bits{ events, mouse_modes & ~events }, [_]Bits{ event, format }) |all, active| {
-                const off = all & ~want;
-                if (active == 0 and want & all != 0) self.user.switches(off & (~off +% 1), 0);
-                self.user.switches(active, active);
-            }
-        }
-        self.shape(now, c.screens.active);
-        const tabs = for (0..n.cols) |x| {
-            if (n.tabstops.get(x) != c.tabstops.get(x)) break true;
-        } else false;
-        if (tabs) {
-            self.user.put("\x1b[3g");
-            for (0..n.cols) |x| if (n.tabstops.get(x)) self.user.print("\x1b[{d}G\x1bH", .{x + 1});
-        }
-        self.user.clusters = n.modes.get(.grapheme_cluster);
-        self.user.margins();
-        self.user.place(now, Copy.cursor(&self.newest), true);
-        self.user.finally(.ofCursor(now));
-        self.user.sync();
-        const hold = !restoring and n.modes.get(.synchronized_output);
-        if (hold != c.modes.get(.synchronized_output)) self.user.put(if (hold) "\x1b[?2026h" else "\x1b[?2026l");
-        self.user.sync();
+        const known = ~(comptime modeBits(&.{ "alt_screen_save_cursor_clear_enter", "save_cursor", "synchronized_output" }));
+        for (0..n.cols) |x| if (n.tabstops.get(x) != c.tabstops.get(x)) return false;
+        return n.screens.active_key == c.screens.active_key and
+            (@as(Bits, @bitCast(n.modes.values)) ^ @as(Bits, @bitCast(c.modes.values))) & known == 0 and
+            n.flags.mouse_event == c.flags.mouse_event and n.flags.mouse_format == c.flags.mouse_format and
+            n.flags.modify_other_keys_2 == c.flags.modify_other_keys_2 and
+            meta.eql(n.scrolling_region, c.scrolling_region) and meta.eql(sets(a.charset), sets(b.charset)) and plain(n) and plain(c) and
+            a.cursor.x == b.cursor.x and a.cursor.y == b.cursor.y and a.cursor.pending_wrap == b.cursor.pending_wrap and
+            a.cursor.style.eql(b.cursor.style) and a.cursor.cursor_style == b.cursor.cursor_style and (a == primary or sameScreen(a, b, false)) and
+            sameScreen(primary, c.screens.get(.primary).?, true);
     }
 };
 
@@ -1618,20 +887,21 @@ fn skip(shown: []const u8, skipped: []const u8, later: []const u8, expected: ?Re
     errdefer std.debug.print("shown '{f}' skipped '{f}'\n", .{ std.ascii.hexEscape(shown, .lower), std.ascii.hexEscape(skipped, .lower) });
     const all = try std.mem.concat(testing.allocator, u8, &.{ shown, skipped, later });
     defer testing.allocator.free(all);
-    const mirror = try Mirror.create(testing.allocator, 20, 4);
-    defer mirror.destroy();
+    var pair: Pair = undefined;
+    try pair.start(testing.allocator, 20, 4);
+    defer pair.stop();
     var user: [2]User = undefined;
     for (&user) |*u| try u.start(20, 4);
     defer for (&user) |*u| u.stop();
-    mirror.feed(all[0 .. shown.len + skipped.len]);
-    mirror.served(shown);
-    const got = mirror.catchUp(skipped, false);
+    pair.feed(all[0 .. shown.len + skipped.len]);
+    pair.served(shown);
+    const got = pair.catchUp(skipped, false);
     try testing.expectEqual(expected, got.refused);
     user[0].write(shown);
-    user[0].write(mirror.user.out.items);
+    user[0].write(pair.shown.out.items);
     user[0].write(all[@intCast(got.position)..]);
     user[1].write(all);
-    if (got.refused) |_| try testing.expect(got.again > got.position or got.refused.? == .frame or got.again == shown.len + skipped.len);
+    if (got.refused == .exact) try testing.expect(got.again > got.position);
     try expectSame(&user[1], &user[0]);
 }
 
@@ -1641,20 +911,21 @@ test "what a patch carries and what it refuses" {
         // The end of the output may lie inside a sequence or a character.
         .{ alternate, "\x1b[Hnew\x1b[3", "1mred", null },
         .{ alternate, "\x1b[Hnew\xe4\xbd", "\xa0", null },
-        .{ alternate, "\x1b[Hnew\x1b[\x07", "1mx", .sequence },
+        .{ alternate, "\x1b[Hnew\x1b[\x07", "1mx", .soon },
         .{ alternate ++ "\x1b[4", ";1mbold\x1b[H", "x", null },
         .{ alternate ++ "\x1b[4:", "3;58:2::1:2:3mcurly\x1b[H", "x", null },
         .{ alternate, "x", "\u{301}y", null },
         .{ alternate, "x", "\x1b[3b", null },
         .{ alternate, "\x1b[2;20Hx", "y", null },
-        .{ alternate, "\x1b[?2026h\x1b[Hhalf", "\x1b[?2026l", .frame },
+        .{ alternate, "\x1b[?2026h\x1b[Hhalf", "\x1b[?2026l", .soon },
         .{ alternate, "\x1b[?2026h\x1b[Hwhole\x1b[?2026l", "", null },
         // The primary screen: only what does not reach the scrollback.
         .{ "10%", "\r20%\r30%", "\r40%", null },
-        .{ "a\r\nb\r\nc\r\nd", "\r\ne", "", .scroll },
-        .{ "a", "\x1b[H\x1b[2J", "", .scroll },
-        .{ "a", "\x1b[4;20Hxy", "", .scroll },
-        .{ "a line that wraps once more", "\x1b[Hy", "", .wrapped },
+        .{ "a\r\nb\r\nc\r\nd", "\r\ne", "", .exact },
+        .{ "a", "\x1b[H\x1b[2J", "", .exact },
+        .{ "a", "\x1b[4;20Hxy", "", .exact },
+        .{ "a line that wraps once more", "\x1b[Hy", "", null },
+        .{ "a line that wraps once more", "\x1b[2Hy\x1b[1;20HZ", "", null },
         .{ "a\x1b[?1049h", "b\x1b[?1049l", "c", null },
         .{ "a", "bc\x1b[?1049hd", "e\x1b[?1049lf", null },
         // Verbatim.
@@ -1662,120 +933,110 @@ test "what a patch carries and what it refuses" {
         .{ alternate, "\x1b]4;1;rgb:12/34/56\x07\x1b]11;#102030\x07\x1b]10;?\x07\x1b]104;2\x07\x1b]12;red\x07", "", null },
         // Only the user's terminal knows.
         .{ "a", "\x1b[3J", "b", null },
-        .{ "a", "\x1b[?1049h\x1b[3J", "b", .scroll },
-        .{ alternate, "\x1b[6n", "", .query },
-        .{ alternate, "\x1b[?2026$p", "", .query },
-        .{ alternate, "\x1bP+q544e\x1b\\", "", .string },
-        .{ alternate, "\x1b_Ga=T,f=24,s=1,v=1;AAAA\x1b\\", "", .string },
+        .{ "a", "\x1b[?1049h\x1b[3J", "b", .exact },
+        .{ alternate, "\x1b[6n", "", .exact },
+        .{ alternate, "\x1b[?2026$p", "", .exact },
+        .{ alternate, "\x1bP+q544e\x1b\\", "", .exact },
+        .{ alternate, "\x1b_Ga=T,f=24,s=1,v=1;AAAA\x1b\\", "", .exact },
         .{ alternate ++ "\x1b_Ga=T,f=24,s=1,v=1;AAAA\x1b\\", "text", "", .blind },
         .{ alternate ++ "\x1bPq#0~\x1b\\", "text", "", .blind },
         .{ alternate ++ "\x1b_Ga=T,f=24,s=1,v=1;AAAA\x1b\\\x1b[2J", "text", "", null },
         .{ alternate ++ "\x1b_Gi=1,a=q,f=24,s=1,v=1;AAAA\x1b\\", "text", "", null },
-        .{ alternate, "\x1b]1337;File=inline=1:AA\x07", "", .unknown },
-        .{ alternate, "\x1b[?7777h", "", .unknown },
+        .{ alternate, "\x1b]1337;File=inline=1:AA\x07", "", .exact },
+        .{ alternate, "\x1b[?7777h", "", .exact },
         .{ alternate ++ "\x1b[65;1;1;2;2$x", "text", "", .blind },
-        .{ alternate, "\x1b[?1000s", "", .rare },
-        .{ alternate, "\x1bc", "", .rare },
-        .{ alternate, "\x1b[!p", "", .rare },
-        .{ "", "\x1b]133;A\x07$ ", "", .rare },
-        .{ alternate, "\x1b[2;2H\x1b7\x1b[H", "\x1b8x", .cursor },
+        .{ alternate, "\x1b[?1000s", "", .exact },
+        .{ alternate, "\x1bc", "", .exact },
+        .{ alternate, "\x1b[!p", "", .exact },
+        .{ "", "\x1b]133;A\x07$ ", "", .exact },
+        .{ alternate, "\x1b[2;2H\x1b7\x1b[H", "\x1b8x", null },
         .{ alternate ++ "\x1b7", "\x1b[Habc", "\x1b8x", null },
         // Modes and other state.
         .{ alternate, "\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[?1h\x1b=\x1b[>5u\x1b[>4;2m\x1b[?1004h", "", null },
         .{ alternate ++ "\x1b[?1003h\x1b[?1006h\x1b[>5u", "\x1b[?1003l\x1b[?1002h\x1b[<u\x1b[=3u", "", null },
         .{ alternate, "\x1b[5 q\x1b[?25l", "", null },
         .{ alternate ++ "\x1b[4 q", "\x1b[0 q\x1b[?12h", "", null },
-        .{ alternate, "\x1b[2;3r\x1b[?6h\x1b[2;4H", "\nx", null },
-        .{ alternate, "\x1b[?69h\x1b[5;9s\x1b[2;3r\x1b[2;7H", "ab\ncd\n\nx", null },
-        .{ alternate, "\x1b(0\x1b)A\x0elqk", "#\x0fq", null },
-        .{ alternate, "\x1b[4h\x1b[?7l\x1b[H", "ins", null },
+        .{ alternate, "\x1b[2;3r\x1b[3;4H", "\nx", null },
+        .{ alternate ++ "\x1b[2;3r\x1b[?6h\x1b(0\x1b[4h", "\x1b[?6l\x1b(B\x1b[4labc", "\nx", null },
+        .{ alternate, "\x1b[2;3r\x1b[?6h\x1b[2;4H", "\nx", .soon },
+        .{ alternate, "\x1b[?69h\x1b[5;9s\x1b[2;3r\x1b[2;7H", "ab\ncd\n\nx", .soon },
+        .{ alternate, "\x1b(0lqk", "q", .soon },
+        .{ alternate, "\x1b(B\x1b)0\x0elqk\x0f", "\x0eq", null },
+        .{ alternate, "\x1b[?7l\x1b[H", "text", null },
         .{ alternate, "\x1b[3g\x1b[1;5H\x1bH\r", "\tx", null },
-        .{ alternate, "\x1b]8;id=a;http://x\x07link", "more\x1b]8;;\x07", null },
+        .{ alternate, "\x1b]8;id=a;http://x\x07link\x1b]8;;\x07", "x", null },
+        .{ alternate, "\x1b]8;id=a;http://x\x07link", "more\x1b]8;;\x07", .soon },
         .{ alternate, "\x1b[44m\x1b[2J\x1b[2;3H\x1b[4X\x1b[m\x1b[3H\x1b[41m\x1b[K", "x", null },
         .{ alternate ++ "\x1b[H你好你好", "\x1b[1;2Hx\x1b[1;6H世", "y", null },
         .{ alternate, "\x1b[?2027h👨‍👩‍👧 ❤️ 🇩🇪", "x", null },
-        .{ alternate, "\x1b[?1047h", "", .rare },
-        .{ alternate, "\x1b[1\"q", "x", .rare },
+        .{ alternate, "\x1b[?1047h", "", .soon },
+        .{ alternate, "\x1b[1\"q", "x", .soon },
     };
     for (cases) |c| try skip(c[0], c[1], c[2], c[3]);
 }
 
-test "a scrolled screen needs few bytes" {
-    const mirror = try Mirror.create(testing.allocator, 80, 24);
-    defer mirror.destroy();
-    mirror.feed("\x1b[?1049h");
-    for (0..24) |i| {
-        var buf: [96]u8 = undefined;
-        mirror.feed(try std.fmt.bufPrint(&buf, "\x1b[{d}HLine {d} with some text about nothing at all", .{ i + 1, i * 7919 }));
-    }
-    _ = mirror.catchUp("\x1b[?1049h", false);
-    mirror.feed("\x1b[24H\nthe only new line");
-    try testing.expectEqual(null, mirror.catchUp("\x1b[24H\n", false).refused);
-    try testing.expect(mirror.user.out.items.len < 60);
-}
-
 test "after a resize the alternate screen is painted anew" {
-    const mirror = try Mirror.create(testing.allocator, 20, 4);
-    defer mirror.destroy();
+    var pair: Pair = undefined;
+    try pair.start(testing.allocator, 20, 4);
+    defer pair.stop();
     const before = "\x1b[?1049hsome text\x1b[3;2Hmore";
-    mirror.feed(before);
-    mirror.served(before);
-    try mirror.resize(12, 5);
-    try testing.expectEqual(null, mirror.catchUp("", false).refused);
+    pair.feed(before);
+    pair.served(before);
+    try pair.resize(12, 5);
+    try testing.expectEqual(null, pair.catchUp("", false).refused);
     var user: [2]User = undefined;
     for (&user) |*u| try u.start(12, 5);
     defer for (&user) |*u| u.stop();
     user[0].write("\x1b[?1049h\x1b[2;4rgarbage\x1b[5Hgarbage\x1b[31m");
     user[0].write("\x1b[m"); // the pen is known
-    user[0].write(mirror.user.out.items);
+    user[0].write(pair.shown.out.items);
     user[1].write(before);
     try expectSame(&user[1], &user[0]);
 }
 
 test "a notice and its repair, without a server" {
-    // Mouse, margins, colors, half a sequence: the program is in the middle of it.
-    for ([_][]const u8{ "", "\x1b[?1049h\x1b[2;3r\x1b[?6h\x1b[4h", "a\r\nb\x1b[31;1m", "\x1b(0", "\x1b]8;id=a;http://x\x07" }) |start| {
-        for ([_][]const u8{ "", "\x1b[3", "\xe4\xbd", "\x1b]2;tit" }, [_][]const u8{ "", "2mx", "\xa0", "le\x07" }) |half, rest| {
-            var copy: Copy = undefined;
-            try copy.start(testing.allocator, 20, 4);
-            defer copy.stop();
-            var user: [2]User = undefined;
-            for (&user) |*u| try u.start(20, 4);
-            defer for (&user) |*u| u.stop();
-            for ([_][]const u8{ start, "text", half }) |piece| {
-                copy.feed(piece);
-                for (&user) |*u| u.write(piece);
-            }
-            try testing.expectEqual(half.len == 0, copy.calm());
-            user[0].write(Copy.notice ++ "\x1b[1H\x1b[7mno connection\x1b[K");
-            copy.disturb(0);
-            try testing.expectEqual(null, copy.repair());
-            user[0].write(copy.out.items);
-            for (&user) |*u| u.write(rest);
-            try expectSame(&user[1], &user[0]);
+    for ([_][]const u8{ "", "\x1b[?1049h\x1b[2;3r\x1b[?1000h", "a\r\nb\x1b[31;1m", "\x1b[3;4H\x1b7", "\x1b]8;id=a;http://x\x07link\x1b]8;;\x07" }) |before| {
+        var model: Model = undefined;
+        try model.start(testing.allocator, 20, 4);
+        defer model.stop();
+        var user: [2]User = undefined;
+        for (&user) |*u| try u.start(20, 4);
+        defer for (&user) |*u| u.stop();
+        for ([_][]const u8{ before, "text" }) |piece| {
+            model.feed(piece);
+            for (&user) |*u| u.write(piece);
         }
+        try testing.expect(model.calm());
+        user[0].write(Model.neutral ++ "\x1b[1H\x1b[7mno connection\x1b[K");
+        model.repair(0, 0);
+        user[0].write(model.out.items);
+        for (&user) |*u| u.write("\u{301}\x1b8x");
+        try expectSame(&user[1], &user[0]);
     }
-    var copy: Copy = undefined;
-    try copy.start(testing.allocator, 20, 4);
-    defer copy.stop();
-    copy.feed("\x1b[?2026h");
-    try testing.expect(!copy.calm());
+    for ([_][]const u8{ "\x1b[3", "\xe4\xbd", "\x1b]2;tit", "\x1b[?2026h", "\x1b(0", "\x1b]8;;http://x\x07", "\x1b[?6h" }) |awkwardly| {
+        var model: Model = undefined;
+        try model.start(testing.allocator, 20, 4);
+        defer model.stop();
+        model.feed(awkwardly);
+        try testing.expect(!model.calm());
+    }
 }
 
 fn restored(output: []const u8, user: *User) !void {
-    const mirror = try Mirror.create(testing.allocator, user.terminal.cols, user.terminal.rows);
-    defer mirror.destroy();
-    mirror.feed(output);
-    const got = try mirror.restore();
+    var pair: Pair = undefined;
+    try pair.start(testing.allocator, user.terminal.cols, user.terminal.rows);
+    defer pair.stop();
+    pair.feed(output);
+    const got = try pair.restore();
     try testing.expectEqual(null, got.refused);
     try testing.expectEqual(output.len, got.position);
-    try testing.expect(mem.find(u8, mirror.user.out.items, "2026h") == null);
-    user.write(mirror.user.out.items);
+    try testing.expect(mem.find(u8, pair.shown.out.items, "2026h") == null);
+    user.write(pair.shown.out.items);
 }
 
 test "return with another terminal" {
     const outputs = [_][]const u8{
-        "\x1b]2;title\x07\x1b]7;file://host/dir\x07\x1b]11;#102030\x07\x1b]4;3;#010203\x07text",
+        "\x1b]2;title\x07\x1b]7;file://host/dir\x07\x1b]11;#102030\x07text",
         "\x1b[5 qx",
         "\x1b[3 q\x1b[?25l",
         "\x1b[?12hx",
@@ -1822,26 +1083,26 @@ test "quit switches off what the program has switched on" {
     const programs = [_][]const u8{
         "\x1b[?1049h\x1b[?1h\x1b=\x1b[?1002h\x1b[?1006h\x1b[?1004h\x1b[?2004h\x1b[>5u\x1b[>4;2m\x1b[?25l\x1b[5 q\x1b[2;3r\x1b[31m\x1b(0text",
         "\x1b[?1049h\x1b[=5u\x1b[>1u\x1b[?69h\x1b[3;9s\x1b[?6h\x1b[4h\x1b[?7l\x1b[?2026hx\x1b[3",
-        "\x1b[?1003h\x1b[?2004h\x1b]4;1;#123456\x07\x1b]10;#123456\x07\x1b]11;#123456\x07\x1b]12;#123456\x07\x1b]22;pointer\x07",
+        "\x1b[?1003h\x1b[?2004h\x1b]10;#123456\x07\x1b]11;#123456\x07\x1b]12;#123456\x07",
         "\x1b[2;3r\x1b[3;5H\x1b]8;;http://x\x07",
-        "\x1b[?47h\x1b[?1000htext",
+
         "nothing",
     };
     for (programs) |program| {
         errdefer std.debug.print("{f}\n", .{std.ascii.hexEscape(program, .lower)});
-        var copy: Copy = undefined;
-        try copy.start(testing.allocator, 20, 4);
-        defer copy.stop();
+        var model: Model = undefined;
+        try model.start(testing.allocator, 20, 4);
+        defer model.stop();
         var user: [2]User = undefined;
         for (&user) |*u| try u.start(20, 4);
         defer for (&user) |*u| u.stop();
         const before = "$ program\r\n";
-        copy.feed(before ++ "\x1b[>1u"); // the program that started it had this
-        copy.feed(program);
+        model.feed(before ++ "\x1b[>1u"); // the program that started it had this
+        model.feed(program);
         user[0].write(before ++ "\x1b[>1u");
         user[0].write(program);
-        copy.quit();
-        user[0].write(copy.out.items);
+        try model.quit();
+        user[0].write(model.out.items);
         user[1].write(before);
         const a = &user[0].terminal;
         const b = &user[1].terminal;
@@ -1850,52 +1111,53 @@ test "quit switches off what the program has switched on" {
         try testing.expectEqual(b.scrolling_region, a.scrolling_region);
         try testing.expectEqual(b.flags.mouse_event, a.flags.mouse_event);
         try testing.expectEqual(b.flags.modify_other_keys_2, a.flags.modify_other_keys_2);
-        try testing.expectEqual(b.mouse_shape, a.mouse_shape);
-        try testing.expectEqual(@as(usize, 0), a.colors.palette.mask.count());
         try testing.expect(a.colors.background.override == null and a.colors.foreground.override == null and a.colors.cursor.override == null);
         const s = a.screens.active;
         try testing.expectEqual(@as(u3, 0), s.kitty_keyboard.idx);
         try testing.expect(s.cursor.style.default() and s.cursor.hyperlink == null and s.cursor.cursor_style == .block);
-        try testing.expect(sameCharset(&s.charset, &b.screens.active.charset));
+        try testing.expect(plainSet(s.charset));
         // The text of the primary screen stays, and so does the place in it.
         if (mem.startsWith(u8, program, "\x1b[?1049h")) try expectSame(&user[1], &user[0]);
         if (mem.startsWith(u8, program, "\x1b[2;3r")) try testing.expect(s.cursor.x == 4 and s.cursor.y == 2);
-        if (mem.eql(u8, program, "nothing")) try testing.expectEqualStrings("\x1b[<1u", copy.out.items);
+        if (mem.eql(u8, program, "nothing")) try testing.expectEqualStrings("\x1b[?2026l" ++ Model.neutral ++ "\x1b[<8u\x1b[=0u\x1b[2;8H", model.out.items);
     }
 }
 
 test "images of any length in bounded memory" {
-    const mirror = try Mirror.create(testing.allocator, 20, 4);
-    defer mirror.destroy();
+    var pair: Pair = undefined;
+    try pair.start(testing.allocator, 20, 4);
+    defer pair.stop();
     const piece: [16384]u8 = @splat('A');
     for ([_][]const u8{ "\x1b_Ga=T,f=24,s=1,v=1;", "\x1bPq", "\x1b]1337;File=:", "\x1b]52;c;" }) |start| {
-        mirror.feed(start);
-        mirror.served(start);
+        pair.feed(start);
+        pair.served(start);
         for (0..64) |_| {
-            mirror.feed(&piece);
-            mirror.served(&piece);
+            pair.feed(&piece);
+            pair.served(&piece);
         }
-        try testing.expect(mirror.newest.pending.capacity <= 2 * longest and mirror.user.side.pending.capacity <= 2 * longest);
-        try testing.expectEqual(.sequence, mirror.catchUp("", false).refused.?);
-        mirror.feed("\x1b\\");
-        mirror.served("\x1b\\");
+        try testing.expect(pair.newest.pending.capacity <= 2 * longest and pair.shown.pending.capacity <= 2 * longest);
+        try testing.expect(pair.catchUp("", false).refused != null);
+        pair.feed("\x1b\\");
+        pair.served("\x1b\\");
     }
     // Too long to repeat, so it blocks once and no longer.
-    try testing.expectEqual(@as(usize, 0), mirror.bytes.items.len);
+    pair.feed("x");
+    try testing.expectEqual(@as(usize, 0), pair.newest.verbatim.items.len);
 }
 
 test "resize with thousands of wrapped links and with prompts" {
-    const mirror = try Mirror.create(testing.allocator, 80, 24);
-    defer mirror.destroy();
+    var pair: Pair = undefined;
+    try pair.start(testing.allocator, 80, 24);
+    defer pair.stop();
     var buf: [128]u8 = undefined;
     for (0..4000) |i| {
         const bytes = try std.fmt.bufPrint(&buf, "\x1b]8;;http://example.com/{d}\x1b\\link {d}\x1b]8;;\x1b\\\r\x1b]133;A\x07$ ", .{ i, i });
-        mirror.feed(bytes);
-        mirror.served(bytes);
+        pair.feed(bytes);
+        pair.served(bytes);
     }
     for ([_][2]u16{ .{ 7, 24 }, .{ 200, 3 }, .{ 1, 1 }, .{ 80, 24 } }) |size| {
-        try mirror.resize(size[0], size[1]);
-        _ = mirror.catchUp("", false);
-        try testing.expectEqual(null, (try mirror.restore()).refused);
+        try pair.resize(size[0], size[1]);
+        _ = pair.catchUp("", false);
+        try testing.expectEqual(null, (try pair.restore()).refused);
     }
 }

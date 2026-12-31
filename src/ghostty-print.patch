@@ -1,0 +1,12 @@
+--- a/Terminal.zig
++++ b/Terminal.zig
+@@ -629,6 +629,9 @@
+     // Check if we can do the fast path up front. If we can't
+     // we need to go back to scalar `print`.
+     const fast = fast: {
++        // zzh: batches of other text are not worth their 8 KB.
++        if (Cp != u8) break :fast false;
++
+         // Only the main display is supported.
+         if (self.status_display != .main) break :fast false;
+ 

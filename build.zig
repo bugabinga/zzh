@@ -97,7 +97,7 @@ fn screen(b: *std.Build) void {
     check.addFileArg2(script, .{});
     check.addArg("check");
     check.addDirectoryArg2(recordings, .{});
-    for (0..19) |i| check.addArtifactArg2(judge(b, broken.path(b, b.fmt("{d}/screen.zig", .{i})), .ReleaseSafe) orelse return, .{});
+    for (0..22) |i| check.addArtifactArg2(judge(b, broken.path(b, b.fmt("{d}/screen.zig", .{i})), .ReleaseSafe) orelse return, .{});
     faults.dependOn(&check.step);
 
     for (targets) |entry| {
@@ -110,7 +110,7 @@ fn screen(b: *std.Build) void {
 
 fn companion(b: *std.Build, target: std.Build.ResolvedTarget) ?*std.Build.Step.Compile {
     const exe = program(b, "companion", target);
-    const vt = terminal(b, target, .ReleaseSmall) orelse return null;
+    const vt = terminal(b, target, .ReleaseSmall, true) orelse return null;
     exe.root_module.addImport("ghostty-vt", vt);
     for ([_]*std.Build.Module{ exe.root_module, vt }) |m| {
         m.omit_frame_pointer = true;
@@ -125,20 +125,37 @@ fn judge(b: *std.Build, source: std.Build.LazyPath, optimize: std.lang.OptimizeM
     const target = b.graph.host;
     const root = b.createModule(.{ .root_source_file = b.path("qa/screen.zig"), .target = target, .optimize = optimize, .strip = false });
     const tested = library(b, source, optimize) orelse return null;
-    root.addImport("ghostty-vt", tested.import_table.get("ghostty-vt").?);
+    root.addImport("ghostty-vt", terminal(b, target, optimize, false) orelse return null);
     root.addImport("screen", tested);
     return b.addExecutable(.{ .name = "judge", .use_llvm = true, .root_module = codec(b, root, b.path("src/block.zig")) });
 }
 
 fn library(b: *std.Build, source: std.Build.LazyPath, optimize: std.lang.OptimizeMode) ?*std.Build.Module {
     const m = b.createModule(.{ .root_source_file = source, .target = b.graph.host, .optimize = optimize });
-    m.addImport("ghostty-vt", terminal(b, b.graph.host, optimize) orelse return null);
+    m.addImport("ghostty-vt", terminal(b, b.graph.host, optimize, true) orelse return null);
     return m;
 }
 
-fn terminal(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.OptimizeMode) ?*std.Build.Module {
-    const dep = b.lazyDependency("ghostty", .{ .target = target, .optimize = optimize, .simd = false, .@"emit-lib-vt" = true, .@"vt-features" = @as([]const u8, "-all") }) orelse return null;
-    return dep.module("ghostty-vt");
+// Ghostty as published for the judge, without what we do not need for us.
+fn terminal(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.OptimizeMode, patched: bool) ?*std.Build.Module {
+    const dep = b.lazyDependency("ghostty", .{ .target = target, .optimize = optimize, .simd = false, .@"app-runtime" = .none, .@"emit-lib-vt" = true, .@"vt-features" = @as([]const u8, "-all") }) orelse return null;
+    const m = dep.module("ghostty-vt");
+    if (!patched) return m;
+    const changed: []const []const u8 = &.{ "terminal/osc.zig", "terminal/Terminal.zig" };
+    const files = b.addWriteFiles();
+    _ = files.addCopyDirectory(dep.path("src"), "", .{ .include_extensions = &.{".zig"}, .exclude_extensions = changed });
+    for (changed, [_][]const u8{ "osc", "print" }) |path, name| {
+        // Without fuzz a patch that no longer fits stops the build.
+        const patch = b.addSystemCommand(&.{ "patch", "--silent", "--fuzz=0", "-o" });
+        const result = patch.addOutputFileArg2("patched.zig", .{});
+        patch.addFileArg2(dep.path(b.fmt("src/{s}", .{path})), .{});
+        patch.addFileArg2(b.path(b.fmt("src/ghostty-{s}.patch", .{name})), .{});
+        _ = files.addCopyFile(result, path);
+    }
+    const ours = b.allocator.create(std.Build.Module) catch @panic("OOM");
+    ours.* = m.*;
+    ours.root_source_file = files.getDirectory().path(b, "lib_vt.zig");
+    return ours;
 }
 
 // Linux needs no libc. Elsewhere it is the only stable system interface.

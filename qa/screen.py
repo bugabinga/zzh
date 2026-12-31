@@ -100,6 +100,7 @@ def doom():
                     pair += [shade + (t + x) % 3, shade * 3 // 4, shade // 2]
                 out.append("\x1b[38;2;{};{};{};48;2;{};{};{}m▀".format(*pair))
         yield 1 / 35, "".join(out).encode()
+    yield 1 / 35, b"\x1b[?25h\x1b[?1049l"
 
 
 def record(directory):
@@ -144,42 +145,48 @@ def record(directory):
 
 # The library checks its own patches and refuses bad ones. To see whether the
 # judge notices them too, this check goes first. Stale sites fail loudly.
-TRUST = ("if (self.same(restoring)) return true;", "return true;")
+TRUST = [
+    ("self.stale = c.broken or !self.same();", "self.stale = false;"),
+    ("self.stale = n.broken or c.broken or !self.same();", "self.stale = false;"),
+]
 FAULTS = {
-    "cursor": ("self.go(t.y -| dy, x -| dx);", "self.go(t.y -| dy, (x -| dx) + 1);"),
-    "pen": ("        self.sgr(t.style);\n", ""),
+    "cursor": ("self.go(c.y, c.x);", "self.go(c.y, c.x + 1);"),
+    "pen": ("        self.sgr(c.style);\n", ""),
     "colors": ("a.style(p).eql(b.style(q)) and ", ""),
-    "accents": ("mem.eql(u21, a.combining(p), b.combining(q)) and ", ""),
-    "links": (" and Link.eql(a.link(p), b.link(q));", ";"),
-    "background": ("and a.background(p) == b.background(q);", ";"),
-    "modes": ("self.user.switches((want ^ have) & ~special_modes, want);", ""),
-    "mouse": ("self.user.switches(active, active);", ""),
-    "keyboard": ('self.user.put("\\x1b[<8u");', ""),
-    "margins": (
-        "        self.user.margins();\n        self.user.place(now",
-        "        self.user.place(now",
+    "accents": ("mem.eql(u21, a.accents(p), b.accents(q)) and ", ""),
+    "links": (" and a.link(p).eql(b.link(q));", ";"),
+    "background": (" and a.background(p).eql(b.background(q));", ";"),
+    "modes": (
+        "var changed = (new ^ old) & ~separate;",
+        "var changed = (new ^ old) & mouse;",
     ),
-    "full line": (
-        "const redraw = again and",
-        "const redraw = !t.pending and again and",
-    ),
+    "mouse": ("changed |= (new | old) & mouse;", "changed |= 0;"),
+    "keyboard": ("\\x1b[<8u\\x1b[={d}u", "\\x1b[={d}u"),
+    "margins": ("if (region.top != 0 or", "if (false and region.top != 0 or"),
+    "full line": ("(c.pending_wrap or beside)", "(beside)"),
     "last character": (
-        "live and self.wanted.stream.handler.typing() and",
-        "live and false and",
+        "(c.pending_wrap or beside)",
+        "(c.pending_wrap or (beside and c.x > 999))",
     ),
-    "line drawing": (".dec_special => '0'", ".dec_special => 'B'"),
-    "verbatim": ("self.user.put(self.bytes.items);", ""),
+    "line drawing": ("result[i * 3 + 2] = '0'", "result[i * 3 + 2] = 'A'"),
+    "verbatim": ("if (repeats) c.put(n.verbatim.items);", ""),
     "scrollback": (
-        "if (old.node != now.node or old.y != now.y)",
-        "if (old.y == now.y and false)",
+        "if (top.node != now.node or",
+        "if (top.y > 9999 and top.node != now.node or",
     ),
-    "saved cursor": (
-        " and !sameSaved(now, c.terminal.screens.get(.primary).?)",
-        " and false",
+    "saved cursor": ('self.put("\\x1b7");', ""),
+    "repair": (
+        "self.damage = .{ first, last };",
+        "self.damage = .{ first + 1, last };",
     ),
-    "repair": ("for (first..@min(last + 1,", "for (first + 1..@min(last + 1,"),
-    "half sequence": ("        self.begun(c);\n", ""),
-    "wrapped return": ("self.user.flow = restoring and round == 0;", ""),
+    "half sequence": ("self.shown.put(n.pending.items);", ""),
+    "wrapped return": (
+        "wrapping and a.head.wrap",
+        "false and wrapping and a.head.wrap",
+    ),
+    "scrolling": ("{d}{c}\\x1b[r", "{d}{c}"),
+    "joined characters": ("const other = !safe(cell) and", "const other = false and"),
+    "tab stops": ('if (tabs) self.put("\\x1b[3g");', ""),
 }
 
 
@@ -187,7 +194,7 @@ def faults(directory, source):
     text = Path(source).read_text()
     for i, (name, change) in enumerate(FAULTS.items()):
         broken = text
-        for old, new in (TRUST, change):
+        for old, new in (*TRUST, change):
             if broken.count(old) != 1:
                 raise ValueError(f"{name}: {broken.count(old)} places to change")
             broken = broken.replace(old, new)

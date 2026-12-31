@@ -1,0 +1,11 @@
+--- a/osc.zig
++++ b/osc.zig
+@@ -1097,6 +1097,8 @@
+             else => {},
+         };
+ 
++        // zzh: only links change the screen. src/screen.zig goes by the number.
++        if (true) return if (self.state == .@"8") parsers.hyperlink.parse(self, terminator_ch) else null;
+         return switch (self.state) {
+             .start => null,
+ 
