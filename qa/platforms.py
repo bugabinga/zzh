@@ -67,10 +67,18 @@ if __name__ == "__main__":
             jobs.append((target + " client + helper", path.resolve(), cpu, {}))
         else:
             print("linked only:", target, flush=True)
-    jobs.append(("x86_64 client + big-endian s390x helper", paths["x86_64-linux"].resolve(), "x86_64",
-                 {"ZZH_OWNER_QEMU": "s390x", "ZZH_ABI": str(paths["s390x-linux"].resolve())}))
+    jobs.append(
+        (
+            "x86_64 client + big-endian s390x helper",
+            paths["x86_64-linux"].resolve(),
+            "x86_64",
+            {"ZZH_OWNER_QEMU": "s390x", "ZZH_ABI": str(paths["s390x-linux"].resolve())},
+        )
+    )
     # Each run waits more than it works, and has its own lab.
     with ThreadPoolExecutor(8) as pool:
-        for name, done in zip((j[0] for j in jobs), pool.map(lambda j: exercise(j[1], j[2], **j[3]), jobs)):
+        for name, done in zip(
+            (j[0] for j in jobs), pool.map(lambda j: exercise(j[1], j[2], **j[3]), jobs)
+        ):
             print(name, done.stdout, sep="\n", end="", flush=True)
             done.check_returncode()

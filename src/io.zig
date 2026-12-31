@@ -238,9 +238,11 @@ pub fn pump(w: anytype, udp: anytype, ssh: Link, src: i32, dst: i32, listener: i
             if (n == 0) return .eof;
             w.sourced(n);
             room -|= n;
-            if (room == 0) break;
             buf = w.sourceBuf();
             buf = buf[0..@min(buf.len, room)];
+            // A client that has just come back may leave no room. An empty read
+            // would look like the end of the program.
+            if (buf.len == 0) break;
         }
     }
     return .ok;

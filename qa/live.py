@@ -13,6 +13,7 @@ import sys
 import tempfile
 import termios
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -199,13 +200,21 @@ class Session:
         return int(ids[0]) if ids else None
 
     def cut(self):
-        pid = until(lambda: (n := self.child()) and n not in self.killed and n)
-        self.killed.add(pid)
-        os.kill(pid, signal.SIGKILL)
-        return pid
+        def strike():
+            pid = self.child()
+            if not pid or pid in self.killed:
+                return None
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                return None  # it was about to end by itself; zzh starts another
+            self.killed.add(pid)
+            return pid
+
+        return until(strike)
 
     def freeze(self):
-        pid = self.child()
+        pid = until(self.child)
         os.kill(pid, signal.SIGSTOP)
         state = ["ps", "-o", "stat=", "-p", str(pid)]
         until(lambda: sp.check_output(state).startswith(b"T"))
@@ -331,14 +340,21 @@ os.write(1,b'DONE')"""
     data = rng.randbytes(12 << 20)
     (d / "home/blob").write_bytes(data)
     start = now()
-    with Session(d, "stty raw -echo; cat blob") as app:
-        for i in range(0, len(data), 65536):
-            if i == 65536:
-                os.kill(app.freeze(), signal.SIGKILL)
-            assert app.read(length=65536) == data[i : i + 65536], i
-        app.finish()
+
+    # Several at once: only on a busy machine does the program get ahead of us.
+    def flood(_):
+        with Session(d, "stty raw -echo; cat blob") as app:
+            for i in range(0, len(data), 65536):
+                if i == 65536:
+                    os.kill(app.freeze(), signal.SIGKILL)
+                assert app.read(length=65536, timeout=20) == data[i : i + 65536], i
+            app.finish()
+
+    many = 2 * (os.cpu_count() or 4) if not os.getenv("ZZH_OWNER_QEMU") else 1
+    with ThreadPoolExecutor(many) as pool:
+        list(pool.map(flood, range(many)))
     print(
-        f"12 MiB random flood · stalled then killed SSH · byte-identical · {now() - start:.2f} s",
+        f"{many} x 12 MiB random flood · stalled then killed SSH · byte-identical · {now() - start:.2f} s",
         flush=True,
     )
 
