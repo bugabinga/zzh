@@ -279,6 +279,29 @@ def main():
         plain.send(b"exit 5\r")
         plain.finish(5)
         print("agent forwarding goes to plain ssh, and zzh says so", flush=True)
+        text = (d / "cfg").read_text()
+        (d / "cfg").write_text(text.replace(" ForwardAgent yes\n", ""))
+        # Datagrams off, ssh frozen for good: the notice, and Ctrl-] in kitty form.
+        os.environ["ZZH_UDP"] = "no"
+        app = Console(f'"{client}" -F "{d / "cfg"}" lab')
+        app.send(b"PS1=; echo on''line\r")
+        app.read("online")
+        linux(
+            f"iptables -A INPUT -p tcp --dport {PORT} -j DROP; iptables -A OUTPUT -p tcp --sport {PORT} -j DROP",
+            stdin=sp.DEVNULL,
+        )
+        app.send(b"echo of''fline\r")
+        app.read(r"no connection for \d+ s", 20)
+        print(
+            "notice shown:",
+            re.search(r"zzh: no conn[^\r\n]{0,60}", app.text())[0],
+            flush=True,
+        )
+        linux("iptables -F", stdin=sp.DEVNULL)
+        app.read(r"offline\s", 40)
+        print("back after the notice", flush=True)
+        app.send(b"exit\r")
+        app.finish(0)
         server.kill()
 
 

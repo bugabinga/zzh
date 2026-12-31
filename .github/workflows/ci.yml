@@ -91,7 +91,7 @@ jobs:
       - run: |
           $env:WSL_UTF8 = 1
           wsl --install -d Ubuntu-24.04 --no-launch --web-download
-          wsl -u root -- sh -ec 'apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -qq -y openssh-server >/dev/null'
+          wsl -u root -- sh -ec 'apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -qq -y openssh-server iptables >/dev/null'
           $env:ZZH_BIN = "$PWD/clients/x86_64-windows.exe"
           python -ESB qa/windows.py
   # Settings appear in new OpenSSH releases first. Hear about them before users do.
