@@ -44,6 +44,101 @@ pub fn build(b: *std.Build) void {
     b.step("fuzz", "Run 16 replay schedules and 16,384 compressed record cases").dependOn(&fuzz.step);
     mutations(b, &baseline.step);
     platforms(b, images);
+    screen(b);
+}
+
+// Ghostty is fetched and configured only for these steps, in a build of its own.
+fn screen(b: *std.Build) void {
+    const tests = b.step("screen", "Test skipping of outdated output (downloads Ghostty, records nvim, top and less)");
+    const faults = b.step("screen-faults", "Check that the screen tests notice deliberate faults");
+    const bench = b.step("screen-bench", "Measure skipping on simulated slow lines");
+    const companions = b.step("companions", "Build the screen companion for every remote into zig-out/companions");
+    if (!(b.option(bool, "ghostty", "Used by the four steps about the screen") orelse false)) {
+        for ([_]*std.Build.Step{ tests, faults, bench, companions }) |step| {
+            const again = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "-Dghostty", step.name });
+            again.setCwd(b.path("."));
+            again.has_side_effects = true;
+            step.dependOn(&again.step);
+        }
+        return;
+    }
+    const source = b.path("src/screen.zig");
+    const script = b.path("qa/screen.py");
+    const record = b.addSystemCommand(python);
+    record.addFileArg2(script, .{});
+    record.addArg("record");
+    const recordings = record.addOutputDirectoryArg2("recordings", .{});
+
+    const units = b.addTest(.{ .name = "screen", .use_llvm = true, .root_module = library(b, source, .Debug) orelse return });
+    tests.dependOn(&b.addRunArtifact(units).step);
+    const property = b.addRunArtifact(judge(b, source, .ReleaseSafe) orelse return);
+    property.addArg("property");
+    property.addDirectoryArg2(recordings, .{});
+    tests.dependOn(&property.step);
+    const pipes = b.addSystemCommand(python);
+    pipes.addFileArg2(script, .{});
+    pipes.addArg("pipes");
+    pipes.addArtifactArg2(companion(b, b.graph.host) orelse return, .{});
+    pipes.addDirectoryArg2(recordings, .{});
+    tests.dependOn(&pipes.step);
+
+    const measure = b.addRunArtifact(judge(b, source, .ReleaseSmall) orelse return);
+    measure.addArg("measure");
+    measure.addDirectoryArg2(recordings, .{});
+    measure.has_side_effects = true;
+    bench.dependOn(&measure.step);
+
+    const prepare = b.addSystemCommand(python);
+    prepare.addFileArg2(script, .{});
+    prepare.addArg("faults");
+    const broken = prepare.addOutputDirectoryArg2("broken", .{});
+    prepare.addFileArg2(source, .{});
+    const check = b.addSystemCommand(python);
+    check.addFileArg2(script, .{});
+    check.addArg("check");
+    check.addDirectoryArg2(recordings, .{});
+    for (0..19) |i| check.addArtifactArg2(judge(b, broken.path(b, b.fmt("{d}/screen.zig", .{i})), .ReleaseSafe) orelse return, .{});
+    faults.dependOn(&check.step);
+
+    for (targets) |entry| {
+        const os, const arch, _ = entry;
+        const place = b.fmt("companions/{s}-{s}", .{ @tagName(arch), @tagName(os) });
+        const exe = companion(b, remote(b, os, arch)) orelse return;
+        companions.dependOn(&b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = .{ .custom = place } } }).step);
+    }
+}
+
+fn companion(b: *std.Build, target: std.Build.ResolvedTarget) ?*std.Build.Step.Compile {
+    const exe = program(b, "companion", target);
+    const vt = terminal(b, target, .ReleaseSmall) orelse return null;
+    exe.root_module.addImport("ghostty-vt", vt);
+    for ([_]*std.Build.Module{ exe.root_module, vt }) |m| {
+        m.omit_frame_pointer = true;
+        m.error_tracing = false;
+        m.stack_check = false;
+    }
+    return exe;
+}
+
+// Two terminals of Ghostty's own judge the patches of src/screen.zig.
+fn judge(b: *std.Build, source: std.Build.LazyPath, optimize: std.lang.OptimizeMode) ?*std.Build.Step.Compile {
+    const target = b.graph.host;
+    const root = b.createModule(.{ .root_source_file = b.path("qa/screen.zig"), .target = target, .optimize = optimize, .strip = false });
+    const tested = library(b, source, optimize) orelse return null;
+    root.addImport("ghostty-vt", tested.import_table.get("ghostty-vt").?);
+    root.addImport("screen", tested);
+    return b.addExecutable(.{ .name = "judge", .use_llvm = true, .root_module = codec(b, root, b.path("src/block.zig")) });
+}
+
+fn library(b: *std.Build, source: std.Build.LazyPath, optimize: std.lang.OptimizeMode) ?*std.Build.Module {
+    const m = b.createModule(.{ .root_source_file = source, .target = b.graph.host, .optimize = optimize });
+    m.addImport("ghostty-vt", terminal(b, b.graph.host, optimize) orelse return null);
+    return m;
+}
+
+fn terminal(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.OptimizeMode) ?*std.Build.Module {
+    const dep = b.lazyDependency("ghostty", .{ .target = target, .optimize = optimize, .simd = false, .@"emit-lib-vt" = true, .@"vt-features" = @as([]const u8, "-all") }) orelse return null;
+    return dep.module("ghostty-vt");
 }
 
 // Linux needs no libc. Elsewhere it is the only stable system interface.
