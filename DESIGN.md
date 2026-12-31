@@ -63,7 +63,7 @@ All integers are big-endian.
 
 [Compression](src/block.zig) uses independent output blocks only when smaller than raw bytes.
 No dictionary crosses a disconnect; encrypted lengths can still reveal repetition.
-The local terminal retains scrollback, graphics and partial escape sequences, so zzh needs neither a screen replica nor a redraw.
+The local terminal retains scrollback, graphics and partial escape sequences, so exact output needs neither a screen replica nor a redraw.
 The retired Ghostty experiment is in Git at `c0b7088`.
 
 ## The fast path
@@ -101,6 +101,66 @@ ssh stays the login, the introduction, the way back and, as long as it works, th
   Meanwhile it keeps knocking, and the first path to answer wins.
 - The key lives in both processes as long as the session, up to 24 hours.
   A client that returns to someone else's abandoned session gets a new one and the old key is worthless.
+
+## Skipping outdated output
+
+Not connected yet: this is the core of 0.0.7 and its proof.
+While the line keeps up, exact bytes flow and nothing here matters.
+When it does not, zzh sends a patch that turns what the user sees into the newest screen, and skips the bytes between.
+
+[The library](src/screen.zig) paints the difference between two Ghostty terminals: the newest has read all PTY output, the shown one is what the user's terminal was given.
+[The companion](src/companion.zig) wraps it in a program with two pipes, so that the owner stays small and survives its death.
+The library makes no system call.
+A single `Model` also works in a client: it repairs a row under a notice, and undoes a program's modes when the user quits offline.
+
+- **One way to paint.**
+  A skip, a repair, a return with another terminal and the end of a program differ only in where they start.
+- **Every patch is tried first.**
+  The shown terminal executes it, and both must be equal before the bytes leave.
+  So rare cases need no code: a patch that does not work is refused.
+  After that, exact bytes flow until the user has seen everything.
+- **Positions are absolute.**
+  After a character whose width terminals dispute, the next one gets its own position.
+  Only a return lets lines wrap, so that they stay whole.
+- **An answer is binding.**
+  The owner sends its bytes, then exact output from its position.
+  If the owner gives up waiting, it must end the companion.
+
+| In the skipped range | What happens |
+|---|---|
+| Bell, title, directory, notification, progress, clipboard, colors, pointer shape, modifyOtherKeys, `CSI 3 J` on the primary screen, questions about the terminal's type, size or colors | Sent as they are, in their order, up to 64 KiB. |
+| Links, wide characters, accents, emoji, top and bottom margin, tab stops, modes, mouse, keyboard protocols, cursor shape, saved cursor | Part of the comparison. |
+| Entering or leaving the alternate screen with mode 1049 | Repeated. What changed on the primary screen is painted too. |
+| A line that enters the scrollback, `CSI 2 J` on the primary screen | Refused. Several terminals save the screen on `CSI 2 J`. |
+| Questions about the cursor, a mode or the keyboard; DCS, APC, unknown sequences, resets, saved modes, shell prompt marks | Refused. |
+| An image on the screen | Refused until the program clears the screen. |
+| A line on the primary screen begins or ceases to wrap | Refused. It would break in two when the window grows. |
+| The output stops within a frame, a sequence, a link, line drawing, insert or origin mode or side margins | Refused. Ask again after more output. |
+| A resize | The alternate screen is painted from nothing. The primary screen is refused until it is cleared. |
+
+A refusal says from which position asking again makes sense.
+Until then exact bytes flow.
+
+Known losses: a line that wrapped on the alternate screen is copied with a line break.
+A link without an id may become several links with the same address.
+What a program leaves behind on the alternate screen, such as a keyboard mode, may be gone for the next one.
+Attributes that Ghostty ignores, such as superscript, are lost, and so is the difference between color 1 and color 1 of 256.
+
+**Return with another terminal.**
+The local text moves into the local scrollback first.
+Title, directory, foreground, background and cursor color, cursor shape and saved cursor come back.
+Lost are the scrollback, images, prompt marks and changes to the 256 colors.
+
+**Ghostty.**
+Two [small](src/ghostty-osc.patch) [patches](src/ghostty-print.patch) leave out parts of it that we do not use.
+The build applies them without fuzz and stops when they no longer fit.
+Only the four steps about the screen download it.
+
+`zig build screen` compares patches with two terminals of the unchanged Ghostty: one reads everything, the other exact bytes, patches, notices and repairs.
+It uses random streams, arbitrary bytes and recordings of nvim, top and less, and needs those programs for the last part.
+`zig build screen-faults` plants [22 faults](qa/screen.py) and expects each to be noticed.
+`zig build screen-bench` simulates slow lines.
+The judge is Ghostty too, so a mistake of Ghostty itself stays invisible.
 
 ## Verification
 
@@ -235,6 +295,7 @@ No helper download or remote compiler is needed.
 |---|---|
 | Edit and check locally, no SSH or downloads | `zig build fast` |
 | Test the default client | `zig build test` |
+| Test patches, with a download | `zig build screen` |
 | Cross-compile the local client | `zig build -Dtarget=aarch64-linux-musl` |
 
 Builds share `zig-out/bin`; use `-p` for a separate prefix or rerun `zig build` to restore the default client.
