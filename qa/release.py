@@ -51,6 +51,7 @@ def main(version, clients, lib, output):
         "LICENSE": (ROOT / "LICENSE").read_bytes(),
         "LICENSE.zig": (lib.parent / "LICENSE").read_bytes(),
         "LICENSE.bsd": notices(lib),
+        "LICENSE.ghostty": (ROOT / "LICENSE.ghostty").read_bytes(),
     }
     paths = sorted(Path(clients).iterdir())
     assert len(paths) == 28, paths

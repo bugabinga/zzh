@@ -71,4 +71,4 @@ With connection sharing (`ControlPath`) zzh opens a connection of its own and le
 | Escapes such as `~?`, `~C` and `~^Z` | Only `~.` to quit and `~~` for a tilde. |
 | Leaves nothing behind | Keeps two small programs (360 kB) in `~/.cache/zzh` on the server, per zzh version. |
 
-[How it works, and what a server needs](DESIGN.md) · [MIT](LICENSE)
+[How it works, and what a server needs](DESIGN.md) · [MIT](LICENSE), with parts of [Ghostty](LICENSE.ghostty)

@@ -354,7 +354,7 @@ The first build downloads Ghostty for the companions; they are built again only 
 
 Builds share `zig-out/bin`; use `-p` for a separate prefix or rerun `zig build` to restore the default client.
 
-To release, set the version in `build.zig.zon`, push, then push an annotated tag with the release notes: `git tag -a v0.0.6 && git push origin v0.0.6`.
+To release, set the version in `build.zig.zon`, push, then push an annotated tag with the release notes: `git tag -a v0.0.7 && git push origin v0.0.7`.
 CI repeats every check and publishes only the binaries it tested.
 Native macOS runs alongside without holding the release, so run it on `trunk` first: `gh workflow run ci.yml`.
 The BSD guests are not part of CI; run them first too.

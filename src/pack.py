@@ -48,6 +48,7 @@ def pack(out, targets, *files):
             index += name(data) + struct.pack(">IBBB", len(data), kind, number, turned)
             if turned:
                 words = array.array("I", data[: len(data) & ~3])
+                assert words.itemsize == 4
                 words.byteswap()
                 data = words.tobytes() + data[len(words) * 4 :]
             stream += data
