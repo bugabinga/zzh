@@ -41,6 +41,7 @@ pub fn Fast(comptime role: wire.Role) type {
         told: bool = false,
         reached: bool = false, // the other side has heard us
         at: u64 = 0, // the first byte of the journal not yet in a datagram
+        repeat: ?struct { from: u64, at: i64 } = null, // owner: the end of output, once more
         flowed_at: ?i64 = null, // owner: ssh brought something, or got its first
         question: ?struct { number: u64, at: i64 } = null, // did it bring more?
         sent: u64 = 0, // datagrams, and the nonce: never reset under one key
@@ -53,6 +54,10 @@ pub fn Fast(comptime role: wire.Role) type {
         window: u64 = 10,
         threshold: u64 = most,
         grown: u64 = 0,
+        // Only large ones count. The clocked small ones would fill the window on a
+        // long line and leave no room for output.
+        big: std.StaticBitSet(most) = .empty, // of the last ones sent
+        flight: u64 = 0,
         burst: u32 = 0,
         burst_at: i64 = 0,
         arrived: u64 = 0, // the newest of ours the other side has seen
@@ -133,8 +138,12 @@ pub fn Fast(comptime role: wire.Role) type {
                 self.resend_at = if (w.next > w.base) now + self.timeout else null;
             }
             if (seen > self.arrived) {
-                self.grown += seen - self.arrived;
-                self.arrived = seen;
+                while (self.arrived < seen) {
+                    self.arrived += 1;
+                    if (!self.big.isSet(@intCast(self.arrived % most))) continue;
+                    self.flight -|= 1;
+                    self.grown += 1;
+                }
                 if (self.window < self.threshold) {
                     self.window += self.grown;
                     self.grown = 0;
@@ -227,8 +236,10 @@ pub fn Fast(comptime role: wire.Role) type {
                 self.lost(w);
                 self.window = 4;
                 self.arrived = self.sent; // whatever was on its way is gone
+                self.flight = 0;
                 self.probe = null;
-                self.timeout = @min(2000, self.timeout * 2);
+                // A few bytes burden no line. Only much output has to wait longer.
+                if (w.next - w.base > small) self.timeout = @min(2000, self.timeout * 2);
                 self.resend_at = null;
             };
             if (!owner and w.next != self.typed) {
@@ -240,7 +251,7 @@ pub fn Fast(comptime role: wire.Role) type {
             const typing = now < self.typing_until;
             const waiting = if (streaming) 0 else w.next - self.at;
             // More than a small piece is output or a paste, and no secret rhythm.
-            const bulk = w.next - w.base > small and waiting != 0 and self.sent - self.arrived < self.window;
+            const bulk = w.next - w.base > small and waiting != 0 and self.flight < self.window;
             if (bulk) {
                 if (now != self.burst_at) {
                     // What the line could take before a pause says little about now.
@@ -251,6 +262,16 @@ pub fn Fast(comptime role: wire.Role) type {
                 self.burst += 1;
                 if (self.burst <= most_at_once) return self.build(w, now, .{ .typing = typing and !owner }, true);
             }
+
+            // Nothing follows the end of output that could show it was lost.
+            if (self.repeat) |last| if (now >= last.at) {
+                const at = self.at;
+                self.at = @max(w.base, last.from);
+                const data: ?[]const u8 = if (self.at < at and !streaming) self.build(w, now, .{}, at - self.at > small) else null;
+                self.at = @max(at, self.at);
+                self.repeat = null;
+                if (data != null) return data;
+            };
 
             var due: ?i64 = if (bulk) now + 1 else null;
             const first = struct {
@@ -271,7 +292,7 @@ pub fn Fast(comptime role: wire.Role) type {
                 if (news) due = first(due, if (typing) self.typing_until else now);
                 // Nothing else would repeat a lost exit notice.
                 if (w.status != null and w.base == w.next and !self.exit_known)
-                    due = first(due, if (self.exit_told == null) now else self.spoke_at + self.timeout);
+                    due = first(due, if (self.exit_told == null) now else self.spoke_at + @min(self.timeout, 250));
             } else {
                 if (typing or news) due = self.tick_at;
                 if (!std.meta.eql(self.our_size, w.size)) due = first(due, now);
@@ -300,6 +321,7 @@ pub fn Fast(comptime role: wire.Role) type {
                 return self.build(w, now, .{ .ask = ask, .typing = typing and !owner, .final = final }, false);
             }
             if (self.resend_at) |at| due = first(due, at);
+            if (self.repeat) |last| due = first(due, last.at);
             if (due) |at| wait.* = @intCast(std.math.clamp(at - now, 0, wait.*));
             return null;
         }
@@ -349,6 +371,9 @@ pub fn Fast(comptime role: wire.Role) type {
                     @memcpy(plain[head + straight ..][0 .. len - straight], w.buffers.log[0 .. len - straight]);
                 }
                 const end = from + taken;
+                // Not for echoes: the clock already repeats those.
+                if (owner and end == w.next and end > self.at and (big or now >= self.typing_until))
+                    self.repeat = .{ .from = self.at, .at = now + tick };
                 self.at = @max(self.at, end);
                 w.transmitted_end = @max(w.transmitted_end, self.at);
                 if (taken != 0) {
@@ -366,6 +391,8 @@ pub fn Fast(comptime role: wire.Role) type {
                 self.done_at = self.seen_at;
             }
             self.sent += 1;
+            self.big.setValue(@intCast(self.sent % most), big);
+            self.flight += @intFromBool(big);
             plain[0] = @bitCast(flags);
             mem.writeInt(u16, plain[2..4], @intCast(len), .big);
             mem.writeInt(u16, plain[4..6], @intCast(std.math.clamp(now - self.done_at, 0, 65535)), .big);
@@ -705,6 +732,50 @@ test "a burst of losses does not silence output" {
     }
 }
 
+// Milliseconds until each redraw of 600 bytes has arrived whole, sorted.
+fn redraws(seed: u64, delay: i64, loss: u8, pause: usize, typing: bool, times: *[60]i64) !void {
+    const n = try Net.init(seed);
+    defer n.deinit();
+    n.loss = loss;
+    n.delay = delay;
+    for (0..300) |_| try n.step();
+    var due: [60]i64 = undefined;
+    var drawn: usize = 0;
+    var next = n.now;
+    var seen: usize = 0;
+    var picture: [600]u8 = undefined;
+    while (seen < times.len) {
+        if (n.now > 200_000) return error.Stalled;
+        if (drawn < times.len and n.now >= next) {
+            n.random.random().bytes(&picture);
+            if (typing) _ = Net.feed(n.a, "k");
+            var fed: usize = 0;
+            while (fed < picture.len) fed += Net.feed(n.b, picture[fed..]); // across the end of the ring
+            due[drawn] = n.now;
+            drawn += 1;
+            next += @intCast(pause);
+        }
+        try n.step();
+        while (seen < n.got[0].items.len / picture.len) : (seen += 1) times[seen] = n.now - due[seen];
+    }
+    std.mem.sort(i64, times, {}, std.sort.asc(i64));
+}
+
+test "redraws stay quick on lines that lose packets" {
+    var typed: i64 = 0;
+    var alone: i64 = 0;
+    for (0..8) |seed| {
+        var times: [60]i64 = undefined;
+        try redraws(seed, 150, 10, 120, true, &times);
+        typed += times[54];
+        try redraws(seed, 50, 10, 400, false, &times);
+        alone += times[56];
+    }
+    // The way there takes 150 and 50. Nine of ten, and 19 of 20.
+    try std.testing.expect(@divTrunc(typed, 8) < 700);
+    try std.testing.expect(@divTrunc(alone, 8) < 150);
+}
+
 test "a perfect network never looks lossy" {
     const n = try Net.init(5);
     defer n.deinit();
@@ -786,7 +857,8 @@ test "output goes on when the path changes and nobody types" {
 }
 
 test "the end of a program arrives promptly, also right behind its output" {
-    for (0..20) |seed| {
+    var times: [200]i64 = undefined;
+    for (&times, 0..) |*time, seed| {
         const n = try Net.init(seed);
         defer n.deinit();
         n.loss = if (seed == 0) 0 else 30;
@@ -794,10 +866,14 @@ test "the end of a program arrives promptly, also right behind its output" {
         _ = Net.feed(n.b, "done");
         n.b.status = 3;
         const begin = n.now;
-        while (n.a.completion() == null) : (try n.step())
-            if (n.now - begin > @as(i64, if (seed == 0) 200 else 3000)) return error.Late;
+        while (n.a.completion() == null) : (try n.step()) if (n.now - begin > 20_000) return error.Stalled;
         try std.testing.expectEqualStrings("done", n.got[0].items);
+        time.* = n.now - begin;
+        if (seed == 0) try std.testing.expect(time.* <= 200);
     }
+    std.mem.sort(i64, &times, {}, std.sort.asc(i64));
+    try std.testing.expect(times[100] < 300);
+    try std.testing.expect(times[190] < 1500);
 }
 
 test "keys that arrive with the goodbye are delivered first" {
