@@ -17,7 +17,7 @@ ssh logs you in. After that zzh also tries encrypted UDP datagrams, which surviv
 Where they do not get through, everything stays inside ssh.
 Large output keeps using ssh as long as ssh keeps up.
 On a slow line zzh skips pictures that are already outdated, so that you see [the newest screen](DESIGN.md#skipping-outdated-output); lines that scroll by all arrive.
-`ZZH_UDP=no` turns them off.
+You need no setting for that. Only where a locked-down server must not even see an attempt, set `ZZH_UDP=no`.
 
 When the connection is gone, one line tells you: `zzh: no connection for 12 s · typing is kept · Ctrl-] quits`.
 It disappears when the server answers.
