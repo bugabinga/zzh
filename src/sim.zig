@@ -654,7 +654,8 @@ fn toy() void {
     var trouble: usize = if (habits.mate == .fine or habits.mate == .slow) forever else 1 + dice(@as(usize, 60_000));
     var buf: [4096]u8 = undefined;
     while (true) {
-        if (dice(@as(u8, 8)) == 0) sleep(dice(@as(u8, 50))); // a busy server
+        // A busy server, but not while we insist on a screen: zzh waits 100 ms.
+        if (dice(@as(u8, 8)) == 0 and !(returned and seen.must_restore)) sleep(dice(@as(u8, 50)));
         while (absent and seed % 2 == 0) sleep(10); // and very busy just then
         const n = Fake.read(0, &buf, 1 + dice(buf.len));
         if (n == 0 or linux.errno(n) != .SUCCESS) exit(0);
