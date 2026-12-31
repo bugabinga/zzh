@@ -150,10 +150,11 @@ fn handshake(resuming: bool, silent: bool, offer: bool, helper: *?*const bundle.
 var printed: [65536]u8 = undefined;
 
 // Did ssh fail before it reached a server? A dead jump host counts, although it
-// also reports the target as closed. Anything else is the server's answer.
+// also reports the target as closed. So does one that let us in and then fell
+// silent. Anything else is the server's answer.
 fn unreachable_host() bool {
     const text = os.diagnostics(&printed);
-    inline for (.{ "connect to host", "resolve hostname", "connect failed", "timed out" }) |phrase|
+    inline for (.{ "connect to host", "resolve hostname", "connect failed", "timed out", "Timeout, server" }) |phrase|
         if (std.mem.find(u8, text, phrase) != null) return true;
     return false;
 }

@@ -11,7 +11,7 @@ const mem = std.mem;
 pub const std_options = io.options;
 
 var buffers: wire.Wire(.owner).Buffers = undefined;
-var peer: wire.Wire(.owner) = .{ .buffers = &buffers };
+pub var peer: wire.Wire(.owner) = .{ .buffers = &buffers };
 var link: io.Link = .{ .rx = 0, .tx = 1 };
 var udp: Udp(.owner) = .{};
 var attachment: i32 = -1;
@@ -50,7 +50,10 @@ fn pipes(socket: i32, comptime sending: bool, fds: *[2]i32, payload: []u8) !usiz
 fn drop() void {
     for ([_]*i32{ &link.rx, &link.tx, &attachment }) |fd| io.close(fd);
     left_at = left_at orelse io.millis();
-    if (udp.state) |*s| s.live = false; // until the client speaks again
+    if (udp.state) |*s| { // until the client speaks again
+        s.live = false;
+        s.since = s.sent + 1;
+    }
     peer.reconnect();
 }
 

@@ -79,6 +79,8 @@ ssh stays the login, the introduction, the way back and, as long as it works, th
 - Each datagram is sealed with ChaCha20-Poly1305 under a number that never repeats.
   Anything else is dropped without an answer.
   Only the newest number can change the address, size or state, so a replay moves nothing.
+  An owner that has given up a client's ssh follows only a datagram from a client that has heard it since, or a goodbye:
+  an older one may still be on its way from a client that has closed its socket.
 - A datagram holds the sender's state and a piece of its journal at an absolute offset.
   Losing, repeating or reordering one is harmless, and changing paths needs no handshake.
   Unconfirmed input is repeated in every datagram while it is short, so a lost key does not wait for a timeout.
@@ -188,6 +190,14 @@ It fails when ssh reports a setting the test does not know, so that a new one ge
 CI runs it with Ubuntu’s ssh on every push, and with Apple’s and the newest OpenSSH release weekly.
 It does not judge whether a listed limitation could be lifted, or what a reconnect does to a setting.
 
+**No SSH, no network, invented time.**
+`zig build sim` (part of `test`, Linux) runs the real Unix client and helper in one process: [sim.zig](src/sim.zig) makes up their processes, clock, datagrams and terminals.
+Each seed is a world with its own delay, loss, typing, output and misfortunes.
+Output that stands still, wrong or lost bytes, a late exit, a busy loop or a needless login fails it.
+It runs 3,000 worlds; before a release run `zig build sim -- 0 20000`, which finds rarer faults.
+`zig build sim -- SEED 1 verbose` tells one world's story; a change of the simulator changes what a seed means.
+A new kind of child process goes into `fork` there.
+
 **Real SSH.**
 Run as an ordinary user with `ssh`, `sshd` and `ssh-keygen` on `PATH`.
 The fixtures supply disposable keys and private homes.
@@ -261,7 +271,7 @@ Update that list with every change to [routing](src/route.zig).
   A program that ignores its input can cause one needless reconnect; nothing is lost.
   Retries stay silent to avoid interrupting terminal escape sequences.
   The client and helper each wait 24 hours from detecting the disconnect, so a laptop can sleep overnight.
-  Only attempts that never reached a server are repeated, because servers ban addresses that keep failing.
+  Only attempts that never reached a server, or lost one that had let them in, are repeated, because servers ban addresses that keep failing.
   If a server answers but refuses, ssh gets one visible attempt in which it may ask or explain; then zzh ends and the shell waits on the server.
 - **Type:** zzh queues up to 64 KiB of input and 4 MiB of output.
   A full queue pauses its producer until space returns.

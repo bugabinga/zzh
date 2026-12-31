@@ -4,7 +4,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const wire = @import("wire.zig");
 const posix = std.posix;
-pub const sys = posix.system;
+// The simulator (sim.zig) answers these calls itself.
+pub const sys = if (@hasDecl(@import("root"), "fake_sys")) @import("root").fake_sys else posix.system;
 
 // Zig's startup would raise the inherited stack limit and install handlers.
 // Every shell and delegated ssh descends from us: leave their world alone.
@@ -194,7 +195,7 @@ pub fn pump(w: anytype, udp: anytype, ssh: Link, src: i32, dst: i32, listener: i
         .{ .fd = link.rx, .events = if (rx.len != 0) IN else 0, .revents = 0 },
         .{ .fd = if (tx.len != 0) link.tx else -1, .events = OUT, .revents = 0 },
         .{ .fd = listener, .events = IN, .revents = 0 },
-        .{ .fd = if (sink.len == 0) udp.fd else -1, .events = IN, .revents = 0 },
+        .{ .fd = if (sink.len == 0 and udp.state != null) udp.fd else -1, .events = IN, .revents = 0 },
     };
     _ = poll(&fds, timeout) catch |err| return if (err == error.Interrupted) .ok else .failure;
     if (fds[4].revents != 0) return .accept;

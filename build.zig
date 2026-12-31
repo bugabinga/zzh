@@ -45,6 +45,21 @@ pub fn build(b: *std.Build) void {
     mutations(b, &baseline.step);
     platforms(b, images);
     screen(b);
+    simulation(b, test_step);
+}
+
+// The real client and helper with invented time and network. A seed is a world.
+fn simulation(b: *std.Build, test_step: *std.Build.Step) void {
+    const step = b.step("sim", "Run both ends over an invented network and clock");
+    if (b.graph.host.result.os.tag != .linux) return;
+    const root = b.createModule(.{ .root_source_file = b.path("src/sim.zig"), .target = b.graph.host, .optimize = .ReleaseSafe });
+    // Never uploaded here, only told apart.
+    const files = b.addWriteFiles();
+    for (0..targets.len) |i| root.addAnonymousImport(b.fmt("owner{d}.gz", .{i}), .{ .root_source_file = files.add(b.fmt("{d}", .{i}), b.fmt("{d}", .{i})) });
+    const run = b.addRunArtifact(b.addExecutable(.{ .name = "sim", .root_module = codec(b, root, b.path("src/block.zig")) }));
+    run.addPassthruArgs(); // first seed, count, anything to tell its story
+    step.dependOn(&run.step);
+    test_step.dependOn(step);
 }
 
 // Ghostty is fetched and configured only for these steps, in a build of its own.
