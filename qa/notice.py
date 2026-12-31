@@ -126,6 +126,8 @@ def gone(app, before):
     until(lambda: app.step() and app.notice() is None, 15)
     app.settle()
     after = app.state()
+    # Where a shell erased a key there is a space instead of nothing.
+    before, after = (re.sub(rb" +(?=\r\n)", b"", x) for x in (before, after))
     assert after == before, difference(before, after)
     assert b"zzh: no conn" not in app.text(), "a copy went into the scrollback"
 
