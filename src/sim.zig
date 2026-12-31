@@ -442,8 +442,8 @@ const Fake = struct {
         if (request == linux.T.IOCGWINSZ and me.name == .client and term[1] != glass.t.cols) {
             // A repaired row is no longer part of a wrapped line, and a new size
             // shows that. Nothing to compare after it.
-            if (drawn) tainted = true;
-            for ([_]*Screen{ &bare, &glass }) |s| s.t.resize(gpa, .{ .cols = term[1], .rows = term[0] }) catch oom();
+            if (drawn or users != &bare) tainted = true;
+            for ([_]*Screen{ &bare, &glass, &truth }) |s| s.t.resize(gpa, .{ .cols = term[1], .rows = term[0] }) catch oom();
         }
         if (request == linux.T.IOCSWINSZ) {
             shell_term = @as(*const [4]u16, @ptrFromInt(arg)).*;
@@ -916,7 +916,8 @@ fn comeback() void {
     // A companion that was very busy may rightly be given up instead.
     const whole = habits.mate == .fine and seed % 2 != 0 and owner.mate.skip.ready and owner.mate.skip.fed >= owner.peer.next and owner.peer.next > 0;
     seen = .{ .must_restore = whole };
-    for ([_]*Screen{ &bare, &glass }) |s| s.start();
+    for ([_]*Screen{ &bare, &glass, &truth }) |s| s.start();
+    users = &bare;
     noticed = false;
     dirty = false;
     begun = false;
@@ -1023,7 +1024,10 @@ const Screen = struct {
 };
 var bare: Screen = undefined; // got the output alone
 var glass: Screen = undefined; // got everything, like the user's
-var truth: Screen = undefined; // got what a real program wrote
+var truth: Screen = undefined; // got what a real program wrote, or the client shows
+// What the user's screen must look like. A repaint of all of it, after ssh has
+// asked there, moves what was before the session into the scrollback.
+var users: *Screen = &bare;
 var begun = false; // output has reached this terminal
 var dirty = false; // the client has drawn since
 var repainted = false; // zzh says something that it will paint over
@@ -1047,13 +1051,16 @@ fn shown(data: []const u8) void {
         drawn = drawn or noticed;
         // Before any output it is no notice but part of what was there.
         if (!begun) bare.stream.nextSlice(data) else dirty = true;
+        // Only a repaint of all rows begins by scrolling them all away.
+        if (begun and habits.mate != .real and std.mem.find(u8, data, "\x1b[999H") != null) users = &truth;
         return;
     }
-    if (dirty and !tainted) check_screens("a notice or its repair left traces", &bare, &glass, false);
+    if (dirty and !tainted) check_screens("a notice or its repair left traces", users, &glass, false);
     dirty = false;
     repainted = false;
     glass.stream.nextSlice(data);
     bare.stream.nextSlice(data);
+    if (habits.mate != .real) truth.stream.nextSlice(data);
     seen.bytes += data.len;
     if (returned and !begun) {
         // Another terminal gets the whole screen, or nothing it could follow.
@@ -1105,7 +1112,9 @@ fn heard_client(text: []const u8) void {
         dirty = begun;
         repainted = true;
     }
-    if (!repainted) for ([_]*Screen{ &bare, &truth }) |s| s.stream.nextSlice(text);
+    if (repainted) return;
+    bare.stream.nextSlice(text);
+    if (habits.mate == .real) truth.stream.nextSlice(text);
 }
 // A working network may take a retransmission timeout at its longest, and
 // many of them when datagrams get lost.
@@ -1191,7 +1200,7 @@ fn ended(status: u8, synced: bool) void {
         check_screens("the screen is not the program's", &truth, &glass, visible == 0 and !returned);
     } else if (!seen.blind and !(returned and !begun and !seen.must_restore)) {
         if (seen.reader.at != printed_len) fail("LOST output at exit", .{});
-        if (!tainted) check_screens("a notice stayed at the end", &bare, &glass, false);
+        if (!tainted) check_screens("a notice stayed at the end", users, &glass, false);
     }
     // On a good line the companion has to arrive and stay.
     if (habits.mate == .fine and !returned and faults == 0 and paused_until == 0 and net.loss == 0 and net.rate == 0 and x.at > 30_000 and !installed) fail("the companion never arrived", .{});
