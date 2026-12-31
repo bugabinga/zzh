@@ -781,6 +781,25 @@ test "a program that outruns the line: outdated output is skipped, nothing else 
     for (0..24) |seed| try outrun(seed, .storm, &times);
 }
 
+test "output that cannot be skipped does not wait for the line" {
+    const n = try Net.init(1);
+    defer n.deinit();
+    const w = n.b;
+    w.synced = true;
+    w.holds = true;
+    const from = w.next;
+    const text: [20_000]u8 = @splat('x');
+    var fed: usize = 0; // the ring wraps
+    while (fed < text.len) fed += Net.feed(w, text[fed..]);
+    const buffer = try Net.gpa.create([1 << 20]u8);
+    defer Net.gpa.destroy(buffer);
+    var s: skipping.Skip = .{ .buffer = buffer, .on = true, .ready = true, .behind = true, .window = 4096, .told = from, .until = from + 15_000 };
+    var wait: i32 = 500;
+    s.turn(w, n.now, &wait);
+    try std.testing.expectEqual(from + 15_000, w.next); // the rest may be skipped
+    try std.testing.expectEqual(.patch, s.wish);
+}
+
 test "much output stays with ssh, also on a slow line, until ssh freezes" {
     for ([_]usize{ 100_000, 1000, 12 }, [_]usize{ 3_000_000, 3_000_000, 60_000 }) |speed, much| {
         const n = try Net.initSsh(9);

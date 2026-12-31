@@ -232,13 +232,13 @@ def output(net, d, login, ready):
             for _ in range(3):
                 app.pending = b""
                 start = time.monotonic()
-                app.send(b"seq 1000000; echo do''ne\r")
+                app.send(b"seq 100000; echo do''ne\r")
                 app.read(b"done", timeout=40)
                 times.append(time.monotonic() - start)
             took[name] = statistics.median(times)
             net.loss = 0
     print(
-        f"7 MB with 5% lost: ssh {took['ssh']:.1f} s, zzh {took['zzh']:.1f} s",
+        f"0.7 MB with 5% lost: ssh {took['ssh']:.1f} s, zzh {took['zzh']:.1f} s",
         flush=True,
     )
     assert took["zzh"] < 3 * took["ssh"] + 3

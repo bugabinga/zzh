@@ -276,7 +276,8 @@ pub const Skip = struct {
                     if (flying > few) return;
                 } else return self.catchUp(w, now, limit, wait);
             }
-            const room = self.window -| flying;
+            // What cannot be skipped has no reason to wait.
+            const room = if (w.next < self.until) usual else self.window -| flying;
             if (room == 0) {
                 self.full = true;
                 return;
