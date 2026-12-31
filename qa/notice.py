@@ -302,6 +302,7 @@ def live(d):
             app.shows(sign)
             app.settle()
             before = app.state()
+            column = app.cursor().split(b";")[1]
             tty = os.ttyname(app.tty)
             ask.write_text(
                 f"#!/bin/sh\nprintf '\\r\\nPassword:\\r\\nagain:' >{tty}\necho secret\n"
@@ -313,7 +314,7 @@ def live(d):
             if command == "less text":
                 assert app.state() == before, difference(before, app.state())
             else:  # what was there is in the scrollback, the prompt on top
-                assert app.cursor() == b"\x1b[1;9H", app.cursor()
+                assert app.cursor() == b"\x1b[1;" + column, app.cursor()
                 assert app.text().splitlines()[-1].endswith(b"$ ")
                 assert b"local 4\n" in app.text()
     sp.run([*key, "-P", "secret", "-N", ""], check=True, stdout=sp.DEVNULL)
