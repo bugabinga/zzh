@@ -552,7 +552,9 @@ const Fake = struct {
 var net: struct { delay: i64 = 20, loss: u8 = 0, udp: bool = true, reachable: bool = true, rate: i64 = 0 } = .{};
 var line_free: [2]i64 = .{ 0, 0 };
 const Mate = enum { absent, fine, slow, silent, dies, damaged, real };
-var habits: struct { typist: u8, unlucky: bool, output: u8, deaf: bool, quits: bool, returns: bool, cached: bool, acts: u8, mate: Mate } = undefined;
+var habits: struct { typist: u8, unlucky: bool, output: u8, deaf: bool, quits: bool, returns: bool, cached: bool, acts: u8, mate: Mate, aim: Aim } = undefined;
+// Some trouble strikes too rarely by chance, so it waits for its moment.
+const Aim = enum { none, upload, restore, notice };
 var installed = false; // the companion, in the server's cache
 var calm: i64 = 0; // no promise holds before this plus the patience
 var faults: u32 = 0;
@@ -562,6 +564,7 @@ var offsets: [2]u64 = undefined; // both journals begin near the end of their ri
 var id2: ?[32:0]u8 = null; // of the client that comes back
 var returned = false;
 var absent = false; // nobody is at any terminal
+var had_session = false; // a shell ran when that happened
 var lost_at: i64 = 0; // when the first client's computer went away
 var program_end: i32 = -1;
 var worker: ?*Proc = null; // the helper that owns the program, once it has one
@@ -610,7 +613,7 @@ fn offer_helper() void {
     const asker = spawn(.helper, ask_helper, .{ devnull(), dup(me.stdio[1]), devnull() });
     while (!asker.dead) sleep(1);
     if (asker.status != 0) {
-        if (exited == null and now - lost_at > 25_000 and faults == 0) fail("an abandoned session is not offered", .{});
+        if (had_session and exited == null and now - lost_at > 25_000 and faults == 0) fail("an abandoned session is not offered", .{});
         finish_world();
     }
     put(1, "ZZH1:pick\n");
@@ -784,6 +787,13 @@ fn program() void {
         }
     }
     take(&heard, if (dice(@as(u8, 2)) == 0) 5 else 40_000, unread);
+    // The end comes while a returned user's screen is restored, or under a notice.
+    const patience = now + 60_000;
+    while (now < patience and switch (habits.aim) {
+        .restore => habits.returns and !owner.mate.skip.restoring,
+        .notice => !noticed,
+        else => false,
+    }) take(&heard, 1, unread);
     // The user quits meanwhile, unless the key went to us: then we end after all.
     if (habits.quits) take(&heard, 60_000, unread);
     exited = .{ .at = now, .code = dice(@as(u8, 100)) };
@@ -883,6 +893,7 @@ fn comeback() void {
     returned = true;
     absent = true;
     lost_at = now;
+    had_session = worker != null;
     sleep(if (dice(@as(u8, 2)) == 0) 1000 + dice(@as(u16, 5000)) else 30_000);
     note("and back", .{});
     absent = false;
@@ -1091,6 +1102,14 @@ fn late(since: i64) bool {
 
 // Whenever everyone waits and the clock is about to move.
 fn judge() void {
+    // The connection breaks while the companion is on its way.
+    if (habits.aim == .upload and owner.mate.stage == .loading) if (find(.ssh)) |p| {
+        habits.aim = .none;
+        faults += 1;
+        broke = logins.items.len;
+        calm = @max(calm, now);
+        p.doomed = true;
+    };
     if (!returned and !std.mem.startsWith(u8, typed.items, heard.items)) fail("WRONG KEYS at the program", .{});
     const at = if (habits.mate == .real or seen.blind) seen.bytes else seen.reader.at;
     if (at != progress.len) progress = .{ .len = at, .at = now, .behind = progress.behind };
@@ -1180,8 +1199,15 @@ fn world() noreturn {
     net.udp = dice(@as(u8, 8)) != 0;
     net.rate = ([_]i64{ 0, 0, 100, 20, 8 })[dice(@as(usize, 5))];
     const mates = [_]Mate{ .absent, .fine, .fine, .fine, .fine, .fine, .slow, .silent, .dies, .damaged, .real };
-    habits = .{ .typist = dice(@as(u8, 3)), .unlucky = dice(@as(u8, 3)) == 0, .output = dice(@as(u8, 5)), .deaf = dice(@as(u8, 10)) == 0, .quits = dice(@as(u8, 6)) == 0, .returns = false, .cached = dice(@as(u8, 3)) == 0, .acts = 2 + dice(@as(u8, 24)), .mate = mates[dice(mates.len)] };
+    habits = .{ .typist = dice(@as(u8, 3)), .unlucky = dice(@as(u8, 3)) == 0, .output = dice(@as(u8, 5)), .deaf = dice(@as(u8, 10)) == 0, .quits = dice(@as(u8, 6)) == 0, .returns = false, .cached = dice(@as(u8, 3)) == 0, .acts = 2 + dice(@as(u8, 24)), .mate = mates[dice(mates.len)], .aim = .none };
     habits.returns = !habits.quits and habits.mate != .real and dice(@as(u8, 8)) == 0;
+    habits.aim = switch (dice(@as(u8, 8))) {
+        0, 1 => .upload,
+        2 => .restore,
+        3, 4, 5 => .notice,
+        else => .none,
+    };
+    if (habits.aim == .restore) habits = .{ .typist = habits.typist, .unlucky = habits.unlucky, .output = habits.output, .deaf = habits.deaf, .quits = false, .returns = true, .cached = habits.cached, .acts = habits.acts, .mate = .fine, .aim = .restore };
     installed = habits.cached and habits.mate != .absent;
     // Without a companion both journals begin near the end of their ring. With
     // one, positions are the program's own.

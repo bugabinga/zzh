@@ -333,7 +333,8 @@ fn session(id: *const [16]u8) ?u8 {
         while (peer.completion() == null and os.millis() < until)
             if (os.pump(false, 20) != .ok) break;
     }
-    if (status == null) view.leave();
+    // An ended program cleans up after itself, but not after our notice.
+    if (status == null) view.leave() else view.hide();
     os.finish(attached and !os.udp.live() and peer.completion() != null);
     if (status == null and !closing) os.report(if (asking)
         "your shell keeps running on the server for up to 24 hours. Log in again to return to it."
