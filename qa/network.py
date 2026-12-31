@@ -218,6 +218,23 @@ def output(net, d, login, ready):
             took[name] = statistics.median(waits)
     times = ", ".join(f"{k} {v:.2f} s" for k, v in took.items())
     print(f"Ctrl-C in 20 MB of output, 4 MB/s: {times}", flush=True)
+    # Loss is not congestion. Our own pacing once took 100 s for this.
+    took = {}
+    for name, program in (("ssh", "ssh"), ("zzh", BIN)):
+        with login(program) as app:
+            ready(app, name == "zzh")
+            app.pending = b""
+            net.loss = 0.05
+            start = time.monotonic()
+            app.send(b"seq 1000000; echo do''ne\r")
+            app.read(b"done", timeout=40)
+            took[name] = time.monotonic() - start
+            net.loss = 0
+    print(
+        f"7 MB with 5% lost: ssh {took['ssh']:.1f} s, zzh {took['zzh']:.1f} s",
+        flush=True,
+    )
+    assert took["zzh"] < 3 * took["ssh"] + 3
     assert took["zzh"] < 1.25 * took["ssh"] + 0.1
     blob.write_bytes(noise)
 
