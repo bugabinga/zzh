@@ -1140,7 +1140,8 @@ fn judge() void {
     progress.behind = if (habits.mate == .real or seen.blind or at == printed_len) null else progress.behind orelse now;
     if (now > 6 * 3_600_000) fail("the world does not end", .{});
     if (quit_at) |quit_time| if (!quit_offline) {
-        if (hup) finish_world();
+        // A program that ends just then can hear no more of it.
+        if (hup or exited != null and exited.?.at < quit_time + 4 * net.delay + 100) finish_world();
         if (late(quit_time)) fail("QUIT never reached the program", .{});
     };
     if (client_done or quit_at != null or absent) return;
