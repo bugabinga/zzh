@@ -1117,7 +1117,7 @@ fn heard_client(text: []const u8) void {
     }
     if (repainted) return;
     bare.stream.nextSlice(text);
-    if (habits.mate == .real) truth.stream.nextSlice(text);
+    if (habits.mate == .real or users == &truth) truth.stream.nextSlice(text);
 }
 // A working network may take a retransmission timeout at its longest, and
 // many of them when datagrams get lost.
