@@ -3,6 +3,7 @@ const std = @import("std");
 const client = @import("client.zig");
 const io = @import("io.zig");
 const routing = @import("route.zig");
+const view = @import("view.zig");
 const wire = @import("wire.zig");
 const Udp = @import("udp.zig").Udp;
 const posix = std.posix;
@@ -17,7 +18,6 @@ pub var udp: Udp(.client) = .{};
 
 var environ: std.process.Environ = undefined;
 var stop: bool = false;
-var resized: bool = false;
 var ssh: i32 = -1;
 var channel: i32 = -1;
 var errors: i32 = -1; // what ssh prints
@@ -27,7 +27,7 @@ var inherited_pipe: ?posix.Sigaction = null;
 var settings: [65536]u8 = undefined;
 
 fn onSignal(sig: posix.SIG) callconv(.c) void {
-    if (sig == .WINCH) @atomicStore(bool, &resized, true, .monotonic) else quit();
+    if (sig != .WINCH) quit(); // a new size only has to interrupt a wait
 }
 fn quit() void {
     @atomicStore(bool, &stop, true, .monotonic);
@@ -258,6 +258,7 @@ pub fn wait(byte: ?*u8, timeout: i32) ?usize {
         if (end <= before) return null;
         // Datagrams may find the way back before ssh does.
         var left: i32 = @intCast(end - before);
+        view.tick(&left);
         if (raw_mode and udp.live()) {
             _ = udp.turn(peer, &left);
             if (client.back()) return null;
@@ -270,7 +271,7 @@ pub fn wait(byte: ?*u8, timeout: i32) ?usize {
         if (fds[1].revents == 0) continue;
         const got = io.check(sys.read(0, buf.ptr, buf.len)) catch |err|
             if (io.retry(err)) continue else 0;
-        if (got == 0 or (got == 1 and buf[0] == 29)) return cancel();
+        if (got == 0) return cancel();
         peer.sourced(got);
         if (peer.closing) return cancel();
         if (byte == null) return 0;
@@ -306,6 +307,11 @@ pub fn confirm(text: []const u8) bool {
 }
 pub fn output(data: []const u8) bool {
     return send(1, data);
+}
+// Also when we are about to stop, but not to a terminal that is paused or gone.
+pub fn show(data: []const u8) void {
+    var end = [_]posix.pollfd{.{ .fd = 1, .events = posix.POLL.OUT, .revents = 0 }};
+    if ((io.poll(&end, 100) catch 0) != 0) io.writeAll(1, data) catch {};
 }
 pub fn write(data: []const u8) bool {
     return send(channel, data);
@@ -363,13 +369,11 @@ pub fn cooked() void {
 }
 
 pub fn geometry() ?wire.Window {
-    @atomicStore(bool, &resized, false, .monotonic);
     var size: wire.Window = undefined;
     io.ioctl(0, posix.T.IOCGWINSZ, @intFromPtr(&size)) catch return null;
     return if (size.rows != 0 and size.cols != 0) size else null;
 }
 pub fn pump(active: bool, timeout: i32) io.Event {
-    if (active and @atomicLoad(bool, &resized, .monotonic)) if (geometry()) |size| peer.setSize(size);
     return io.pump(peer, &udp, .{ .rx = channel, .tx = channel }, if (active) 0 else -1, if (active) 1 else -1, -1, timeout);
 }
 

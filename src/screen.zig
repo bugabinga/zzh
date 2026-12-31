@@ -260,6 +260,7 @@ pub const Model = struct {
     row: usize = none,
     col: usize = none,
     joins: bool = false, // mode 2027 is on
+    near: bool = false, // only move relative to the cursor
     wraps: bool = false, // the next character begins the next row by itself
     const none = 1 << 20;
 
@@ -391,37 +392,88 @@ pub const Model = struct {
         if (h.saw.verbatim) self.repeat(raw, raw.len);
     }
 
-    /// May a notice be drawn, and repaired later?
+    /// May a notice be drawn? Also within a sequence: it is cancelled and begun
+    /// again. Not if a part of it has acted.
     pub fn calm(self: *const Model) bool {
-        return self.stream.ground() and plain(&self.terminal) and !self.terminal.modes.get(.synchronized_output);
+        const raw = self.pending.items;
+        const t = &self.terminal;
+        for (raw) |byte| if (byte < 0x20 and byte != esc) return false;
+        return plain(t) and (raw.len == 0 or (self.open and raw.len < longest)) and
+            t.rows > 1 and t.scrolling_region.top == 0 and t.scrolling_region.bottom == t.rows - 1;
     }
-    /// A notice begins with this, or it may miss its row. It must fit the row.
-    pub const neutral = "\x1b[m\x1b]8;;\x1b\\\x1b(B\x0f\x1b[4l\x1b[?6l\x1b[?7h\x1b[?69l\x1b[r";
-    /// `out` paints the rows again and puts back the cursor and the colors.
-    /// Only if it was calm before the notice.
-    pub fn repair(self: *Model, first: usize, last: usize) void {
-        self.begin();
-        self.damage = .{ first, last };
-        self.paint(&self.terminal, .difference);
+    // These four leave the model as it is: that is what the user will see.
+    /// `out` writes a notice above the cursor, or below it in the first row. All
+    /// moves are relative: we need not know where our text began on the screen.
+    pub fn notice(self: *Model, text: []const u8) void {
+        const hold = self.interrupt();
+        self.reset();
+        const y = self.terminal.screens.active.cursor.y;
+        // In the last row of the screen this makes room.
+        if (y == 0 and self.terminal.screens.active_key == .primary) self.put("\n\x1b[A");
+        self.go(if (y == 0) 1 else y - 1, 0);
+        self.put("\x1b[7m");
+        self.put(text);
+        self.put("\x1b[m\x1b[K");
+        self.col = none;
+        self.proceed(&self.terminal, hold);
     }
-
+    /// `out` paints that row again, or several above the cursor.
+    pub fn repair(self: *Model, count: usize) void {
+        const hold = self.interrupt();
+        self.reset();
+        const s = self.terminal.screens.active;
+        const y: usize = s.cursor.y;
+        for (if (y == 0) 1 else y -| count..@max(y, 2)) |row| self.paintRow(row, .of(s, row), null);
+        self.proceed(&self.terminal, hold);
+    }
+    /// `out` paints everything, after somebody else has used the screen. On the
+    /// primary screen what is there moves into the scrollback.
+    pub fn redraw(self: *Model) void {
+        const hold = self.interrupt();
+        if (self.terminal.screens.active_key == .primary) self.clear();
+        self.near = false;
+        self.reset();
+        const s = self.terminal.screens.active;
+        for (0..self.terminal.rows) |y| self.paintRow(y, .of(s, y), null);
+        self.proceed(&self.terminal, hold);
+    }
     /// `out` switches off what the program has switched on, for a user who quits
-    /// while offline. The model changes too, so call this last.
+    /// while offline. Call this last.
     pub fn quit(self: *Model) !void {
-        self.begin();
-        if (!self.stream.ground()) self.put("\x18");
-        self.put("\x1b[?2026l");
+        _ = self.interrupt();
+        if (self.terminal.screens.active_key == .alternate) {
+            self.put("\x1b[<8u\x1b[=0u\x1b[?1049l");
+            self.execute();
+        }
         var usual: Model = undefined;
         try usual.start(self.gpa, self.terminal.cols, self.terminal.rows);
         defer usual.stop();
-        // Leaving the alternate screen puts the cursor where it was saved.
-        const s = self.terminal.screens.get(.primary).?;
-        const y, const x = if (self.terminal.screens.active == s) .{ s.cursor.y, s.cursor.x } else if (s.saved_cursor) |c| .{ c.y, c.x } else .{ 0, 0 };
-        usual.terminal.setCursorPos(y + 1, x + 1);
-        self.paint(&usual.terminal, .modes);
+        const c = &self.terminal.screens.active.cursor;
+        // Margins send the cursor home. The program needs its slot no more.
+        if (!self.calm()) self.put("\x1b7\x1b[?69l\x1b[r\x1b8");
+        if (self.terminal.modes.get(.origin)) self.put("\x1b[?6l");
+        self.reset();
+        usual.terminal.setCursorPos(c.y + 1, c.x + 1);
+        self.keys(usual.terminal.screens.active, self.terminal.screens.active);
+        self.modes(&usual.terminal);
         for (self.settings[2..], 110..) |*color, number| {
             if (color.items.len > 4 and color.items[4] == ';') self.print("\x1b]{d}\x1b\\", .{number});
         }
+        self.proceed(&usual.terminal, false);
+    }
+    fn interrupt(self: *Model) bool {
+        self.begin();
+        if (self.pending.items.len != 0) self.put("\x18");
+        const hold = self.terminal.modes.get(.synchronized_output);
+        if (hold) self.put("\x1b[?2026l");
+        self.near = true;
+        return hold;
+    }
+    fn proceed(self: *Model, want: *const Terminal, hold: bool) void {
+        self.cursor(want);
+        self.near = false;
+        if (hold) self.put("\x1b[?2026h");
+        if (want == &self.terminal) self.put(self.pending.items);
     }
 
     // Output.
@@ -443,20 +495,34 @@ pub const Model = struct {
     }
     fn go(self: *Model, y: usize, x: usize) void {
         const wrapped = self.wraps and y == self.row + 1 and x == 0;
+        if (self.near and self.row != y) {
+            self.print("\x1b[{d}{c}", .{ @max(y, self.row) - @min(y, self.row), @as(u8, if (y < self.row) 'A' else 'B') });
+            self.row = y;
+            self.col = none;
+        }
         if (!wrapped and self.row == y and self.col != x) self.print("\x1b[{d}G", .{x + 1});
         if (!wrapped and self.row != y) self.print("\x1b[{d};{d}H", .{ y + 1, x + 1 });
         self.wraps = false;
         self.row = y;
         self.col = x;
     }
+    // The second part sends the cursor home.
+    const soft = "\x1b[m\x1b]8;;\x1b\\\x1b(B\x0f\x1b[4l\x1b[?7h";
+    const neutral = soft ++ "\x1b[?6l\x1b[?69l\x1b[r";
     fn reset(self: *Model) void {
-        self.put(neutral);
+        self.put(if (self.near) soft else neutral);
         self.pen = .{};
         self.link = .{};
-        self.row = none;
+        self.row = if (self.near) self.terminal.screens.active.cursor.y else none;
+        self.col = none;
         self.joins = self.terminal.modes.get(.grapheme_cluster);
     }
 
+    // What is there moves into the scrollback.
+    fn clear(self: *Model) void {
+        self.put(neutral ++ "\x1b[999H");
+        for (0..self.terminal.rows) |_| self.put("\n");
+    }
     // Everything that differs from `want`, or from an empty terminal, or only
     // the modes. `want` may be this terminal itself: then only damage is painted.
     fn paint(self: *Model, want: *Terminal, what: enum { difference, empty, modes }) void {
@@ -491,7 +557,9 @@ pub const Model = struct {
             self.keys(want.screens.active, have.screens.active);
             self.save(want.screens.active, have.screens.active);
         }
-        self.state(want);
+        self.modes(want);
+        self.row = none;
+        self.cursor(want);
         self.damage = null;
         self.execute();
     }
@@ -577,7 +645,7 @@ pub const Model = struct {
         for (accents) |cp| self.character(cp);
         if (other) self.put(if (joined) "\x1b[?2027l" else "\x1b[?2027h");
         self.col = x + 1 + @intFromBool(cell.wide == .wide);
-        if (!safe(cell)) self.row = none;
+        if (!safe(cell)) self.col = none;
     }
     fn character(self: *Model, cp: u21) void {
         var buf: [4]u8 = undefined;
@@ -646,7 +714,7 @@ pub const Model = struct {
         self.print("\x1b[{d} q", .{if (new == want.cursor.default_style and !blink) 0 else steady - @intFromBool(blink)});
     }
 
-    fn state(self: *Model, want: *const Terminal) void {
+    fn modes(self: *Model, want: *const Terminal) void {
         const have = &self.terminal;
         const new: Bits = @bitCast(want.modes.values);
         const old: Bits = @bitCast(have.modes.values);
@@ -660,7 +728,6 @@ pub const Model = struct {
         if (want.modes.get(.keypad_keys) != have.modes.get(.keypad_keys)) self.put(if (want.modes.get(.keypad_keys)) "\x1b=" else "\x1b>");
         if (want.flags.modify_other_keys_2 != have.flags.modify_other_keys_2) self.put(if (want.flags.modify_other_keys_2) "\x1b[>4;2m" else "\x1b[>4m");
         self.shape(want, want.screens.active);
-        const s = want.screens.active;
         const tabs = for (0..want.cols) |x| {
             if (want.tabstops.get(x) != have.tabstops.get(x)) break true;
         } else false;
@@ -668,10 +735,11 @@ pub const Model = struct {
         if (tabs) for (0..want.cols) |x| if (want.tabstops.get(x)) self.print("\x1b[{d}G\x1bH", .{x + 1});
         const region = want.scrolling_region;
         if (region.top != 0 or region.bottom != want.rows - 1) self.print("\x1b[{d};{d}r", .{ region.top + 1, region.bottom + 1 });
-
+    }
+    fn cursor(self: *Model, want: *const Terminal) void {
         // Write the last character again. Then a full line is about to wrap, and
         // a repetition or an accent that follows finds its character.
-        self.row = none;
+        const s = want.screens.active;
         self.joins = want.modes.get(.grapheme_cluster);
         const c = &s.cursor;
         const row: Row = .of(s, c.y);
@@ -780,9 +848,7 @@ pub const Pair = struct {
         self.stale = true;
         c.stop();
         try c.start(n.gpa, n.terminal.cols, n.terminal.rows);
-        // What was there moves into the local scrollback.
-        c.put(Model.neutral ++ "\x1b[999H");
-        for (0..n.terminal.rows) |_| c.put("\n");
+        c.clear();
         for (&n.settings) |*raw| c.put(raw.items);
         c.execute();
         c.paint(&n.terminal, .empty);
@@ -995,7 +1061,7 @@ test "after a resize the alternate screen is painted anew" {
 }
 
 test "a notice and its repair, without a server" {
-    for ([_][]const u8{ "", "\x1b[?1049h\x1b[2;3r\x1b[?1000h", "a\r\nb\x1b[31;1m", "\x1b[3;4H\x1b7", "\x1b]8;id=a;http://x\x07link\x1b]8;;\x07" }) |before| {
+    for ([_][]const u8{ "", "\x1b[?1049h\x1b[?1000h", "a\r\nb\x1b[31;1m", "\x1b[3;4H\x1b7", "\x1b]8;id=a;http://x\x07link\x1b]8;;\x07" }) |before| {
         var model: Model = undefined;
         try model.start(testing.allocator, 20, 4);
         defer model.stop();
@@ -1006,14 +1072,23 @@ test "a notice and its repair, without a server" {
             model.feed(piece);
             for (&user) |*u| u.write(piece);
         }
-        try testing.expect(model.calm());
-        user[0].write(Model.neutral ++ "\x1b[1H\x1b[7mno connection\x1b[K");
-        model.repair(0, 0);
-        user[0].write(model.out.items);
-        for (&user) |*u| u.write("\u{301}\x1b8x");
-        try expectSame(&user[1], &user[0]);
+        for ([_][]const u8{ "", "\x1b[3", "\x1b]2;tit", "\x1b[?2026h\x1b[4", "\x1b_Gi=1;AA" }, [_][]const u8{ "\u{301}\x1b8x", "2mred", "le\x07", "1mblue\x1b[?2026l", "AA\x1b\\" }) |half, rest| {
+            model.feed(half);
+            for (&user) |*u| u.write(half);
+            try testing.expect(model.calm());
+            model.notice("no connection");
+            user[0].write(model.out.items);
+            const shown = try user[0].text(.active);
+            defer testing.allocator.free(shown);
+            try testing.expect(mem.find(u8, shown, "no connection") != null);
+            model.repair(1);
+            user[0].write(model.out.items);
+            model.feed(rest);
+            for (&user) |*u| u.write(rest);
+            try expectSame(&user[1], &user[0]);
+        }
     }
-    for ([_][]const u8{ "\x1b[3", "\xe4\xbd", "\x1b]2;tit", "\x1b[?2026h", "\x1b(0", "\x1b]8;;http://x\x07", "\x1b[?6h" }) |awkwardly| {
+    for ([_][]const u8{ "\xe4\xbd", "\x1bPq#0~\n", "\x1b[\x07", "\x1b(0", "\x1b]8;;http://x\x07", "\x1b[?6h", "\x1b[2;3r" }) |awkwardly| {
         var model: Model = undefined;
         try model.start(testing.allocator, 20, 4);
         defer model.stop();
@@ -1119,7 +1194,7 @@ test "quit switches off what the program has switched on" {
         // The text of the primary screen stays, and so does the place in it.
         if (mem.startsWith(u8, program, "\x1b[?1049h")) try expectSame(&user[1], &user[0]);
         if (mem.startsWith(u8, program, "\x1b[2;3r")) try testing.expect(s.cursor.x == 4 and s.cursor.y == 2);
-        if (mem.eql(u8, program, "nothing")) try testing.expectEqualStrings("\x1b[?2026l" ++ Model.neutral ++ "\x1b[<8u\x1b[=0u\x1b[2;8H", model.out.items);
+        if (mem.eql(u8, program, "nothing")) try testing.expectEqualStrings(Model.soft ++ "\x1b[<8u\x1b[=0u\x1b[8G", model.out.items);
     }
 }
 
@@ -1160,4 +1235,32 @@ test "resize with thousands of wrapped links and with prompts" {
         _ = pair.catchUp("", false);
         try testing.expectEqual(null, (try pair.restore()).refused);
     }
+}
+
+test "text that began anywhere on the screen" {
+    for ([_][]const u8{ "", "one", "one\r\ntwo\r\nthree", "1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7", "\x1b[31mred\r\n\x1b[3", "a\r\nb\x1b[?1049hc\r\nd" }) |output| for ([_][]const u8{ "", "local 1\r\nlocal 2\r\n", "\n\n\n\n\n\n\n\n" }) |before| {
+        var model: Model = undefined;
+        try model.start(testing.allocator, 20, 6);
+        defer model.stop();
+        var user: [2]User = undefined;
+        for (&user) |*u| try u.start(20, 6);
+        defer for (&user) |*u| u.stop();
+        for (&user) |*u| u.write(before);
+        model.feed(output);
+        for (&user) |*u| u.write(output);
+        model.notice("no connection");
+        user[0].write(model.out.items);
+        model.repair(1);
+        user[0].write(model.out.items);
+        // In the last row it has scrolled to make room.
+        if (before.len == 8 and output.len < 4) user[1].write("\n\x1b[A");
+        try expectSame(&user[1], &user[0]);
+        try model.quit();
+        user[0].write(model.out.items);
+        user[1].write("\x1b[?1049l\x1b[m");
+        if (mem.find(u8, output, "1049h") != null) try expectSame(&user[1], &user[0]);
+        model.redraw();
+        user[0].write("garbage");
+        user[0].write(model.out.items);
+    };
 }

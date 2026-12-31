@@ -113,6 +113,8 @@ pub fn Wire(comptime role: Role) type {
         have: usize = 0,
         want: usize = header,
         ready: []const u8 = "",
+        tap: ?*const fn ([]const u8) void = null, // sees what the sink has taken
+        offline: bool = false, // Ctrl-] quits
 
         // An interactive PTY recognizes SSH's line-start ~. and ~~ across arbitrary
         // read boundaries. Keep a pending tilde outside the committed journal.
@@ -181,6 +183,10 @@ pub fn Wire(comptime role: Role) type {
             self.next += 1;
         }
         pub fn sourced(self: *Self, n: usize) void {
+            if (self.offline and quits(self.sourceBuf()[0..n])) {
+                self.closing = true;
+                return;
+            }
             if (owner or !self.escapes) {
                 self.next += n;
                 return;
@@ -205,6 +211,7 @@ pub fn Wire(comptime role: Role) type {
             return self.ready;
         }
         pub fn consumed(self: *Self, n: usize) void {
+            if (self.tap) |tap| tap(self.ready[0..n]);
             self.ready = self.ready[n..];
             self.delivered += n;
         }
@@ -374,6 +381,34 @@ pub fn Wire(comptime role: Role) type {
             return if (self.closing) 255 else null;
         }
     };
+}
+
+// Ctrl-] as a byte of its own, or as programs may ask for it: CSI 93;5u from the
+// kitty protocol, with locks and event types, and CSI 27;5;93~.
+fn quits(typed: []const u8) bool {
+    if (typed.len == 1) return typed[0] == 29;
+    var rest = typed;
+    while (mem.find(u8, rest, "\x1b[")) |i| {
+        rest = rest[i + 2 ..];
+        const end = mem.findNone(u8, rest, "0123456789:;") orelse return false;
+        var fields = mem.splitScalar(u8, rest[0..end], ';');
+        const first = fields.next().?;
+        var modifiers = mem.splitScalar(u8, fields.next() orelse continue, ':');
+        const key = if (rest[end] == 'u') first else if (rest[end] == '~' and mem.eql(u8, first, "27")) fields.next() orelse continue else continue;
+        const held = std.fmt.parseInt(u8, modifiers.next().?, 10) catch continue;
+        // Caps Lock is 64 and Num Lock 128. The third event is the release.
+        if ((held -% 1) & 63 != 4 or mem.eql(u8, modifiers.next() orelse "", "3")) continue;
+        var layouts = mem.splitScalar(u8, key, ':');
+        while (layouts.next()) |code| if (mem.eql(u8, code, "93")) return true;
+    }
+    return false;
+}
+
+test "Ctrl-] in every form, and nothing like it" {
+    for ([_][]const u8{ "\x1d", "\x1b[93;5u", "\x1b[93;69u", "\x1b[93;133u", "\x1b[93;197:1u", "\x1b[93;5:2u", "\x1b[93:125;5u", "\x1b[1098::93;5u", "\x1b[93;5;93u", "\x1b[27;5;93~", "\x1b[57442;5u\x1b[93;5u\x1b[93;5:3u", "\x1b[Ax\x1b[93;5u" }) |typed|
+        try std.testing.expect(quits(typed));
+    for ([_][]const u8{ "", "]", "a\x1d", "\x1b[93;5:3u", "\x1b[93u", "\x1b[93;1u", "\x1b[93;6u", "\x1b[93;13u", "\x1b[92;5u", "\x1b[93;5~", "\x1b[27;5;92~", "\x1b[93;5", "\x1b[", "\x1b[;;u", "\x1b[93;999u", "\x1b[1;5A" }) |typed|
+        try std.testing.expect(!quits(typed));
 }
 
 const TestWire = Wire(.client);

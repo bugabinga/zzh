@@ -130,6 +130,13 @@ fn judge(b: *std.Build, source: std.Build.LazyPath, optimize: std.lang.OptimizeM
     return b.addExecutable(.{ .name = "judge", .use_llvm = true, .root_module = codec(b, root, b.path("src/block.zig")) });
 }
 
+// Shows the gates what a user would see.
+fn screenOf(b: *std.Build) ?*std.Build.Step.Compile {
+    const root = b.createModule(.{ .root_source_file = b.path("qa/terminal.zig"), .target = b.graph.host, .optimize = .ReleaseSafe });
+    root.addImport("ghostty-vt", terminal(b, b.graph.host, .ReleaseSafe, false) orelse return null);
+    return b.addExecutable(.{ .name = "terminal", .use_llvm = true, .root_module = root });
+}
+
 fn library(b: *std.Build, source: std.Build.LazyPath, optimize: std.lang.OptimizeMode) ?*std.Build.Module {
     const m = b.createModule(.{ .root_source_file = source, .target = b.graph.host, .optimize = optimize });
     m.addImport("ghostty-vt", terminal(b, b.graph.host, optimize, true) orelse return null);
@@ -193,6 +200,8 @@ fn finished(b: *std.Build, exe: *std.Build.Step.Compile) std.Build.LazyPath {
 
 fn nativeClient(b: *std.Build, target: std.Build.ResolvedTarget, images: Bundle) std.Build.LazyPath {
     const exe = program(b, "client", target);
+    // Null: Zig fetches Ghostty and starts over.
+    if (terminal(b, target, .ReleaseSmall, true)) |vt| exe.root_module.addImport("ghostty-vt", vt);
     for (images, 0..) |image, i| exe.root_module.addAnonymousImport(b.fmt("owner{d}.gz", .{i}), .{ .root_source_file = image });
     return finished(b, exe);
 }
@@ -266,6 +275,7 @@ fn gate(b: *std.Build, comptime name: []const u8, description: []const u8) *std.
 fn installed(b: *std.Build, comptime name: []const u8) *std.Build.Step.Run {
     const run = b.addSystemCommand(&.{"env"});
     run.addFileArg2(.{ .relative = .{ .base = .install_bin, .sub_path = "zzh" } }, .{ .prefix = "ZZH_BIN=" });
+    if (comptime std.mem.eql(u8, name, "live") or std.mem.eql(u8, name, "network")) if (screenOf(b)) |tool| run.addArtifactArg2(tool, .{ .prefix = "ZZH_TERMINAL=" });
     run.addArgs(python);
     run.addArg("qa/" ++ name ++ ".py");
     run.step.dependOn(b.getInstallStep());

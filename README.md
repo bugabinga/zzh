@@ -18,6 +18,9 @@ Where they do not get through, everything stays inside ssh.
 Large output keeps using ssh as long as ssh keeps up.
 `ZZH_UDP=no` turns them off.
 
+When the connection is gone, one line tells you: `zzh: no connection for 12 s · typing is kept · Ctrl-] quits`.
+It disappears when the server answers.
+
 If your fingers type `ssh` anyway, use `alias ssh = zzh` in Nushell or `alias ssh=zzh` in Bash.
 That comes close to ssh but is not a replacement; see the [known limitations](#known-limitations).
 `^ssh` or `command ssh` always reaches the original.

@@ -314,14 +314,13 @@ const Case = struct {
     }
     fn notice(self: *Case) !void {
         if (!self.alone.calm() or self.gone() or unwrap(&self.reference.terminal, false)) return;
-        const row = self.random.uintLessThan(u16, self.client.terminal.rows);
         self.view.wrapped = false; // the notice breaks the mark of a wrapped line
-        self.solo.stream.nextSlice(screen.Model.neutral);
-        var buf: [64]u8 = undefined;
-        self.solo.stream.nextSlice(try std.fmt.bufPrint(&buf, "\x1b[{d}H\x1b[7m{s}\x1b[K", .{ row + 1, "no connection"[0..@min(self.client.terminal.cols, 13)] }));
-        self.alone.repair(row, row);
+        self.view.effects = false; // an interrupted sequence comes twice
+        self.alone.notice("no connection"[0..@min(self.client.terminal.cols, 13)]);
         self.solo.stream.nextSlice(self.alone.out.items);
-        self.note("notice {d}:'{f}' ", .{ row, std.ascii.hexEscape(self.alone.out.items, .lower) });
+        self.alone.repair(1);
+        self.solo.stream.nextSlice(self.alone.out.items);
+        self.note("notice:'{f}' ", .{std.ascii.hexEscape(self.alone.out.items, .lower)});
         self.tally.repairs += 1;
         try self.compare(self.solo, "client that repaired itself");
     }

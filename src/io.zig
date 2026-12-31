@@ -9,7 +9,8 @@ pub const sys = posix.system;
 // Zig's startup would raise the inherited stack limit and install handlers.
 // Every shell and delegated ssh descends from us: leave their world alone.
 // build.zig requests the zero stack size that disables the first of these.
-pub const options: std.Options = .{ .enable_segfault_handler = false, .signal_stack_size = null };
+pub const options: std.Options = .{ .logFn = quiet, .enable_segfault_handler = false, .signal_stack_size = null };
+pub fn quiet(comptime _: std.log.Level, comptime _: @EnumLiteral(), comptime _: []const u8, _: anytype) void {}
 
 pub fn check(result: anytype) error{ Interrupted, WouldBlock, HungUp, Failed }!usize {
     return switch (posix.errno(result)) {
@@ -179,11 +180,13 @@ pub fn pump(w: anytype, udp: anytype, ssh: Link, src: i32, dst: i32, listener: i
     // After PTY exit there is no sink. Retire queued type-ahead so that it
     // cannot obscure the final receipt or EOF behind a full record.
     if (dst < 0) w.consumed(w.sinkBuf().len);
+    const idle = w.sinkBuf().len == 0;
     switch (udp.turn(w, &timeout)) {
         .ok => {},
         .end => return .end,
         .resize, .invalid => return .invalid,
     }
+    if (idle and w.sinkBuf().len != 0) return .ok; // the caller looks before we write
     const link: Link = if (udp.live() and !w.beside) .{ .rx = -1, .tx = -1 } else ssh;
     const sink = w.sinkBuf();
     const rx = w.receiveBuf();

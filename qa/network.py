@@ -25,6 +25,7 @@ if "--inside" not in sys.argv:
     here = ["unshare", "-Umn", "--map-current-user", "--keep-caps"]
     os.execvp(here[0], [*here, sys.executable, "-ESB", *sys.argv, "--inside"])
 
+import notice
 from live import BIN, Session, lab, until
 
 US, THEM, MOVED = (bytes((10, 9, 0, n)) for n in (1, 2, 3))
@@ -325,6 +326,8 @@ def main():
                 assert worst["zzh"] < 250, (
                     "a lost key must come back within a few datagrams"
                 )
+            if "ZZH_TERMINAL" in os.environ:
+                notice.network(net, d)
             output(net, d, login, ready)
             with login() as app:
                 app.send(b"while :; do echo tick; sleep .1; done\r")

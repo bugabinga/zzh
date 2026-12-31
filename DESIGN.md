@@ -63,7 +63,7 @@ All integers are big-endian.
 
 [Compression](src/block.zig) uses independent output blocks only when smaller than raw bytes.
 No dictionary crosses a disconnect; encrypted lengths can still reveal repetition.
-The local terminal retains scrollback, graphics and partial escape sequences, so exact output needs neither a screen replica nor a redraw.
+The local terminal retains scrollback, graphics and partial escape sequences, so exact output needs no redraw.
 The retired Ghostty experiment is in Git at `c0b7088`.
 
 ## The fast path
@@ -111,7 +111,7 @@ When it does not, zzh sends a patch that turns what the user sees into the newes
 [The library](src/screen.zig) paints the difference between two Ghostty terminals: the newest has read all PTY output, the shown one is what the user's terminal was given.
 [The companion](src/companion.zig) wraps it in a program with two pipes, so that the owner stays small and survives its death.
 The library makes no system call.
-A single `Model` also works in a client: it repairs a row under a notice, and undoes a program's modes when the user quits offline.
+A single `Model` also works in the [client](src/view.zig): it draws a notice and removes it, and undoes a program's modes when the user quits offline.
 
 - **One way to paint.**
   A skip, a repair, a return with another terminal and the end of a program differ only in where they start.
@@ -154,7 +154,7 @@ Lost are the scrollback, images, prompt marks and changes to the 256 colors.
 **Ghostty.**
 Two [small](src/ghostty-osc.patch) [patches](src/ghostty-print.patch) leave out parts of it that we do not use.
 The build applies them without fuzz and stops when they no longer fit.
-Only the four steps about the screen download it.
+The first build downloads it, for the client and for the steps about the screen.
 
 `zig build screen` compares patches with two terminals of the unchanged Ghostty: one reads everything, the other exact bytes, patches, notices and repairs.
 It uses random streams, arbitrary bytes and recordings of nvim, top and less, and needs those programs for the last part.
@@ -259,15 +259,25 @@ Update that list with every change to [routing](src/route.zig).
 - **Wait:** if you type and hear nothing for 3 seconds, zzh reconnects.
   Otherwise SSH keepalives detect the loss after about 12 seconds.
   A program that ignores its input can cause one needless reconnect; nothing is lost.
-  Retries stay silent to avoid interrupting terminal escape sequences.
+- **See:** after 2 seconds without an answer, one row says `zzh: no connection for 12 s · typing is kept · Ctrl-] quits`.
+  An idle client asks every 5 seconds by datagram; over ssh alone only typing, or the end of ssh, shows an outage.
+  The [client](src/view.zig) feeds all it writes to one [`Model`](src/screen.zig), and paints the row again from it before anything else is written.
+  The notice stands above the cursor, or below it in the first row, and moves only relative to it, because nobody knows where on the screen the session began.
+  An unfinished sequence is cancelled for the notice and begun again after it.
+  The model costs about 330 KB of program, 1.1 MB of memory and 10 to 40 ms of CPU per MB of output.
+  There is no notice while a program uses scroll margins, line drawing or similar, within an unfinished character, or in more than 64 KiB of an image.
+  A notice that wraps because the window became narrower leaves one line of the screen twice, and wrapped lines under it are no longer one line.
+  If ssh had to ask for a password, the screen is painted again; on the primary screen the old text moves into the scrollback.
+- **Patience:** the notice counts, the client keeps trying.
   The client and helper each wait 24 hours from detecting the disconnect, so a laptop can sleep overnight.
   Only attempts that never reached a server are repeated, because servers ban addresses that keep failing.
   If a server answers but refuses, ssh gets one visible attempt in which it may ask or explain; then zzh ends and the shell waits on the server.
 - **Type:** zzh queues up to 64 KiB of input and 4 MiB of output.
   A full queue pauses its producer until space returns.
-- **Quit:** press Enter then `~.` while input space remains.
+- **Quit:** press Ctrl-] under the notice or during retry, also after a program has asked for another keyboard protocol.
+  Or press Enter then `~.` while input space remains.
   Type `~~` at line start for a literal tilde, or use `-e none` to disable escapes.
-  During retry, Ctrl-] alone also cancels.
+  Quitting switches off what the program had switched on: alternate screen, mouse, keyboard, colors, cursor shape.
   An offline quit cannot notify the helper: the remote shell and its programs keep running until the 24 hours are over.
 - **Return:** if zzh ended while offline, log in again without a command.
   zzh asks before starting a new shell: `a session you left 9 h ago is still running here. Return to it? [Y/n]`.
@@ -293,7 +303,7 @@ No helper download or remote compiler is needed.
 
 | Goal | Command |
 |---|---|
-| Edit and check locally, no SSH or downloads | `zig build fast` |
+| Edit and check locally, no SSH | `zig build fast` |
 | Test the default client | `zig build test` |
 | Test patches, with a download | `zig build screen` |
 | Cross-compile the local client | `zig build -Dtarget=aarch64-linux-musl` |

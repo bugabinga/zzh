@@ -626,3 +626,7 @@ if __name__ == "__main__":
         gate(directory, int(os.environ.get("ZZH_CUTS", "8")))
     with lab() as directory:
         return_to_abandoned(directory)
+    import notice  # uses this module
+
+    with lab() as directory:
+        notice.live(directory)

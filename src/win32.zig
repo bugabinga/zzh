@@ -4,6 +4,7 @@
 const std = @import("std");
 const client = @import("client.zig");
 const routing = @import("route.zig");
+const view = @import("view.zig");
 const wire = @import("wire.zig");
 const Event = @import("io.zig").Event;
 const gone = @import("io.zig").gone;
@@ -16,7 +17,7 @@ const BOOL = win.BOOL;
 const L = std.unicode.wtf8ToWtf16LeStringLiteral;
 const peer = &client.peer;
 const Arg = routing.Arg;
-pub const std_options: std.Options = .{ .enable_segfault_handler = false, .signal_stack_size = null };
+pub const std_options: std.Options = .{ .logFn = @import("io.zig").quiet, .enable_segfault_handler = false, .signal_stack_size = null };
 
 const Overlapped = extern struct { internal: usize = 0, high: usize = 0, offset: u64 = 0, event: ?HANDLE = null };
 const Key = extern struct { down: BOOL, repeat: u16, code: u16, scan: u16, char: u16, state: DWORD };
@@ -267,6 +268,10 @@ fn send(handle: ?HANDLE, data: []const u8) bool {
 }
 pub fn output(data: []const u8) bool {
     return send(out, data);
+}
+pub fn show(data: []const u8) void {
+    var n: DWORD = 0;
+    _ = k.WriteFile(out, data.ptr, @intCast(data.len), &n, null);
 }
 pub fn report(text: [:0]const u8, where: enum { always, terminal, log }) void {
     if (where != .always and isConsole(err) != (where == .terminal)) return;
@@ -519,7 +524,6 @@ pub fn wait(byte: ?*u8, timeout: i32) ?usize {
         const buf = peer.sourceBuf();
         if (raw_mode and buf.len != 0) {
             const n = keys(buf) orelse return cancel();
-            if (n == 1 and buf[0] == 29) return cancel();
             peer.sourced(n);
             if (peer.closing) return cancel();
             if (n != 0 and byte == null) return 0;
@@ -527,6 +531,7 @@ pub fn wait(byte: ?*u8, timeout: i32) ?usize {
         const left = until - millis();
         if (left <= 0) return null;
         var timeout_ms: i32 = @intCast(@min(left, 100));
+        view.tick(&timeout_ms);
         // Datagrams may find the way back before ssh does.
         if (raw_mode and udp.live()) {
             _ = udp.turn(peer, &timeout_ms);
@@ -613,7 +618,6 @@ pub fn geometry() ?wire.Window {
 }
 
 pub fn pump(active: bool, limit: i32) Event {
-    if (active) if (geometry()) |size| if (!std.meta.eql(size, peer.size)) peer.setSize(size);
     var timeout = limit;
     const source = peer.sourceBuf();
     var worked = false;

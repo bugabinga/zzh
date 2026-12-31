@@ -3,11 +3,18 @@
 const std = @import("std");
 const routing = @import("route.zig");
 const bundle = @import("bundle.zig");
+const view = @import("view.zig");
 const wire = @import("wire.zig");
-const os = if (@import("builtin").os.tag == .windows) @import("win32.zig") else @import("unix.zig");
+pub const os = if (@import("builtin").os.tag == .windows) @import("win32.zig") else @import("unix.zig");
 const Event = @import("io.zig").Event;
 pub const main = os.main;
 pub const std_options = os.std_options;
+// Ghostty would bring messages for faults that nobody could read.
+pub const std_options_debug_io = std.Io.failing;
+pub const panic = std.debug.no_panic;
+comptime {
+    _ = @import("memset.zig");
+}
 
 const sync_ms = 12000;
 const silence_ms = 3000;
@@ -19,7 +26,7 @@ pub var peer: wire.Wire(.client) = .{ .buffers = &buffers };
 var command: [65536]u8 = undefined;
 pub var route: routing.Route = undefined;
 var datagrams = false; // may this session try the fast path?
-var lost_at: ?i64 = null; // when it fell silent
+pub var lost_at: ?i64 = null; // when it fell silent
 
 // The fast path works again although we were about to use ssh.
 pub fn back() bool {
@@ -51,8 +58,9 @@ fn aside(args: []routing.Arg) u8 {
     return os.stock(args);
 }
 
-fn measure() void {
-    peer.setSize(os.geometry() orelse peer.size);
+pub fn measure() void {
+    const size = os.geometry() orelse return;
+    if (!std.meta.eql(size, peer.size)) peer.setSize(size);
 }
 
 fn field(dest: []u8, key: [:0]const u8, fallback: []const u8) void {
@@ -174,30 +182,27 @@ const Retry = struct {
     }
 };
 
-fn connected(prompted: bool) Event {
+fn connected() Event {
     if (!back()) {
         os.udp.close(); // the next one has to prove itself again
         peer.reconnect();
     }
     lost_at = null;
+    view.since = null;
     measure();
-    // Questions from ssh have overwritten the screen. A smaller size, held for
-    // a moment, makes the program redraw.
-    var redraw: ?i64 = if (prompted) os.millis() + 300 else null;
-    if (prompted) {
-        var size = peer.size;
-        size.cols -|= 1;
-        peer.setSize(size);
-    }
     var quiet = os.millis();
+    var alive = quiet; // when anything last came
     const deadline = quiet + sync_ms;
     while (!os.stopped()) {
         const before = os.millis();
-        const event = os.pump(true, 500);
+        var wait: i32 = 500;
+        view.tick(&wait);
+        const event = os.pump(true, wait);
         const now = os.millis();
         if (now - before > 2000) {
             // The computer slept. Its silence says nothing about the line: ask first.
             quiet = now;
+            alive = now;
             if (os.udp.state) |*u| u.seen_at = now;
         }
         if (peer.noted != null and datagrams) {
@@ -208,14 +213,12 @@ fn connected(prompted: bool) Event {
         // Idle datagrams are answered every 5 s.
         if (os.udp.live() and peer.sinkBuf().len == 0 and !os.udp.recent(now - 12000)) return .lost;
         if (!peer.synced and now >= deadline) return .lost;
-        if (redraw) |at| if (now >= at) {
-            measure();
-            redraw = null;
-        };
         // Typing into silence: act before ssh's keepalives notice, up to 12 s.
         // Output the local terminal has not taken blocks receipts behind it.
-        if (peer.heard or peer.base == peer.transmitted_end or peer.sinkBuf().len != 0) quiet = now;
+        if (peer.heard or peer.sinkBuf().len != 0) alive = now;
+        if (alive == now or (peer.synced and peer.base == peer.transmitted_end)) quiet = now;
         peer.heard = false;
+        view.since = if (os.udp.live()) (if (os.udp.state.?.asked_at) |at| @max(at, alive) else null) else if (suspected == peer.base) null else quiet;
         if (peer.synced and now - quiet >= silence_ms and suspected != peer.base) {
             suspected = peer.base;
             return .lost;
@@ -255,8 +258,9 @@ fn session(id: *const [16]u8) ?u8 {
             if (reply != .ready or !os.nonblock()) {
                 os.hangup();
                 attached = false;
+                if (os.stopped()) break;
                 if (back()) continue;
-                if (reply == .refused and !resuming and !os.stopped()) {
+                if (reply == .refused and !resuming) {
                     os.report("plain ssh, because the server cannot run the helper. No reconnect.", .terminal);
                     return null;
                 }
@@ -269,6 +273,8 @@ fn session(id: *const [16]u8) ?u8 {
                 }
                 // One visible attempt, like typing ssh again. It may ask for a
                 // password or explain itself. Never a loop: servers ban for that.
+                view.since = null;
+                view.hide();
                 os.cooked();
                 os.report("\r\nzzh: the server refused to reconnect. Trying again with ssh asking:", .always);
                 asking = true;
@@ -277,9 +283,10 @@ fn session(id: *const [16]u8) ?u8 {
         }
         if (!silent and !os.raw()) break;
         resuming = true;
-        const prompted = asking;
+        view.start();
+        if (asking) view.redraw();
         asking = false;
-        switch (connected(prompted)) {
+        switch (connected()) {
             .end => {
                 status = peer.completion();
                 break;
@@ -290,6 +297,7 @@ fn session(id: *const [16]u8) ?u8 {
             },
             .lost => {
                 lost_at = os.millis();
+                view.since = view.since orelse lost_at;
                 if (peer.synced) {
                     give_up = null;
                     retry.delay = 250;
@@ -310,10 +318,12 @@ fn session(id: *const [16]u8) ?u8 {
     closing = closing or os.stopped();
     if (closing and (attached or os.udp.live()) and peer.synced) {
         peer.closing = true;
+        peer.tap = null; // what comes now is not shown
         const until = os.millis() + 1000;
         while (peer.completion() == null and os.millis() < until)
             if (os.pump(false, 20) != .ok) break;
     }
+    if (status == null) view.leave();
     os.finish(attached and !os.udp.live() and peer.completion() != null);
     if (status == null and !closing) os.report(if (asking)
         "your shell keeps running on the server for up to 24 hours. Log in again to return to it."
