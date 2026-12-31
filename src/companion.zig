@@ -50,6 +50,8 @@ fn serve() !void {
         if (!started and kind != 'w') return error.Failed;
         // Only these two may be longer than the buffer.
         if (kind == 'o' or kind == 's') {
+            // Painting the shown screen anew is faster than reading this much twice.
+            if (kind == 's' and left > 1 << 16) pair.stale = true;
             while (left != 0) {
                 const piece = buffer[0..@min(left, buffer.len)];
                 try io.readAll(0, piece);

@@ -5,6 +5,7 @@ const linux = @import("builtin").os.tag == .linux;
 const io = @import("io.zig");
 const wire = @import("wire.zig");
 const Udp = @import("udp.zig").Udp;
+const Skip = @import("skip.zig").Skip;
 const posix = std.posix;
 const sys = io.sys;
 const mem = std.mem;
@@ -19,6 +20,108 @@ var chatty = true; // the client speaks every few seconds, since 0.0.6
 var command: [65537]u8 = undefined;
 var address: posix.sockaddr.un = .{ .path = @splat(0) };
 var left_at: ?i64 = null; // when the last client went away
+var window: wire.Window = undefined; // of the PTY
+
+// The companion: src/companion.zig in a process of its own. Without it, or if it
+// fails, the session goes on with exact bytes.
+const Mate = struct {
+    skip: Skip = .{ .buffer = &answer },
+    pid: ?i32 = null,
+    in: i32 = -1,
+    out: i32 = -1,
+    // The first client may have to bring it. Datagrams wait for that, because
+    // they end what the client says by ssh.
+    stage: enum { new, loading, unpacking, settled } = .new,
+    have: usize = 0,
+    due: i64 = 0,
+
+    var answer: [1 << 20]u8 = undefined;
+    var image: [1 << 18]u8 = undefined;
+    const name = "c-" ++ std.fmt.bytesToHex(@embedFile("companion.name")[0..8], .lower);
+
+    fn start(self: *Mate, now: i64) !void {
+        var to: [2]i32 = undefined;
+        var from: [2]i32 = undefined;
+        if (!self.skip.start(&peer, now)) return;
+        errdefer self.skip.stop(&peer);
+        _ = try io.check(sys.pipe(&to));
+        _ = try io.check(sys.pipe(&from));
+        self.in = to[1];
+        self.out = from[0];
+        const pid = try io.fork();
+        if (pid == 0) {
+            _ = sys.dup2(to[0], 0);
+            _ = sys.dup2(from[1], 1);
+            // An ssh connection ends only when nobody holds its descriptors.
+            for (2..64) |fd| _ = sys.close(@intCast(fd));
+            _ = sys.execve(name, &[_:null]?[*:0]const u8{name}, &[_:null]?[*:0]const u8{});
+            io.exit(127);
+        }
+        self.pid = pid;
+        io.close(&to[0]);
+        io.close(&from[1]);
+        try io.nonblock(self.in);
+        try io.nonblock(self.out);
+    }
+    fn ask(self: *Mate, now: i64) void {
+        peer.lack = .{ .name = mem.readInt(u64, @embedFile("companion.name")[0..8], .big), .from = @intCast(self.have) };
+        // A line that needs longer for a piece has better things to do. Before the
+        // first one the client has to unpack them all.
+        self.due = now + @as(i64, if (self.have == 0) 10_000 else 1000);
+    }
+    fn unpack(self: *Mate) !void {
+        const pid = try io.fork();
+        if (pid == 0) {
+            var buf: [32]u8 = undefined;
+            const temporary = std.fmt.bufPrintSentinel(&buf, "incoming-{d}", .{sys.getpid()}, 0) catch io.exit(1);
+            const fd = io.check(sys.open(temporary, posix.O{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, @as(c_uint, 0o600))) catch io.exit(1);
+            io.writeAll(@intCast(fd), image[0..self.have]) catch {};
+            const script = "gzip -dc <$0 >$0.x && chmod 700 $0.x && mv -f $0.x " ++ name ++ "; s=$?; rm -f $0 $0.x; exit $s";
+            _ = sys.execve("/bin/sh", &[_:null]?[*:0]const u8{ "sh", "-c", script, temporary }, &environment.list);
+            io.exit(127);
+        }
+        self.pid = pid;
+        self.stage = .unpacking;
+    }
+    fn turn(self: *Mate, now: i64) void {
+        const status = if (self.pid) |pid| io.reap(pid, false) catch null else null;
+        if (status != null) self.pid = null;
+        const running = self.in >= 0;
+        if (running and !self.skip.on) {
+            for ([_]*i32{ &self.in, &self.out }) |fd| io.close(fd);
+            if (self.pid) |pid| _ = sys.kill(pid, .KILL);
+            // One that never worked must not stay in the cache.
+            if (self.stage == .new or self.stage == .unpacking) _ = sys.unlink(name);
+        }
+        const settled = switch (self.stage) {
+            .new => if (running) self.skip.ready or !self.skip.on else blk: {
+                if (io.ok(sys.access(name, posix.X_OK))) self.start(now) catch {} else {
+                    self.stage = .loading;
+                    self.ask(now);
+                }
+                break :blk false;
+            },
+            .loading => if (peer.piece) |piece| blk: {
+                peer.piece = null;
+                const room = image[self.have..];
+                if (piece.len > room.len) break :blk true;
+                @memcpy(room[0..piece.len], piece);
+                self.have += piece.len;
+                if (piece.len == wire.piece_size) self.ask(now) else if (self.have != 0) self.unpack() catch break :blk true;
+                break :blk self.have == 0;
+            } else now >= self.due,
+            .unpacking => if (running) self.skip.ready or !self.skip.on else if (status) |code| blk: {
+                if (code == 0) self.start(now) catch {};
+                break :blk !self.skip.on;
+            } else false,
+            .settled => false,
+        };
+        if (!settled) return;
+        self.stage = .settled;
+        udp.offer(&peer, environment.get("SSH_CONNECTION") orelse "") catch {};
+    }
+};
+var mate: Mate = .{};
 
 // Pass the new SSH pipes to the existing owner. The attendant waits on the
 // control socket so sshd keeps this channel alive. No relay in the data path.
@@ -52,6 +155,7 @@ fn drop() void {
     left_at = left_at orelse io.millis();
     if (udp.state) |*s| s.live = false; // until the client speaks again
     peer.reconnect();
+    mate.stage = .settled;
 }
 
 fn attach(listener: i32, master: i32) !void {
@@ -59,12 +163,14 @@ fn attach(listener: i32, master: i32) !void {
     errdefer io.close(&client);
     var ready = [_]posix.pollfd{.{ .fd = client, .events = posix.POLL.IN, .revents = 0 }};
     if (try io.poll(&ready, 2000) == 0) return error.Failed;
-    const waiting = if (master >= 0) left_at else null;
     var fds: [2]i32 = undefined;
     var payload: [192]u8 = undefined;
     const length = pipes(client, false, &fds, &payload) catch |err| {
-        // Someone only asks whether this session waits, and since when.
-        const minutes: u32 = @intCast(@divTrunc(io.millis() - (waiting orelse return err), 60_000));
+        // Someone only asks whether this session waits, and since when. If ssh is
+        // gone, the client may be, too.
+        if (udp.live() and !peer.beside and !udp.answers(&peer)) drop();
+        if (master < 0) return err;
+        const minutes: u32 = @intCast(@divTrunc(io.millis() - (left_at orelse return err), 60_000));
         io.writeAll(client, mem.asBytes(&minutes)) catch {};
         return err;
     };
@@ -74,27 +180,23 @@ fn attach(listener: i32, master: i32) !void {
     if (!known) {
         // Another client may only take what nobody uses. The new name keeps
         // the old client out, should it wake up later.
-        if (waiting == null) return error.Failed;
+        if (left_at == null or master < 0) return error.Failed;
         var renamed = address;
         renamed.path[0..name.len].* = name;
         _ = try io.check(sys.rename(@ptrCast(&address.path), @ptrCast(&renamed.path)));
         address = renamed;
-        // It has an empty screen: have the program redraw. The client sends the
-        // real size once it is live; both changes at once would go unnoticed.
-        var size: wire.Window = undefined;
-        if (io.ioctl(master, posix.T.IOCGWINSZ, @intFromPtr(&size))) {
-            size.cols -|= 1;
-            io.ioctl(master, io.set_window, @intFromPtr(&size)) catch {};
-            _ = io.poll(&.{}, 250) catch 0; // NetBSD vi looks after 0.1 s
-        } else |_| {}
     }
     try io.writeAll(fds[1], "ZZH1:live\n");
     try io.writeAll(client, "!");
     for (fds) |fd| try io.nonblock(fd);
     drop();
     if (!known) {
-        peer = .{ .buffers = &buffers }; // it never saw the old stream
         udp.close(); // the old client keeps a key
+        if (!mate.skip.adopt(&peer)) {
+            mate.skip.stop(&peer);
+            peer = .{ .buffers = &buffers }; // it never saw the old stream
+            redraw(master);
+        }
     }
     const ends = payload[name.len..length];
     chatty = ends.len != 0;
@@ -102,6 +204,15 @@ fn attach(listener: i32, master: i32) !void {
     link = .{ .rx = fds[0], .tx = fds[1] };
     attachment = client;
     left_at = null;
+}
+
+// A client with an empty screen, and no companion to fill it: have the program
+// redraw. The real size comes later; both changes at once would go unnoticed.
+fn redraw(master: i32) void {
+    window.cols -|= 1;
+    io.ioctl(master, io.set_window, @intFromPtr(&window)) catch {};
+    _ = io.poll(&.{}, 250) catch 0; // NetBSD vi looks after 0.1 s
+    window.cols = 0;
 }
 
 fn onChild(_: posix.SIG) callconv(.c) void {}
@@ -119,7 +230,6 @@ fn run(listener: i32, pty: i32, pid: i32) !void {
     var status: u8 = 0;
     var tail: usize = 0;
     var heard_at = io.millis();
-    var window = mem.zeroes(wire.Window);
     while (left_at == null or io.millis() - left_at.? < wire.patience_ms) {
         if (child) |c| if (io.reap(c, false) catch null) |code| {
             status = code;
@@ -138,21 +248,27 @@ fn run(listener: i32, pty: i32, pid: i32) !void {
                 io.close(&master);
             }
         }
-        if (child == null and master < 0) peer.status = status;
+        if (child == null and master < 0 and peer.next == peer.read) peer.status = status;
         const end = if (child != null) master else -1;
-        const event = io.pump(&peer, &udp, link, end, end, listener, 500);
+        const event = io.pump(&peer, &udp, link, end, end, listener, 500, &mate);
         const now = io.millis();
+        mate.turn(now);
         udp.noted(&peer, undefined, "", now) catch {};
         if (udp.live()) {
             // The attendant keeps ssh open, but it carries nothing more.
             if (!peer.beside) for ([_]*i32{ &link.rx, &link.tx }) |fd| io.close(fd);
             left_at = null;
-            const size = udp.state.?.their_size;
-            if (size.rows != 0 and !std.meta.eql(size, window)) {
-                window = size;
-                if (end >= 0) io.ioctl(end, io.set_window, @intFromPtr(&window)) catch {};
-            }
-        } else window = mem.zeroes(wire.Window);
+            if (udp.state.?.their_size.rows != 0) peer.size = udp.state.?.their_size;
+        }
+        if (mate.skip.restoring and !mate.skip.on) {
+            mate.skip.restoring = false;
+            redraw(end);
+        }
+        if (peer.size.rows != 0 and !std.meta.eql(peer.size, window)) {
+            if (peer.size.rows != window.rows or peer.size.cols != window.cols) mate.skip.resize(&peer, peer.size);
+            window = peer.size;
+            if (end >= 0) io.ioctl(end, io.set_window, @intFromPtr(&window)) catch {};
+        }
         if (peer.heard or left_at != null) heard_at = now;
         peer.heard = false;
         if (chatty and now - heard_at > 4 * wire.heartbeat_ms) {
@@ -249,12 +365,12 @@ fn umask(mask: u9) void {
     _ = if (linux) sys.syscall1(.umask, mask) else sys.umask(mask);
 }
 
-fn own(listener: i32, start: *const wire.Startup, window: *const wire.Window, cmd: [:0]const u8) !void {
+fn own(listener: i32, start: *const wire.Startup, cmd: [:0]const u8) !void {
     // Stay a non-leader while opening the slave. Only the child should own it.
-    udp.offer(&peer, environment.get("SSH_CONNECTION") orelse "") catch {};
     var name: [64:0]u8 = undefined;
     var master, var slave = try openPty(&name);
-    try io.ioctl(slave, io.set_window, @intFromPtr(window));
+    try io.ioctl(slave, io.set_window, @intFromPtr(&window));
+    mate.skip.resize(&peer, window);
     const child = try io.fork();
     if (child == 0) {
         _ = sys.close(listener);
@@ -321,7 +437,7 @@ fn serve(init: std.process.Init.Minimal) !void {
     // Command contents never pass through the bootstrap shell.
     var start: wire.Startup = undefined;
     try io.readAll(0, mem.asBytes(&start));
-    const window, const len = start.decode() orelse return error.Failed;
+    window, const len = start.decode() orelse return error.Failed;
     try io.readAll(0, command[0..len]);
     command[len] = 0;
     const env = init.environ.block.slice;
@@ -334,7 +450,7 @@ fn serve(init: std.process.Init.Minimal) !void {
     const worker = try io.fork();
     if (worker == 0) {
         defer _ = sys.unlink(@ptrCast(&address.path));
-        return own(socket, &start, &window, command[0..len :0]) catch io.writeAll(2, "zzh: cannot create PTY\n");
+        return own(socket, &start, command[0..len :0]) catch io.writeAll(2, "zzh: cannot create PTY\n");
     }
     // sshd holds the channel open until this attendant exits.
     for ([_]i32{ socket, 0, 1, 2 }) |fd| _ = sys.close(fd);

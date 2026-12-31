@@ -171,11 +171,12 @@ pub fn gone(w: anytype, event: Event) Event {
 
 // A reader can stall independently of the opposite direction. A full journal
 // disables only source reads: peer receipts and keypresses still flow.
-pub fn pump(w: anytype, udp: anytype, ssh: Link, src: i32, dst: i32, listener: i32, limit: i32) Event {
+// The owner has a `mate`, the companion, which may move output while we wait.
+pub fn pump(w: anytype, udp: anytype, ssh: Link, src: i32, dst: i32, listener: i32, limit: i32, mate: anytype) Event {
+    const paired = @TypeOf(mate) != @TypeOf(null);
     const IN = posix.POLL.IN;
     const OUT = posix.POLL.OUT;
     var timeout = limit;
-    const source = w.sourceBuf();
     // After PTY exit there is no sink. Retire queued type-ahead so that it
     // cannot obscure the final receipt or EOF behind a full record.
     if (dst < 0) w.consumed(w.sinkBuf().len);
@@ -184,6 +185,14 @@ pub fn pump(w: anytype, udp: anytype, ssh: Link, src: i32, dst: i32, listener: i
         .end => return .end,
         .resize, .invalid => return .invalid,
     }
+    var output: []const u8 = "";
+    if (paired) {
+        const before = w.next;
+        mate.skip.turn(w, millis(), &timeout);
+        if (w.next != before and udp.live()) timeout = 0; // a datagram can take it
+        output = mate.skip.output(w);
+    }
+    const source = w.sourceBuf();
     const link: Link = if (udp.live() and !w.beside) .{ .rx = -1, .tx = -1 } else ssh;
     const sink = w.sinkBuf();
     const rx = w.receiveBuf();
@@ -195,8 +204,21 @@ pub fn pump(w: anytype, udp: anytype, ssh: Link, src: i32, dst: i32, listener: i
         .{ .fd = if (tx.len != 0) link.tx else -1, .events = OUT, .revents = 0 },
         .{ .fd = listener, .events = IN, .revents = 0 },
         .{ .fd = if (sink.len == 0) udp.fd else -1, .events = IN, .revents = 0 },
+        .{ .fd = if (paired and output.len != 0) mate.in else -1, .events = OUT, .revents = 0 },
+        .{ .fd = if (paired) mate.out else -1, .events = IN, .revents = 0 },
     };
     _ = poll(&fds, timeout) catch |err| return if (err == error.Interrupted) .ok else .failure;
+    if (paired) {
+        const now = millis();
+        if (fds[6].revents != 0) {
+            if (check(sys.write(mate.in, output.ptr, output.len))) |n| mate.skip.took(n, now) else |err| if (!retry(err)) mate.skip.stop(w);
+        }
+        if (fds[7].revents != 0 and mate.skip.on) {
+            const buf = mate.skip.answerBuf();
+            const got: ?usize = check(sys.read(mate.out, buf.ptr, buf.len)) catch |err| if (retry(err)) null else 0;
+            if (got) |n| if (n == 0) mate.skip.stop(w) else mate.skip.answered(w, n, now);
+        }
+    }
     if (fds[4].revents != 0) return .accept;
     if (rx.len == 0 and fds[2].revents != 0) return gone(w, .lost);
     if (fds[1].revents != 0) {
@@ -221,7 +243,7 @@ pub fn pump(w: anytype, udp: anytype, ssh: Link, src: i32, dst: i32, listener: i
             var size: wire.Window = undefined;
             switch (w.received(n, &size)) {
                 .ok => {},
-                .resize => if (dst >= 0) ioctl(dst, set_window, @intFromPtr(&size)) catch {},
+                .resize => w.size = size,
                 .end => return .end,
                 .invalid => return gone(w, .invalid),
             }
@@ -230,9 +252,11 @@ pub fn pump(w: anytype, udp: anytype, ssh: Link, src: i32, dst: i32, listener: i
     if (fds[0].revents != 0) {
         // A PTY master yields at most 4 KiB per read. Gather a whole record:
         // fewer wakeups, better compression. A terminal's stdin may block.
-        var room: usize = if (listener >= 0) source.len else 0;
-        var buf = source;
-        while (true) {
+        var buf = w.sourceBuf(); // the companion may have moved it
+        var room: usize = if (listener >= 0) buf.len else 0;
+        // A client that has just come back may leave no room. An empty read would
+        // look like the end of the program.
+        while (buf.len != 0) {
             const n = check(sys.read(src, buf.ptr, buf.len)) catch |err|
                 return if (retry(err)) .ok else if (err == error.HungUp) .eof else .failure;
             if (n == 0) return .eof;
@@ -240,9 +264,6 @@ pub fn pump(w: anytype, udp: anytype, ssh: Link, src: i32, dst: i32, listener: i
             room -|= n;
             buf = w.sourceBuf();
             buf = buf[0..@min(buf.len, room)];
-            // A client that has just come back may leave no room. An empty read
-            // would look like the end of the program.
-            if (buf.len == 0) break;
         }
     }
     return .ok;

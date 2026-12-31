@@ -7,22 +7,23 @@ The shell waits on the server for up to 24 hours, even if your laptop dies.
 
 [Download for Linux, macOS, BSD or Windows](https://github.com/bugabinga/zzh/releases/latest) · [Try it](https://bugabinga.github.io/zzh/) · [Build from source](DESIGN.md#build-and-test)
 
-zzh uses your OpenSSH client and uploads a small helper on first login.
+zzh uses your OpenSSH client and uploads a small helper on first login, and a second one while you already work.
 Choose the download for your computer, not the server.
-The client carries [26 helpers](DESIGN.md#platform-evidence) and sends only the one your host needs.
+The client carries both for [26 systems](DESIGN.md#platform-evidence) and sends only what your host needs.
 No root, no server setup, no port to open.
 Keep the terminal open and use a known host that accepts key login without a prompt.
 
 ssh logs you in. After that zzh also tries encrypted UDP datagrams, which survive lost packets, a new network and sleep without logging in again.
 Where they do not get through, everything stays inside ssh.
 Large output keeps using ssh as long as ssh keeps up.
+On a slow line zzh skips pictures that are already outdated, so that you see [the newest screen](DESIGN.md#skipping-outdated-output); lines that scroll by all arrive.
 `ZZH_UDP=no` turns them off.
 
 If your fingers type `ssh` anyway, use `alias ssh = zzh` in Nushell or `alias ssh=zzh` in Bash.
 That comes close to ssh but is not a replacement; see the [known limitations](#known-limitations).
 `^ssh` or `command ssh` always reaches the original.
 After 24 hours offline the helper closes the remote terminal.
-If your computer died meanwhile, log in again and zzh offers to return you to that shell.
+If your computer died meanwhile, log in again and zzh offers to return you to that shell, with its screen.
 
 ## Known limitations
 
@@ -65,6 +66,6 @@ With connection sharing (`ControlPath`) zzh opens a connection of its own and le
 | No other traffic | A UDP port on the server while you are connected. It answers only datagrams sealed with a key that ssh carried. |
 | "Last login" and other login messages | Missing. |
 | Escapes such as `~?`, `~C` and `~^Z` | Only `~.` to quit and `~~` for a tilde. |
-| Leaves nothing behind | Keeps a small helper in `~/.cache/zzh` on the server, one per zzh version. |
+| Leaves nothing behind | Keeps two small programs (360 kB) in `~/.cache/zzh` on the server, per zzh version. |
 
 [How it works, and what a server needs](DESIGN.md) · [MIT](LICENSE)

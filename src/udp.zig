@@ -176,6 +176,26 @@ pub fn Udp(comptime role: wire.Role) type {
             if (now - s.spoke_at >= 100 + 20 * @as(i64, @intCast(s.sent))) self.send(s.hello(w, now));
         }
 
+        // Owner: does the client answer within about a round trip?
+        pub fn answers(self: *Self, w: *Peer) bool {
+            const s = &self.state.?;
+            const seen = s.seen;
+            const pause = @min(@divTrunc(s.timeout, 2), 200);
+            for (0..2) |_| {
+                self.send(s.inquire(w, net.millis()));
+                const until = net.millis() + pause;
+                while (net.millis() < until) {
+                    var ready = [_]posix.pollfd{.{ .fd = self.fd, .events = posix.POLL.IN, .revents = 0 }};
+                    _ = @import("io.zig").poll(&ready, @intCast(@max(0, until - net.millis()))) catch 0;
+                    var wait: i32 = 0;
+                    _ = self.turn(w, &wait);
+                    // Input that the program does not take blocks the answer, too.
+                    if (s.seen > seen or w.sinkBuf().len != 0) return true;
+                }
+            }
+            return false;
+        }
+
         pub fn turn(self: *Self, w: *Peer, timeout: *i32) wire.Result {
             const s = &(self.state orelse return .ok);
             var buf: [2048]u8 = undefined;

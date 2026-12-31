@@ -1,6 +1,7 @@
 //! Drive independent endpoints without clocks, SSH, or a reference encoder.
 const std = @import("std");
 const wire = @import("wire.zig");
+const skipping = @import("skip.zig");
 const Client = wire.Wire(.client);
 const Owner = wire.Wire(.owner);
 const expect = std.testing.expect;
@@ -153,7 +154,7 @@ fn reject(peer: anytype) !void {
         peer.reconnect();
         if (kind != 1) try expect(try feed(peer, &empty) == .invalid);
         try sync(peer, 0, 0);
-        const ok = kind == 3 or (kind == 7 and owner);
+        const ok = kind == 3 or ((kind == 7 or kind == 12) and owner);
         try expect((try feed(peer, &empty) != .invalid) == ok);
     }
     // Correct payloads in the wrong direction must fail independently of length.
@@ -365,6 +366,132 @@ fn replay(client: *Client, owner: *Owner, seed: u64) !void {
     std.debug.print("seed {d}: {d} cuts, {d} bytes, both journals wrapped\n", .{ seed, attachments - 1, input.len + output.len });
 }
 
+// Output that a program writes, through a companion that patches, refuses and
+// dies, over a slow line that is cut at any byte, to users who come and go.
+fn skips(c: *Client.Buffers, o: *Owner.Buffers, seed: u64) !u64 {
+    const Line = struct {
+        data: [3000]u8 = undefined,
+        len: usize = 0,
+
+        fn move(self: *@This(), from: anytype, to: anytype, budget: usize) !wire.Result {
+            const tx = from.transmitBuf(true);
+            const n = @min(tx.len, self.data.len - self.len);
+            @memcpy(self.data[self.len..][0..n], tx[0..n]);
+            self.len += n;
+            if (n != 0) from.transmitted(n);
+            const rx = to.receiveBuf();
+            const got = @min(rx.len, self.len, budget);
+            if (got == 0) return .ok;
+            @memcpy(rx[0..got], self.data[0..got]);
+            mem.copyForwards(u8, &self.data, self.data[got..self.len]);
+            self.len -= got;
+            var window: wire.Window = undefined;
+            const result = to.received(got, &window);
+            if (result == .resize) to.size = window;
+            return result;
+        }
+    };
+    var prng = std.Random.DefaultPrng.init(seed);
+    const random = prng.random();
+    const size: wire.Window = .{ .rows = 24, .cols = 80, .x = 0, .y = 0 };
+    var client: Client = .{ .buffers = c, .size = size };
+    var owner: Owner = .{ .buffers = o };
+    const answer = try std.heap.page_allocator.create([1 << 20]u8);
+    defer std.heap.page_allocator.destroy(answer);
+    var skip: skipping.Skip = .{ .buffer = answer };
+    skip.resize(&owner, size);
+    var toy: skipping.Toy = .{ .random = random };
+    var user: skipping.Reader = .{};
+    var lines: [2]Line = @splat(.{});
+    const total = 6 << 20;
+    const speed = choose(random, &.{ 100, 300, 3000 });
+    // It dies on the way or together with the program.
+    const death = @min(total, random.uintAtMost(u64, total * 5 / 4));
+    toy.pace = choose(random, &.{ 5000, 200, 20 });
+    const calm = random.boolean();
+    const steady = random.boolean();
+    if (random.boolean()) toy.slow = 90;
+    defer toy.sizes.deinit(std.heap.page_allocator);
+    try toy.sizes.append(std.heap.page_allocator, 0);
+    var well = true;
+    var made: u64 = 0;
+    var applied = size;
+    var offline: i64 = 0;
+    var now: i64 = 1;
+    client.reconnect();
+    owner.reconnect();
+    while (user.at != total or owner.base != owner.read) : (now += 1) {
+        errdefer std.debug.print("skips: seed {d}, ms {d}, made {d}, seen {d}, on {}\n", .{ seed, now, made, user.at, skip.on });
+        try expect(now < 600_000);
+        if (now == 40 and !skip.over) try expect(skip.start(&owner, now));
+        if (well and made >= death) {
+            well = false;
+            if (random.boolean()) {
+                toy.dead = true;
+            } else {
+                toy.silent = true;
+            }
+        }
+        // It ends with a line that is good enough, whatever became of the companion.
+        const fast = made == total;
+        for (0..4) |_| {
+            const n = @min(owner.sourceBuf().len, total - made, random.uintAtMost(usize, 3000));
+            for (owner.sourceBuf()[0..n], made..) |*byte, i| byte.* = skipping.Toy.byte(i);
+            made += n;
+            if (n != 0) owner.sourced(n);
+        }
+        if (owner.size.rows != 0 and !std.meta.eql(owner.size, applied)) {
+            applied = owner.size;
+            skip.resize(&owner, applied);
+            if (toy.sizes.getLast() != made) try toy.sizes.append(std.heap.page_allocator, made);
+        }
+        var wait: i32 = 500;
+        skip.turn(&owner, now, &wait);
+        toy.turn(&skip, &owner, now) catch |err| {
+            std.debug.print("companion: {t}\n", .{err});
+            return error.TestUnexpectedResult;
+        };
+        // It died before it could paint.
+        if (!skip.on and skip.restoring) {
+            skip.restoring = false;
+            user = .{ .at = made, .skipped = user.skipped };
+        }
+        if (!steady and random.uintLessThan(u32, 100) == 0) client.setSize(.{ .rows = 24, .cols = random.int(u16), .x = 0, .y = 0 });
+        if (!calm and random.uintLessThan(u32, 400) == 0) {
+            lines = @splat(.{});
+            client.reconnect();
+            owner.reconnect();
+            offline = now + if (random.boolean()) 0 else random.intRangeAtMost(i64, 0, 1000);
+            if (random.boolean()) {
+                client = .{ .buffers = c };
+                client.setSize(applied);
+                if (skip.adopt(&owner)) {
+                    user.fresh = true;
+                    user.have = 0;
+                    user.fill = 0;
+                } else {
+                    skip.stop(&owner);
+                    owner = .{ .buffers = o };
+                    user = .{ .at = made, .skipped = user.skipped };
+                }
+            }
+        }
+        if (now < offline) continue;
+        for (0..if (fast) 40 else 1) |_| {
+            try expect(try lines[0].move(&owner, &client, speed) == .ok);
+            const sink = client.sinkBuf();
+            const n = @min(sink.len, choose(random, &.{ 1, 90, block }));
+            user.read(sink[0..n]) catch |err| {
+                std.debug.print("user: {t}\n", .{err});
+                return error.TestUnexpectedResult;
+            };
+            client.consumed(n);
+            try expect(try lines[1].move(&client, &owner, 100) != .invalid);
+        }
+    }
+    return user.skipped;
+}
+
 fn check(seed: u64, rounds: usize) !void {
     var c: Client.Buffers = undefined;
     const o = try std.heap.page_allocator.create(Owner.Buffers);
@@ -383,6 +510,9 @@ fn check(seed: u64, rounds: usize) !void {
     try exitCuts(&c, o);
     client = .{ .buffers = &c };
     try records(&client, seed, 1024 * rounds);
+    var skipped: u64 = 0;
+    for (0..100 * rounds) |i| skipped += try skips(&c, o, seed +% i);
+    try expect(skipped > 1 << 20);
     for (0..rounds) |i| {
         client = .{ .buffers = &c };
         owner = .{ .buffers = o };

@@ -1,6 +1,5 @@
 """Recover both ways: Linux → FreeBSD and FreeBSD → its own sshd."""
 
-import gzip
 import hashlib
 import os
 import re
@@ -141,10 +140,7 @@ def exercise(d, vm):
 
     recover([BIN, *flags])
     image = ssh("sha256 -q ~/.cache/zzh/h-*")
-    assert (
-        image
-        == hashlib.sha256(gzip.decompress(Path(sys.argv[2]).read_bytes())).hexdigest()
-    ), image
+    assert image == hashlib.sha256(Path(sys.argv[2]).read_bytes()).hexdigest(), image
     stamp = 'stat -f "%i %m %z" ~/.cache/zzh/h-*'
     cached = ssh(stamp)
     with Path(sys.argv[3]).open("rb") as client:

@@ -370,7 +370,7 @@ pub fn geometry() ?wire.Window {
 }
 pub fn pump(active: bool, timeout: i32) io.Event {
     if (active and @atomicLoad(bool, &resized, .monotonic)) if (geometry()) |size| peer.setSize(size);
-    return io.pump(peer, &udp, .{ .rx = channel, .tx = channel }, if (active) 0 else -1, if (active) 1 else -1, -1, timeout);
+    return io.pump(peer, &udp, .{ .rx = channel, .tx = channel }, if (active) 0 else -1, if (active) 1 else -1, -1, timeout, null);
 }
 
 pub fn finish(drain: bool) void {
