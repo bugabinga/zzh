@@ -627,6 +627,7 @@ def screens(d):
         spare = pictures.copy(d)
     pictures.back(d, login, spare)
     pictures.faults(d, lambda cmd: Session(d, cmd))
+    pictures.cut_upload(d, lambda cmd: Session(d, cmd))
 
 
 if __name__ == "__main__":

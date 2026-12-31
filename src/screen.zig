@@ -423,7 +423,10 @@ pub const Model = struct {
         self.reset();
         const s = self.terminal.screens.active;
         const y: usize = s.cursor.y;
-        for (if (y == 0) 1 else y -| count..@max(y, 2)) |row| self.paintRow(row, .of(s, row), null);
+        // Below the cursor if that is in the first row, above it otherwise.
+        const from = if (y == 0) 1 else y -| count;
+        const to = if (y == 0) @min(1 + count, self.terminal.rows) else y;
+        for (from..to) |row| self.paintRow(row, .of(s, row), null);
         self.proceed(&self.terminal, hold);
     }
     /// `out` paints everything, after somebody else has used the screen. On the
@@ -1263,4 +1266,30 @@ test "text that began anywhere on the screen" {
         user[0].write("garbage");
         user[0].write(model.out.items);
     };
+}
+
+test "a notice that wrapped below the first row goes away" {
+    const text = "zzh: no connection for 12 s · typing is kept · Ctrl-] quits";
+    var model: Model = undefined;
+    try model.start(testing.allocator, 60, 6);
+    defer model.stop();
+    var user: [2]User = undefined;
+    for (&user) |*u| try u.start(60, 6);
+    defer for (&user) |*u| u.stop();
+    model.feed("\x1b[H"); // a program that keeps the cursor in the first row
+    for (&user) |*u| u.write("\x1b[H");
+    model.notice(text);
+    user[0].write(model.out.items);
+    // The window becomes narrower while the notice stands.
+    try model.resize(40, 6);
+    for (&user) |*u| try u.terminal.resize(testing.allocator, .{ .cols = 40, .rows = 6 });
+    // What src/view.zig hide() does: rows = said.len / cols + 1.
+    model.repair(text.len / 40 + 1);
+    user[0].write(model.out.items);
+    user[1].write("\x1b[H"); // the screen without the notice, at 40 columns
+    const want = try user[1].text(.active);
+    defer testing.allocator.free(want);
+    const got = try user[0].text(.active);
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings(want, got);
 }

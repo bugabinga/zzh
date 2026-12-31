@@ -191,7 +191,7 @@ pub fn connect(route: *const routing.Route, script: routing.Arg, silent: bool) b
 // Pass on what ssh says, unless a program owns the screen. We asked for more
 // than usual: keep the address for ourselves and drop the rest of that.
 fn relay() void {
-    var buf: [4096]u8 = undefined;
+    var buf: [16384]u8 = undefined;
     while (true) {
         const got = io.check(sys.read(errors, &buf, buf.len)) catch |err|
             if (err == error.Interrupted) continue else return;

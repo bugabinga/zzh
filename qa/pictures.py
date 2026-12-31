@@ -353,6 +353,28 @@ def faults(d, session):
     until(lambda: name.exists() and name.read_bytes() == good)
 
 
+def cut_upload(d, session):
+    """Whoever comes back goes on with an upload that was cut."""
+    cuts = 0
+    for _ in range(40):
+        for old in (d / "home/.cache/zzh").glob("c-*"):
+            old.unlink()
+        with session("echo online; exec sh") as app:
+            app.read(b"online")
+            early = not companion(d)
+            app.cut()
+            app.send(b"echo ba''ck\r")
+            app.read(b"back", timeout=20)
+            until(lambda: companion(d), 15)
+            app.send(b"exit\r")
+            app.finish()
+        cuts += early
+        if cuts == 5:
+            break
+    assert cuts, "always too late"
+    print(f"upload cut {cuts} times: the next connection completes it", flush=True)
+
+
 def flood(d, app, data, fault):
     app.send(b"\n")
     for i in range(0, len(data), 65536):

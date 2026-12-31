@@ -180,7 +180,8 @@ pub fn Udp(comptime role: wire.Role) type {
         pub fn answers(self: *Self, w: *Peer) bool {
             const s = &self.state.?;
             const seen = s.seen;
-            const pause = @min(@divTrunc(s.timeout, 2), 200);
+            // One whose terminal is paused cannot read this, but asks four times a second.
+            const pause = @max(200, @min(s.timeout, 240));
             for (0..2) |_| {
                 self.send(s.inquire(w, net.millis()));
                 const until = net.millis() + pause;

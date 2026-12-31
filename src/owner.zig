@@ -158,7 +158,8 @@ fn drop() void {
         s.since = s.sent + 1;
     }
     peer.reconnect();
-    mate.stage = .settled;
+    // The client that comes back may go on with the upload.
+    if (mate.stage == .loading) mate.stage = .new;
 }
 
 fn attach(listener: i32, master: i32) !void {
@@ -194,6 +195,7 @@ fn attach(listener: i32, master: i32) !void {
     for (fds) |fd| try io.nonblock(fd);
     drop();
     if (!known) {
+        if (mate.stage == .new) mate.stage = .settled; // it may not know what we ask for
         udp.close(); // the old client keeps a key
         if (!mate.skip.adopt(&peer)) {
             mate.skip.stop(&peer);
