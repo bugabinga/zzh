@@ -1128,6 +1128,7 @@ fn late(since: i64) bool {
 }
 
 var cut_at: i64 = 0; // the upload, by an outage
+var loading_at: ?i64 = null;
 fn outage() void {
     sleep(15_000);
     net.reachable = true;
@@ -1135,7 +1136,8 @@ fn outage() void {
 // Whenever everyone waits and the clock is about to move.
 fn judge() void {
     // The connection breaks while the companion is on its way.
-    if (habits.aim == .upload and owner.mate.stage == .loading) if (find(.ssh)) |p| {
+    if (habits.aim == .upload and owner.mate.stage == .loading) loading_at = loading_at orelse now + dice(@as(u16, 4)) * net.delay;
+    if (habits.aim == .upload and owner.mate.stage == .loading and now >= loading_at.?) if (find(.ssh)) |p| {
         habits.aim = .none;
         faults += 1;
         broke = logins.items.len;
@@ -1146,7 +1148,8 @@ fn judge() void {
             cut_at = now;
             net.reachable = false;
             calm = @max(calm, now + 28_000);
-            _ = spawn(.misfortune, outage, @splat(-1));
+            // Holding the server's end open hides the loss from it.
+            _ = spawn(.misfortune, outage, @splat(-1)).own(@intCast(dup(p.stdio[1])));
         }
     };
     if (!returned and !std.mem.startsWith(u8, typed.items, heard.items)) fail("WRONG KEYS at the program", .{});

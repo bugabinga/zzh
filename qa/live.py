@@ -14,7 +14,7 @@ import tempfile
 import termios
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 
@@ -589,11 +589,11 @@ def return_to_abandoned(d):
         app.finish()
     if sys.platform == "linux":
         # Nobody answers here: a stopped helper may delay a login, not block it.
-        helpers = [
-            int(p.parent.name)
-            for p in Path("/proc").glob("[0-9]*/cmdline")
-            if os.fsencode(cache / "h-") in p.read_bytes()
-        ]
+        helpers = []
+        for p in Path("/proc").glob("[0-9]*/cmdline"):
+            with suppress(OSError):  # others end meanwhile
+                if os.fsencode(cache / "h-") in p.read_bytes():
+                    helpers.append(int(p.parent.name))
         for pid in helpers:
             os.kill(pid, signal.SIGSTOP)
         with login() as app:

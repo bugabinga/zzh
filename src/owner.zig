@@ -37,7 +37,6 @@ const Mate = struct {
     stage: enum { new, loading, unpacking, settled } = .new,
     have: usize = 0,
     due: i64 = 0,
-    spoke: bool = false, // the client, since we asked for the last piece
 
     var answer: [1 << 20]u8 = undefined;
     pub var image: [1 << 18]u8 = undefined;
@@ -67,12 +66,9 @@ const Mate = struct {
         try io.nonblock(self.in);
         try io.nonblock(self.out);
     }
-    fn ask(self: *Mate, now: i64) void {
+    fn ask(self: *Mate, due: i64) void {
         peer.lack = .{ .name = mem.readInt(u64, @embedFile("companion.name")[0..8], .big), .from = @intCast(self.have) };
-        // A line that needs longer for a piece has better things to do. Before the
-        // first one the client has to unpack them all.
-        self.due = now + @as(i64, if (self.have == 0) 10_000 else 1000);
-        self.spoke = false;
+        self.due = due;
     }
     fn unpack(self: *Mate) !void {
         const pid = try io.fork();
@@ -89,7 +85,6 @@ const Mate = struct {
         self.stage = .unpacking;
     }
     fn turn(self: *Mate, now: i64) void {
-        if (peer.heard) self.spoke = true;
         const status = if (self.pid) |pid| io.reap(pid, false) catch null else null;
         if (status != null) self.pid = null;
         const running = self.in >= 0;
@@ -103,7 +98,8 @@ const Mate = struct {
             .new => if (running) self.skip.ready or !self.skip.on else blk: {
                 if (io.ok(sys.access(name, posix.X_OK))) self.start(now) catch {} else {
                     self.stage = .loading;
-                    self.ask(now);
+                    // The client has just come and has to unpack them all.
+                    self.ask(now + 10_000);
                 }
                 break :blk false;
             },
@@ -113,9 +109,10 @@ const Mate = struct {
                 if (piece.len > room.len) break :blk true;
                 @memcpy(room[0..piece.len], piece);
                 self.have += piece.len;
-                if (piece.len == wire.piece_size) self.ask(now) else if (self.have != 0) self.unpack() catch break :blk true;
+                // A line that needs longer for a piece has better things to do.
+                if (piece.len == wire.piece_size) self.ask(now + 1000) else if (self.have != 0) self.unpack() catch break :blk true;
                 break :blk self.have == 0;
-            } else self.spoke and now >= self.due, // a silent line is down, not slow
+            } else peer.heard and now >= self.due, // a silent line is down, not slow
             .unpacking => if (running) self.skip.ready or !self.skip.on else if (status) |code| blk: {
                 if (code == 0) self.start(now) catch {};
                 break :blk !self.skip.on;
