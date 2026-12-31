@@ -16,6 +16,9 @@ pub var peer: wire.Wire(.owner) = .{ .buffers = &buffers };
 var link: io.Link = .{ .rx = 0, .tx = 1 };
 pub var udp: Udp(.owner) = .{};
 var attachment: i32 = -1;
+// SSH_CONNECTION of the current client, as whoever brought it read it.
+var connection: []const u8 = "";
+var brought: [192]u8 = undefined;
 var chatty = true; // the client speaks every few seconds, since 0.0.6
 var command: [65537]u8 = undefined;
 var address: posix.sockaddr.un = .{ .path = @splat(0) };
@@ -34,6 +37,7 @@ const Mate = struct {
     stage: enum { new, loading, unpacking, settled } = .new,
     have: usize = 0,
     due: i64 = 0,
+    spoke: bool = false, // the client, since we asked for the last piece
 
     var answer: [1 << 20]u8 = undefined;
     pub var image: [1 << 18]u8 = undefined;
@@ -68,6 +72,7 @@ const Mate = struct {
         // A line that needs longer for a piece has better things to do. Before the
         // first one the client has to unpack them all.
         self.due = now + @as(i64, if (self.have == 0) 10_000 else 1000);
+        self.spoke = false;
     }
     fn unpack(self: *Mate) !void {
         const pid = try io.fork();
@@ -84,6 +89,7 @@ const Mate = struct {
         self.stage = .unpacking;
     }
     fn turn(self: *Mate, now: i64) void {
+        if (peer.heard) self.spoke = true;
         const status = if (self.pid) |pid| io.reap(pid, false) catch null else null;
         if (status != null) self.pid = null;
         const running = self.in >= 0;
@@ -109,7 +115,8 @@ const Mate = struct {
                 self.have += piece.len;
                 if (piece.len == wire.piece_size) self.ask(now) else if (self.have != 0) self.unpack() catch break :blk true;
                 break :blk self.have == 0;
-            } else now >= self.due,
+            // A line that says nothing at all is down, not slow: wait for it.
+            } else self.spoke and now >= self.due,
             .unpacking => if (running) self.skip.ready or !self.skip.on else if (status) |code| blk: {
                 if (code == 0) self.start(now) catch {};
                 break :blk !self.skip.on;
@@ -118,7 +125,7 @@ const Mate = struct {
         };
         if (!settled) return;
         self.stage = .settled;
-        udp.offer(&peer, environment.get("SSH_CONNECTION") orelse "") catch {};
+        udp.offer(&peer, connection) catch {};
     }
 };
 pub var mate: Mate = .{};
@@ -205,7 +212,11 @@ fn attach(listener: i32, master: i32) !void {
     }
     const ends = payload[name.len..length];
     chatty = ends.len != 0;
-    udp.offer(&peer, ends) catch {};
+    @memcpy(brought[0..ends.len], ends);
+    connection = brought[0..ends.len];
+    // While the companion is on its way only ssh can carry it, and a second offer
+    // to a client that has left ssh would never be answered.
+    if (mate.stage == .settled) udp.offer(&peer, connection) catch {};
     link = .{ .rx = fds[0], .tx = fds[1] };
     attachment = client;
     left_at = null;
@@ -231,6 +242,7 @@ fn run(listener: i32, pty: i32, pid: i32) !void {
         // Closing the master sends HUP. Do not kill an editor during recovery.
         if (child) |c| _ = sys.kill(c, .HUP);
     }
+    connection = environment.get("SSH_CONNECTION") orelse "";
     for ([_]i32{ master, 0, 1 }) |fd| try io.nonblock(fd);
     var status: u8 = 0;
     var tail: usize = 0;
@@ -253,7 +265,9 @@ fn run(listener: i32, pty: i32, pid: i32) !void {
                 io.close(&master);
             }
         }
-        if (child == null and master < 0 and peer.next == peer.read) peer.status = status;
+        // A returning client gets its screen first, also from an ended program.
+        const owed = mate.skip.restoring and mate.skip.on;
+        if (child == null and master < 0 and !owed and peer.next == peer.read) peer.status = status;
         const end = if (child != null) master else -1;
         const event = io.pump(&peer, &udp, link, end, end, listener, 500, &mate);
         const now = io.millis();

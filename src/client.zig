@@ -192,6 +192,8 @@ fn connected() Event {
         peer.reconnect();
     }
     lost_at = null;
+    // A login that datagrams overtook may still arrive at the server.
+    if (os.udp.state) |*u| u.seek_until = os.millis() + 3000;
     view.since = null;
     measure();
     var quiet = os.millis();
@@ -307,6 +309,7 @@ fn session(id: *const [16]u8) ?u8 {
             },
             .lost => {
                 lost_at = os.millis();
+                if (os.udp.state) |*u| u.seek_until = std.math.maxInt(i64);
                 view.since = view.since orelse lost_at;
                 if (peer.synced) {
                     give_up = null;
@@ -333,7 +336,8 @@ fn session(id: *const [16]u8) ?u8 {
         while (peer.completion() == null and os.millis() < until)
             if (os.pump(false, 20) != .ok) break;
     }
-    if (status == null) view.leave();
+    // An ended program cleans up after itself, but not after our notice.
+    if (status == null) view.leave() else view.hide();
     os.finish(attached and !os.udp.live() and peer.completion() != null);
     if (status == null and !closing) os.report(if (asking)
         "your shell keeps running on the server for up to 24 hours. Log in again to return to it."

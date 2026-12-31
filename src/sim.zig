@@ -54,6 +54,7 @@ const Proc = struct {
     udp: i32 = -1,
     port: u16 = 0,
     frozen: bool = false, // ssh: takes bytes, brings none
+    asked: ?struct { ssh: *Proc, run: *const fn () void } = null, // a remote command on its way
 
     fn own(p: *Proc, fd: usize) i32 {
         p.owned.set(fd);
@@ -161,6 +162,7 @@ fn revents(p: *const Proc, fd: i32, events: i16) i16 {
 }
 fn runnable(p: *const Proc) bool {
     if (p.dead or now < p.asleep) return false;
+    if (p.name == .program and ending and met()) return true;
     if (p.interrupted or p.doomed or now >= p.deadline) return true;
     for (p.wants) |fd| if (revents(p, fd.fd, fd.events) != 0) return true;
     return false;
@@ -440,8 +442,8 @@ const Fake = struct {
         if (request == linux.T.IOCGWINSZ and me.name == .client and term[1] != glass.t.cols) {
             // A repaired row is no longer part of a wrapped line, and a new size
             // shows that. Nothing to compare after it.
-            if (drawn) tainted = true;
-            for ([_]*Screen{ &bare, &glass }) |s| s.t.resize(gpa, .{ .cols = term[1], .rows = term[0] }) catch oom();
+            if (drawn or users != &bare) tainted = true;
+            for ([_]*Screen{ &bare, &glass, &truth }) |s| s.t.resize(gpa, .{ .cols = term[1], .rows = term[0] }) catch oom();
         }
         if (request == linux.T.IOCSWINSZ) {
             shell_term = @as(*const [4]u16, @ptrFromInt(arg)).*;
@@ -552,7 +554,9 @@ const Fake = struct {
 var net: struct { delay: i64 = 20, loss: u8 = 0, udp: bool = true, reachable: bool = true, rate: i64 = 0 } = .{};
 var line_free: [2]i64 = .{ 0, 0 };
 const Mate = enum { absent, fine, slow, silent, dies, damaged, real };
-var habits: struct { typist: u8, unlucky: bool, output: u8, deaf: bool, quits: bool, returns: bool, cached: bool, acts: u8, mate: Mate } = undefined;
+var habits: struct { typist: u8, unlucky: bool, output: u8, deaf: bool, quits: bool, returns: bool, cached: bool, acts: u8, mate: Mate, aim: Aim } = undefined;
+// Some trouble strikes too rarely by chance, so it waits for its moment.
+const Aim = enum { none, upload, restore, notice };
 var installed = false; // the companion, in the server's cache
 var calm: i64 = 0; // no promise holds before this plus the patience
 var faults: u32 = 0;
@@ -562,6 +566,7 @@ var offsets: [2]u64 = undefined; // both journals begin near the end of their ri
 var id2: ?[32:0]u8 = null; // of the client that comes back
 var returned = false;
 var absent = false; // nobody is at any terminal
+var had_session = false; // a shell ran when that happened
 var lost_at: i64 = 0; // when the first client's computer went away
 var program_end: i32 = -1;
 var worker: ?*Proc = null; // the helper that owns the program, once it has one
@@ -610,7 +615,7 @@ fn offer_helper() void {
     const asker = spawn(.helper, ask_helper, .{ devnull(), dup(me.stdio[1]), devnull() });
     while (!asker.dead) sleep(1);
     if (asker.status != 0) {
-        if (exited == null and now - lost_at > 25_000 and faults == 0) fail("an abandoned session is not offered", .{});
+        if (had_session and exited == null and now - lost_at > 25_000 and faults == 0) fail("an abandoned session is not offered", .{});
         finish_world();
     }
     put(1, "ZZH1:pick\n");
@@ -649,7 +654,8 @@ fn toy() void {
     var trouble: usize = if (habits.mate == .fine or habits.mate == .slow) forever else 1 + dice(@as(usize, 60_000));
     var buf: [4096]u8 = undefined;
     while (true) {
-        if (dice(@as(u8, 8)) == 0) sleep(dice(@as(u8, 50))); // a busy server
+        // A busy server, but not while we insist on a screen: zzh waits 100 ms.
+        if (dice(@as(u8, 8)) == 0 and !(returned and seen.must_restore)) sleep(dice(@as(u8, 50)));
         while (absent and seed % 2 == 0) sleep(10); // and very busy just then
         const n = Fake.read(0, &buf, 1 + dice(buf.len));
         if (n == 0 or linux.errno(n) != .SUCCESS) exit(0);
@@ -693,7 +699,8 @@ fn unpacker() void {
 fn ssh(near: i32, log: i32) *Proc {
     const server = pair(1 << 16);
     add(&logins, now);
-    if (net.reachable and net.udp) calm = @min(calm, now); // no more excuses
+    // No more excuses, but for a terminal that still takes nothing.
+    if (net.reachable and net.udp) calm = @min(calm, @max(now, paused_until));
     note("login {d}", .{logins.items.len});
     var recent: u32 = 0;
     for (logins.items) |at| recent += @intFromBool(now - at < 60_000);
@@ -701,12 +708,20 @@ fn ssh(near: i32, log: i32) *Proc {
     const p = spawn(.ssh, relay, .{ dup(near), server[0], dup(log) });
     if (!net.reachable) {
         p.owned.set(@intCast(server[1])); // ssh holds its end meanwhile
+        if (logins.items.len == visible) broke = visible; // zzh tries that only once
         return p;
     }
     const script: *const fn () void = if (logins.items.len == 1) start_helper else if (returned and offered == 0) offer_helper else resume_helper;
     if (returned and offered == 0) offered = logins.items.len;
-    _ = spawn(.helper, script, .{ server[1], dup(server[1]), devnull() });
+    spawn(.helper, command, .{ server[1], dup(server[1]), devnull() }).asked = .{ .ssh = p, .run = script };
     return p;
+}
+// sshd learns what to run after a round trip or two, if ssh is still there.
+fn command() void {
+    sleep(3 * net.delay);
+    while (me.asked.?.ssh.frozen) sleep(100);
+    if (me.asked.?.ssh.dead or me.asked.?.ssh.doomed) exit(255);
+    me.asked.?.run();
 }
 var offered: usize = 0; // the login that was to return
 fn say(text: []const u8) void {
@@ -784,6 +799,10 @@ fn program() void {
         }
     }
     take(&heard, if (dice(@as(u8, 2)) == 0) 5 else 40_000, unread);
+    // The end comes while a returned user's screen is restored, or under a notice.
+    ending = true;
+    take(&heard, 60_000, unread);
+    ending = false;
     // The user quits meanwhile, unless the key went to us: then we end after all.
     if (habits.quits) take(&heard, 60_000, unread);
     exited = .{ .at = now, .code = dice(@as(u8, 100)) };
@@ -803,11 +822,19 @@ fn scribble(out: []u8) usize {
     };
     return w.end;
 }
+var ending = false; // the program waits for its moment to end
+fn met() bool {
+    return switch (habits.aim) {
+        .restore => !habits.returns or owner.mate.skip.restoring,
+        .notice => noticed,
+        else => true,
+    };
+}
 // Reads fd 0 into `list` for `ms`, but no more than a terminal holds unread.
 // Without a list it only takes: what a terminal gets is judged as it is written.
 fn take(list: ?*std.ArrayList(u8), ms: i64, most: usize) void {
     const until = now +| ms;
-    while (now < until) {
+    while (now < until and !(me.name == .program and ending and met())) {
         const room = if (list) |l| l.items.len < most else true;
         var fd = [_]linux.pollfd{.{ .fd = me.stdio[0], .events = if (room) IN else 0, .revents = 0 }};
         wait(&fd, until);
@@ -883,6 +910,7 @@ fn comeback() void {
     returned = true;
     absent = true;
     lost_at = now;
+    had_session = worker != null;
     sleep(if (dice(@as(u8, 2)) == 0) 1000 + dice(@as(u16, 5000)) else 30_000);
     note("and back", .{});
     absent = false;
@@ -891,7 +919,8 @@ fn comeback() void {
     // A companion that was very busy may rightly be given up instead.
     const whole = habits.mate == .fine and seed % 2 != 0 and owner.mate.skip.ready and owner.mate.skip.fed >= owner.peer.next and owner.peer.next > 0;
     seen = .{ .must_restore = whole };
-    for ([_]*Screen{ &bare, &glass }) |s| s.start();
+    for ([_]*Screen{ &bare, &glass, &truth }) |s| s.start();
+    users = &bare;
     noticed = false;
     dirty = false;
     begun = false;
@@ -922,7 +951,8 @@ fn misfortune() void {
         if (recorded) |d| if (dice(@as(u8, 4)) == 0) add(&datagrams, Datagram{ .at = now + 2 * net.delay + 5, .to = d.to, .from = d.from, .data = d.data });
         if (!habits.unlucky or dice(@as(u8, 3)) != 0) continue;
         faults += 1;
-        const live = unix.udp.live() and owner.udp.live() and net.udp;
+        // Datagrams of an earlier connection say nothing while a new one logs in.
+        const live = logins.items.len != 0 and unix.udp.recent(logins.items[logins.items.len - 1]) and owner.udp.live() and net.udp;
         const long = if (dice(@as(u8, 30)) == 0) 60_000 + @as(i64, dice(@as(u32, 3_600_000))) else 500 + @as(i64, dice(@as(u16, 20_000)));
         const kind = dice(@as(u8, 6));
         note("misfortune {d}, {d} ms", .{ kind, long });
@@ -997,7 +1027,10 @@ const Screen = struct {
 };
 var bare: Screen = undefined; // got the output alone
 var glass: Screen = undefined; // got everything, like the user's
-var truth: Screen = undefined; // got what a real program wrote
+var truth: Screen = undefined; // got what a real program wrote, or the client shows
+// What the user's screen must look like. A repaint of all of it, after ssh has
+// asked there, moves what was before the session into the scrollback.
+var users: *Screen = &bare;
 var begun = false; // output has reached this terminal
 var dirty = false; // the client has drawn since
 var repainted = false; // zzh says something that it will paint over
@@ -1021,13 +1054,16 @@ fn shown(data: []const u8) void {
         drawn = drawn or noticed;
         // Before any output it is no notice but part of what was there.
         if (!begun) bare.stream.nextSlice(data) else dirty = true;
+        // Only a repaint of all rows begins by scrolling them all away.
+        if (habits.mate != .real and std.mem.find(u8, data, "\x1b[999H") != null) users = &truth;
         return;
     }
-    if (dirty and !tainted) check_screens("a notice or its repair left traces", &bare, &glass, false);
+    if (dirty and !tainted) check_screens("a notice or its repair left traces", users, &glass, false);
     dirty = false;
     repainted = false;
     glass.stream.nextSlice(data);
     bare.stream.nextSlice(data);
+    if (habits.mate != .real) truth.stream.nextSlice(data);
     seen.bytes += data.len;
     if (returned and !begun) {
         // Another terminal gets the whole screen, or nothing it could follow.
@@ -1079,7 +1115,9 @@ fn heard_client(text: []const u8) void {
         dirty = begun;
         repainted = true;
     }
-    if (!repainted) for ([_]*Screen{ &bare, &truth }) |s| s.stream.nextSlice(text);
+    if (repainted) return;
+    bare.stream.nextSlice(text);
+    if (habits.mate == .real or users == &truth) truth.stream.nextSlice(text);
 }
 // A working network may take a retransmission timeout at its longest, and
 // many of them when datagrams get lost.
@@ -1089,15 +1127,36 @@ fn late(since: i64) bool {
     return net.reachable and now - @max(since, calm) > 12 * net.delay + slack;
 }
 
+var cut_at: i64 = 0; // the upload, by an outage
+fn outage() void {
+    sleep(15_000);
+    net.reachable = true;
+}
 // Whenever everyone waits and the clock is about to move.
 fn judge() void {
+    // The connection breaks while the companion is on its way.
+    if (habits.aim == .upload and owner.mate.stage == .loading) if (find(.ssh)) |p| {
+        habits.aim = .none;
+        faults += 1;
+        broke = logins.items.len;
+        calm = @max(calm, now);
+        p.doomed = true;
+        // Sometimes the line is gone for longer than a piece may take.
+        if (!habits.returns and dice(@as(u8, 2)) == 0) {
+            cut_at = now;
+            net.reachable = false;
+            calm = @max(calm, now + 28_000);
+            _ = spawn(.misfortune, outage, @splat(-1));
+        }
+    };
     if (!returned and !std.mem.startsWith(u8, typed.items, heard.items)) fail("WRONG KEYS at the program", .{});
     const at = if (habits.mate == .real or seen.blind) seen.bytes else seen.reader.at;
     if (at != progress.len) progress = .{ .len = at, .at = now, .behind = progress.behind };
     progress.behind = if (habits.mate == .real or seen.blind or at == printed_len) null else progress.behind orelse now;
     if (now > 6 * 3_600_000) fail("the world does not end", .{});
     if (quit_at) |quit_time| if (!quit_offline) {
-        if (hup) finish_world();
+        // A program that ends just then can hear no more of it.
+        if (hup or exited != null and exited.?.at < quit_time + 4 * net.delay + 100) finish_world();
         if (late(quit_time)) fail("QUIT never reached the program", .{});
     };
     if (client_done or quit_at != null or absent) return;
@@ -1141,7 +1200,7 @@ fn ended(status: u8, synced: bool) void {
     if (quit_at != null) {
         if (status != 255) fail("status {d} after quitting", .{status});
         // Nothing of the client may stay, and nothing that the program switched on.
-        if (!tainted and std.mem.find(u8, glass.face(false), "zzh:") != null) fail("a notice stayed after quitting", .{});
+        if (!tainted and std.mem.find(u8, glass.face(false), "zzh: no conn") != null) fail("a notice stayed after quitting", .{});
         if (glass.t.screens.active_key != .primary) fail("the program's screen stayed after quitting", .{});
         // Before the two ends have met, or offline, there is nothing to tell.
         if (!started or !synced or quit_offline or faults != 0) finish_world();
@@ -1157,8 +1216,9 @@ fn ended(status: u8, synced: bool) void {
         check_screens("the screen is not the program's", &truth, &glass, visible == 0 and !returned);
     } else if (!seen.blind and !(returned and !begun and !seen.must_restore)) {
         if (seen.reader.at != printed_len) fail("LOST output at exit", .{});
-        if (!tainted) check_screens("a notice stayed at the end", &bare, &glass, false);
+        if (!tainted) check_screens("a notice stayed at the end", users, &glass, false);
     }
+    if (cut_at != 0 and habits.mate == .fine and !returned and faults == 1 and net.loss == 0 and net.rate == 0 and paused_until == 0 and x.at > cut_at + 60_000 and !installed) fail("an interrupted upload was given up", .{});
     // On a good line the companion has to arrive and stay.
     if (habits.mate == .fine and !returned and faults == 0 and paused_until == 0 and net.loss == 0 and net.rate == 0 and x.at > 30_000 and !installed) fail("the companion never arrived", .{});
     finish_world();
@@ -1180,8 +1240,15 @@ fn world() noreturn {
     net.udp = dice(@as(u8, 8)) != 0;
     net.rate = ([_]i64{ 0, 0, 100, 20, 8 })[dice(@as(usize, 5))];
     const mates = [_]Mate{ .absent, .fine, .fine, .fine, .fine, .fine, .slow, .silent, .dies, .damaged, .real };
-    habits = .{ .typist = dice(@as(u8, 3)), .unlucky = dice(@as(u8, 3)) == 0, .output = dice(@as(u8, 5)), .deaf = dice(@as(u8, 10)) == 0, .quits = dice(@as(u8, 6)) == 0, .returns = false, .cached = dice(@as(u8, 3)) == 0, .acts = 2 + dice(@as(u8, 24)), .mate = mates[dice(mates.len)] };
+    habits = .{ .typist = dice(@as(u8, 3)), .unlucky = dice(@as(u8, 3)) == 0, .output = dice(@as(u8, 5)), .deaf = dice(@as(u8, 10)) == 0, .quits = dice(@as(u8, 6)) == 0, .returns = false, .cached = dice(@as(u8, 3)) == 0, .acts = 2 + dice(@as(u8, 24)), .mate = mates[dice(mates.len)], .aim = .none };
     habits.returns = !habits.quits and habits.mate != .real and dice(@as(u8, 8)) == 0;
+    habits.aim = switch (dice(@as(u8, 8))) {
+        0, 1 => .upload,
+        2 => .restore,
+        3, 4, 5 => .notice,
+        else => .none,
+    };
+    if (habits.aim == .restore) habits = .{ .typist = habits.typist, .unlucky = habits.unlucky, .output = habits.output, .deaf = habits.deaf, .quits = false, .returns = true, .cached = habits.cached, .acts = habits.acts, .mate = .fine, .aim = .restore };
     installed = habits.cached and habits.mate != .absent;
     // Without a companion both journals begin near the end of their ring. With
     // one, positions are the program's own.

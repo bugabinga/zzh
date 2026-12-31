@@ -39,6 +39,8 @@ pub fn Fast(comptime role: wire.Role) type {
         random: u64 = 0, // jitter only
         live: bool = false, // the data path. Before, only probes.
         joined: bool = false, // client: the owner has changed over too
+        // Client: a login makes the owner forget us, also one that we gave up.
+        seek_until: i64 = 0,
         since: u64 = 0, // owner: a client must have heard this datagram or a later one
         told: bool = false,
         reached: bool = false, // the other side has heard us
@@ -318,6 +320,8 @@ pub fn Fast(comptime role: wire.Role) type {
                 // Without an answer ask again soon, but not all night.
                 due = first(due, self.spoke_at + if (self.asked_at) |at|
                     @max(self.timeout, if (now - at < 60_000) @as(i64, 250) else 1000)
+                else if (now < self.seek_until)
+                    @as(i64, 500)
                 else
                     wire.heartbeat_ms);
                 // The owner stays with ssh, which we no longer read, until it hears this.
@@ -416,6 +420,9 @@ pub fn Fast(comptime role: wire.Role) type {
                     plain[1] = w.status.?;
                 }
             }
+            // The client's receipt for a later datagram must not stand for one
+            // that carried the exit status.
+            if (owner and !flags.exited) self.exit_told = null;
             if (w.ready.len == 0) {
                 self.done = self.seen;
                 self.done_at = self.seen_at;
@@ -1048,6 +1055,35 @@ test "a dropped owner follows only a client that has heard it since" {
     try std.testing.expect(!n.fb.live);
     const begin = n.now;
     while (!n.fb.live) : (try n.step()) if (n.now - begin > 200) return error.Deaf;
+}
+
+test "an exit status that did not arrive does not count as known" {
+    const n = try Net.init(11);
+    defer n.deinit();
+    for (0..300) |_| try n.step();
+    n.b.status = 7;
+    var wait: i32 = 0;
+    _ = n.fb.transmit(n.b, n.now, &wait).?; // lost
+    n.fb.live = false; // as owner.drop does
+    n.fb.since = n.fb.sent + 1;
+    // What the owner answers now has higher numbers and says nothing of an exit.
+    for (0..12000) |_| {
+        try n.step();
+        if (n.fb.exit_known) try std.testing.expect(n.a.finished);
+    }
+    try std.testing.expect(n.fb.exit_known);
+}
+
+test "a client that is logging in again soon learns that it was dropped" {
+    const n = try Net.init(10);
+    defer n.deinit();
+    for (0..6000) |_| try n.step();
+    n.fa.seek_until = n.now + 1000;
+    n.fb.live = false; // as owner.drop does, when the new ssh arrives
+    n.fb.since = n.fb.sent + 1;
+    const begin = n.now;
+    // That ssh may stall now: datagrams have to find back without it.
+    while (!n.fb.live) : (try n.step()) if (n.now - begin > 700) return error.Unheard;
 }
 
 test "a client whose terminal takes nothing answers, and loses nothing" {

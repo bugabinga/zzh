@@ -85,6 +85,7 @@ ssh stays the login, the introduction, the way back and, as long as it works, th
   Only the newest number can change the address, size or state, so a replay moves nothing.
   An owner that has given up a client's ssh follows only a datagram from a client that has heard it since, or a goodbye:
   an older one may still be on its way from a client that has closed its socket.
+  A login makes the owner forget the client that way, so the client asks every half second while one runs and shortly after.
 - A datagram holds the sender's state and a piece of its journal at an absolute offset.
   Losing, repeating or reordering one is harmless, and changing paths needs no handshake.
   Unconfirmed input is repeated in every datagram while it is short, so a lost key does not wait for a timeout.
@@ -133,7 +134,8 @@ The owner knows the name of its companion, a hash, and starts it from the cache 
 If it is not there, the owner asks the client for it by ssh, 16 KiB at a time, and offers datagrams afterwards.
 Only the client that started the session is ever asked, and that one is as old as its owner.
 So no peer sees a record that it does not know, and nobody can bring a companion that speaks another language.
-A piece that takes longer than a second ends the upload: the line has better things to do.
+A piece that takes longer than a second from a client that still speaks ends the upload: the line has better things to do.
+Silence is an outage instead, and the client that comes back goes on where it was.
 What was printed meanwhile is still in the journal, unless it was more than 4 MiB.
 A companion that does not work is removed, and the next login brings another.
 
