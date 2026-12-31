@@ -63,8 +63,7 @@ pub fn Fast(comptime role: wire.Role) type {
         burst: u32 = 0,
         burst_at: i64 = 0,
         arrived: u64 = 0, // the newest of ours the other side has seen
-        rtt: i64 = 200, // a guess until measured
-        measured: bool = false,
+        rtt: i64 = 200,
         jitter: i64 = 100,
         timeout: i64 = 400,
         resend_at: ?i64 = null,
@@ -221,14 +220,8 @@ pub fn Fast(comptime role: wire.Role) type {
         }
 
         fn measure(self: *Self, sample: i64) void {
-            if (self.measured) {
-                self.jitter = @divTrunc(3 * self.jitter + @as(i64, @intCast(@abs(self.rtt - sample))), 4);
-                self.rtt = @divTrunc(7 * self.rtt + sample, 8);
-            } else {
-                self.measured = true;
-                self.jitter = @divTrunc(sample, 2);
-                self.rtt = sample;
-            }
+            self.jitter = @divTrunc(3 * self.jitter + @as(i64, @intCast(@abs(self.rtt - sample))), 4);
+            self.rtt = @divTrunc(7 * self.rtt + sample, 8);
             self.timeout = std.math.clamp(self.rtt + 4 * self.jitter + tick, 60, 2000);
         }
 

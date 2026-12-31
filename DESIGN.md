@@ -98,7 +98,7 @@ ssh stays the login, the introduction, the way back and, as long as it works, th
   Whatever datagrams delivered first is cut off.
 - A frozen ssh takes bytes without complaint.
   After 0.6 seconds without a receipt the owner asks by datagram, and asks again every 0.2 seconds.
-  If the client answers that ssh brought nothing, not even a part of a record, the owner drops ssh and repeats the rest by datagram.
+  If the client answers that ssh brought nothing, not even a part of a record, datagrams stand in until ssh brings something again.
   A paused terminal does not answer, so it does not cost the connection.
   Only a new login brings ssh back.
 - If a new login asks for abandoned sessions, ssh is gone and the client does not answer two datagrams within about a round trip, it counts as gone.
@@ -332,7 +332,7 @@ Update that list with every change to [routing](src/route.zig).
   You see the whole screen as it is now.
   Lines that scrolled away meanwhile are gone.
   Without a companion, programs redraw at the new size; press Enter if a shell shows no prompt.
-  The client says something every 5 seconds; after 20 seconds of silence, or if it does not answer when you log in, the helper counts it as gone.
+  The client says something every 5 seconds; after 20 seconds of silence, or if it does not answer within a second when you log in, the helper counts it as gone.
   Anyone who logs in to the same account sees the question.
 
 Resume requires the same host and account, a known host key and noninteractive authentication.

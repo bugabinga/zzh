@@ -180,12 +180,9 @@ pub fn Udp(comptime role: wire.Role) type {
         pub fn answers(self: *Self, w: *Peer) bool {
             const s = &self.state.?;
             const seen = s.seen;
-            // Too far away to find out while somebody waits for the login.
-            if (s.rtt > 500) return true;
-            const pause = std.math.clamp(s.rtt, 200, 400);
-            for (0..2) |_| {
+            for (0..4) |_| {
                 self.send(s.inquire(w, net.millis()));
-                const until = net.millis() + pause;
+                const until = net.millis() + 250;
                 while (net.millis() < until) {
                     var ready = [_]posix.pollfd{.{ .fd = self.fd, .events = posix.POLL.IN, .revents = 0 }};
                     _ = @import("io.zig").poll(&ready, @intCast(@max(0, until - net.millis()))) catch 0;
