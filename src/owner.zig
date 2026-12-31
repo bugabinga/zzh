@@ -170,9 +170,9 @@ fn attach(listener: i32, master: i32) !void {
     var fds: [2]i32 = undefined;
     var payload: [192]u8 = undefined;
     const length = pipes(client, false, &fds, &payload) catch |err| {
-        // Someone only asks whether this session waits, and since when. If ssh is
-        // gone, the client may be, too.
-        if (udp.live() and !peer.beside and !udp.answers(&peer)) drop();
+        // Someone only asks whether this session waits, and since when. The client
+        // may be gone; its ssh can outlive it, and says nothing about it.
+        if (udp.live() and !udp.answers(&peer)) drop();
         if (master < 0) return err;
         const minutes: u32 = @intCast(@divTrunc(io.millis() - (left_at orelse return err), 60_000));
         io.writeAll(client, mem.asBytes(&minutes)) catch {};
