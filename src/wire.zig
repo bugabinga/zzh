@@ -12,7 +12,12 @@ pub const patience_ms = 24 * 60 * 60 * 1000;
 // A client says something at least this often. Without a word for four times as
 // long the owner counts it as gone: a dead laptop sends no goodbye.
 pub const heartbeat_ms = 5000;
-const Kind = enum(u8) { sync = 1, bytes, ack, resize, exit, finished, stop, compressed, note };
+// While connected the owner reads only this far ahead of what it sends. The rest
+// waits in the program: anything here would still be printed after Ctrl-C.
+const ahead = 1 << 16;
+// Beside datagrams, ssh takes output as soon as this much is unconfirmed.
+const much = 16384;
+const Kind = enum(u8) { sync = 1, bytes, ack, resize, exit, finished, stop, compressed, note, skip };
 // Introduces the two ends of the fast path. Only between equal versions.
 pub const Note = [35]u8;
 pub const Window = extern struct {
@@ -90,6 +95,9 @@ pub fn Wire(comptime role: Role) type {
         // Connection state. At most one partially serialized and one partially
         // consumed record. No queue of already-encoded copies on a slow link.
         sent: u64 = 0,
+        place: u64 = 0, // where the next bytes from ssh belong
+        beside: bool = false, // datagrams are live, ssh only brings more output
+        moved: bool = false, // it did, since the last datagram
         reported: u64 = 0,
         synced: bool = false,
         heard: bool = false, // set by any received byte, cleared by the caller
@@ -116,6 +124,7 @@ pub fn Wire(comptime role: Role) type {
             self.ack_at = 0;
             self.greeting = true;
             self.synced = false;
+            self.beside = false;
             self.resize = self.size.rows != 0;
             self.note = null;
             self.noted = null;
@@ -127,6 +136,28 @@ pub fn Wire(comptime role: Role) type {
             self.want = header;
         }
 
+        // Datagrams take over. The client says no more by ssh and the owner stops
+        // listening there, so what the client had half sent does not matter.
+        // The owner finishes its record and may go on with output.
+        pub fn join(self: *Self) void {
+            if (!self.synced) self.reconnect();
+            self.beside = self.synced;
+            self.synced = true;
+            self.greeting = false;
+            self.final_sent = false;
+            if (!owner) self.pending = "";
+        }
+        // From here on ssh is of no use. Datagrams repeat what it still held.
+        pub fn leave(self: *Self) void {
+            self.beside = false;
+            self.pending = "";
+        }
+        // Output stays with ssh until the client has all that ssh was given. A
+        // record is finished even if datagrams were faster.
+        pub fn streaming(self: *const Self) bool {
+            return self.beside and (self.next - self.base >= much or self.sent > self.base or self.pending.len != 0);
+        }
+
         pub fn setSize(self: *Self, value: Window) void {
             self.size = value;
             self.resize = value.rows != 0;
@@ -135,7 +166,8 @@ pub fn Wire(comptime role: Role) type {
         // Callers borrow these slices for exactly one read/write. Completion is reported
         // separately because even a writable PTY can accept just one byte.
         pub fn sourceBuf(self: *Self) []u8 {
-            const space = journal - (self.next - self.base);
+            const free = journal - (self.next - self.base);
+            const space = if (owner and self.synced) @min(free, ahead -| (self.next - self.transmitted_end)) else free;
             if (!owner and self.escapes) {
                 const n: usize = @intCast(@min(space - @as(u64, @intFromBool(self.tilde)), block));
                 return self.buffers.keys[0..n];
@@ -178,13 +210,22 @@ pub fn Wire(comptime role: Role) type {
         }
         pub fn receiveBuf(self: *Self) []u8 {
             const incoming = &self.buffers.incoming;
-            return if (self.ready.len == 0) incoming[self.have..self.want] else incoming[0..0];
+            return if (self.ready.len == 0 and !(owner and self.beside)) incoming[self.have..self.want] else incoming[0..0];
+        }
+
+        // Datagrams may have been faster: keep only what is new.
+        fn arrived(self: *Self, data: []const u8) bool {
+            if (self.place > self.delivered) return false;
+            self.ready = data[@intCast(@min(data.len, self.delivered - self.place))..];
+            self.place += data.len;
+            return true;
         }
 
         // Fills window only for .resize. An .end means the peer is done.
         pub fn received(self: *Self, n: usize, window: *Window) Result {
             const incoming = &self.buffers.incoming;
-            self.heard = true;
+            // Only datagrams show that datagrams still get through.
+            if (self.beside) self.moved = true else self.heard = true;
             self.have += n;
             if (self.have < header) return .ok;
             self.want = header + @as(usize, mem.readInt(u16, incoming[1..3], .big));
@@ -192,25 +233,26 @@ pub fn Wire(comptime role: Role) type {
             if (self.have < self.want) return .ok;
             const ack = mem.readInt(u64, incoming[3..11], .big);
             const kind = std.enums.fromInt(Kind, incoming[0]) orelse return .invalid;
-            if ((kind == .sync) == self.synced or ack < self.base or ack > self.transmitted_end) return .invalid;
-            if (self.synced and ack > self.sent) return .invalid;
+            if ((kind == .sync) == self.synced or ack > self.transmitted_end) return .invalid;
+            // Beside datagrams the receipts come with those. Here they may be old.
+            if (!self.beside and (ack < self.base or (self.synced and ack > self.sent))) return .invalid;
             const data = incoming[header..self.want];
             // Validate the entire record before committing a persistent receipt.
             switch (kind) {
                 .sync => {
                     if (data.len != 0) return .invalid;
                     self.sent = ack;
+                    self.place = self.delivered;
                     self.synced = true;
                 },
                 .ack => if (data.len != 0) return .invalid,
                 .bytes => {
-                    if (data.len == 0) return .invalid;
-                    self.ready = data;
+                    if (data.len == 0 or !self.arrived(data)) return .invalid;
                 },
                 .compressed => {
                     if (owner) return .invalid;
                     const len = codec.decode(&self.buffers.decoded, data) orelse return .invalid;
-                    self.ready = self.buffers.decoded[0..len];
+                    if (!self.arrived(self.buffers.decoded[0..len])) return .invalid;
                 },
                 .resize => {
                     if (!owner or data.len != 8) return .invalid;
@@ -226,9 +268,15 @@ pub fn Wire(comptime role: Role) type {
                     self.finished = true;
                 },
                 .finished => if (!owner or data.len != 0 or !self.final_sent or ack != self.next) return .invalid,
+                .skip => {
+                    if (owner or data.len != 8) return .invalid;
+                    const place = mem.readInt(u64, data[0..8], .big);
+                    if (place < self.place or place > self.delivered) return .invalid;
+                    self.place = place;
+                },
                 .stop => if (!owner or data.len != 0) return .invalid,
             }
-            self.base = ack;
+            if (!self.beside) self.base = ack;
             self.have = 0;
             self.want = header;
             return switch (kind) {
@@ -266,7 +314,15 @@ pub fn Wire(comptime role: Role) type {
 
         fn schedule(self: *Self, ack_due: bool) void {
             if (self.pending.len != 0 or self.final_sent) return;
-            if (self.greeting) {
+            if (self.beside) {
+                if (!owner or !self.streaming()) return;
+                if (self.sent < self.base) {
+                    // Datagrams have delivered some meanwhile.
+                    self.sent = self.base;
+                    mem.writeInt(u64, self.buffers.outgoing[header..][0..8], self.sent, .big);
+                    self.frame(.skip, 8);
+                } else if (self.sent < self.next) self.bytes();
+            } else if (self.greeting) {
                 self.greeting = false;
                 self.frame(.sync, 0);
             } else if (!self.synced) return else if (self.finished or self.closing) {
@@ -295,6 +351,7 @@ pub fn Wire(comptime role: Role) type {
         // A receipt can ride on another frame. Bound the wait for an otherwise
         // idle connection without delaying the caller's own earlier deadline.
         pub fn pollTransmit(self: *Self, now: i64, timeout: *i32) []const u8 {
+            if (self.beside) return self.transmitBuf(false);
             if (self.ack_at == 0 and self.ackNeeded()) self.ack_at = now + 15;
             const beat = !owner and now - self.spoke_at >= heartbeat_ms;
             const buf = self.transmitBuf(self.ack_at != 0 and now >= self.ack_at);

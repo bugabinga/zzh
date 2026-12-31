@@ -98,6 +98,52 @@ fn snapshots(client: *Client, owner: *Owner) !void {
     try expect(client.completion() == 255);
 }
 
+// Datagrams are live and have delivered some. Records from ssh go on where the
+// last one ended, unless one says otherwise.
+fn beside(client: *Client, owner: *Owner) !void {
+    errdefer std.debug.print("beside datagrams\n", .{});
+    try sync(client, 0, 0);
+    try sync(owner, 0, 0);
+    try expect(try source(client, "key") == 3);
+    try send(client, header(2, 3, 0) ++ "key");
+    try expect(try source(owner, "abcdef") == 6);
+    try send(owner, header(2, 6, 0) ++ "abcdef");
+    client.join();
+    owner.join();
+    try expect(client.transmitBuf(true).len == 0 and owner.receiveBuf().len == 0);
+    client.base = 3;
+    client.delivered = 4;
+    try expect(try feed(client, header(2, 6, 0) ++ "abcdef") == .ok);
+    try expect(client.base == 3); // the receipt was older
+    try equal("ef", client.sinkBuf());
+    client.consumed(2);
+    // Little output does not go by ssh, much does, from the first unconfirmed.
+    owner.base = 6;
+    try expect(try source(owner, "gh") == 2 and owner.transmitBuf(true).len == 0);
+    owner.base = 8;
+    const much: [block]u8 = @splat('x');
+    try expect(try source(owner, &much) == block);
+    const skip = header(10, 8, 0) ++ "\x00\x00\x00\x00\x00\x00\x00\x08";
+    try equal(skip, owner.transmitBuf(true));
+    owner.transmitted(5);
+    // Datagrams may confirm everything now, but the half record needs its end.
+    owner.base = owner.next;
+    try expect(owner.streaming());
+    owner.base = 8;
+    try send(owner, skip[5..]);
+    client.delivered = 8;
+    try expect(try feed(client, skip) == .ok);
+    try expect(try feed(client, owner.transmitBuf(true)) == .ok);
+    try equal(&much, client.sinkBuf());
+    client.consumed(block);
+    // Neither back nor beyond what was delivered.
+    for ([_][]const u8{ "\x00\x07", "\x40\x09", "\x7f\xff" }) |place| {
+        client.have = 0;
+        client.want = 11;
+        try expect(try feed(client, &(header(10, 8, 0) ++ @as([6]u8, @splat(0)) ++ place[0..2].*)) == .invalid);
+    }
+}
+
 fn reject(peer: anytype) !void {
     const owner = @TypeOf(peer) == *Owner;
     errdefer std.debug.print("rejection checks: {s}\n", .{if (owner) "owner" else "client"});
@@ -326,6 +372,9 @@ fn check(seed: u64, rounds: usize) !void {
     var client: Client = .{ .buffers = &c };
     var owner: Owner = .{ .buffers = o };
     try snapshots(&client, &owner);
+    client = .{ .buffers = &c };
+    owner = .{ .buffers = o };
+    try beside(&client, &owner);
     client = .{ .buffers = &c };
     owner = .{ .buffers = o };
     try reject(&client);

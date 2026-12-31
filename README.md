@@ -15,6 +15,7 @@ Keep the terminal open and use a known host that accepts key login without a pro
 
 ssh logs you in. After that zzh also tries encrypted UDP datagrams, which survive lost packets, a new network and sleep without logging in again.
 Where they do not get through, everything stays inside ssh.
+Large output keeps using ssh as long as ssh keeps up.
 `ZZH_UDP=no` turns them off.
 
 If your fingers type `ssh` anyway, use `alias ssh = zzh` in Nushell or `alias ssh=zzh` in Bash.

@@ -6,6 +6,7 @@ const client = @import("client.zig");
 const routing = @import("route.zig");
 const wire = @import("wire.zig");
 const Event = @import("io.zig").Event;
+const gone = @import("io.zig").gone;
 const Udp = @import("udp.zig").Udp;
 const Storage = @import("udp.zig").Storage;
 const win = std.os.windows;
@@ -612,24 +613,25 @@ pub fn pump(active: bool, limit: i32) Event {
     if (active) if (geometry()) |size| if (!std.meta.eql(size, peer.size)) peer.setSize(size);
     var timeout = limit;
     const source = peer.sourceBuf();
-    if (!active) peer.consumed(peer.sinkBuf().len);
-    switch (udp.turn(peer, &timeout)) {
-        .ok => {},
-        .end => return .end,
-        .resize, .invalid => return .invalid,
-    }
-    const sink = peer.sinkBuf();
     var worked = false;
-    // Everything that can proceed does so before any wait.
-    if (sink.len != 0) {
+    // Everything that can proceed does so before any wait. The sink comes first:
+    // while it is busy, datagrams and their receipts have to wait.
+    const sink = peer.sinkBuf();
+    if (!active) peer.consumed(sink.len) else if (sink.len != 0) {
         // A console has no readiness signal; a slow one is backpressure.
         var n: DWORD = 0;
         if (!ok(k.WriteFile(out, sink.ptr, @intCast(sink.len), &n, null)) or n == 0) return .failure;
         peer.consumed(n);
         worked = true;
     }
-    // Whatever is still inside ssh arrives again by datagram.
-    if (!udp.live()) {
+    switch (udp.turn(peer, &timeout)) {
+        .ok => {},
+        .end => return .end,
+        .resize, .invalid => return .invalid,
+    }
+    const writing = !udp.live();
+    const reading = writing or peer.beside;
+    if (writing) {
         tx.settle(false);
         if (tx.state == .done or tx.state == .failed) {
             peer.transmitted(tx.take() orelse return .lost);
@@ -639,21 +641,24 @@ pub fn pump(active: bool, limit: i32) Event {
             const buf = peer.pollTransmit(millis(), &timeout);
             if (buf.len != 0 and !tx.write(buf)) return .lost;
         }
+    }
+    // A finished read waits in its buffer while a datagram has the sink.
+    if (reading and peer.sinkBuf().len == 0) {
         rx.settle(false);
         if (rx.state == .done or rx.state == .failed) {
             var size: wire.Window = undefined;
-            switch (peer.received(rx.take() orelse return .lost, &size)) {
+            switch (peer.received(rx.take() orelse return gone(peer, .lost), &size)) {
                 .ok => {},
                 .end => return .end,
-                .resize, .invalid => return .invalid,
+                .resize, .invalid => return gone(peer, .invalid),
             }
             worked = true;
         }
         if (rx.state == .idle) {
             const buf = peer.receiveBuf();
             if (buf.len == 0) {
-                if (!ok(k.PeekNamedPipe(rx.pipe.?, null, 0, null, null, null))) return .lost;
-            } else if (!rx.read(buf)) return .lost;
+                if (!ok(k.PeekNamedPipe(rx.pipe.?, null, 0, null, null, null))) return gone(peer, .lost);
+            } else if (!rx.read(buf)) return gone(peer, .lost);
         }
     }
     if (active and source.len != 0) {
@@ -661,9 +666,9 @@ pub fn pump(active: bool, limit: i32) Event {
         peer.sourced(n);
         worked = worked or n != 0;
     }
-    if (!udp.live() and (rx.state == .done or tx.state == .done)) worked = true;
+    if (peer.sinkBuf().len != 0 or (reading and rx.state == .done) or (writing and tx.state == .done)) worked = true;
     if (worked) return .ok;
-    idle(!udp.live() and rx.state == .pending, !udp.live() and tx.state == .pending, active and source.len != 0, @intCast(@max(0, timeout)));
+    idle(reading and rx.state == .pending, writing and tx.state == .pending, active and source.len != 0, @intCast(@max(0, timeout)));
     return .ok;
 }
 

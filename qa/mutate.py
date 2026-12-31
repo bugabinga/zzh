@@ -23,6 +23,15 @@ FAULTS = [
     ("escape", "c == '.'", "c == '!'"),
     ("distance", "i - dist]", "i - 1]"),
     ("short run", "count < 4", "count < 3"),
+    (
+        "repeated by ssh",
+        "[@intCast(@min(data.len, self.delivered - self.place))..]",
+        "",
+    ),
+    ("old receipt", "if (!self.beside) self.base = ack;", "self.base = ack;"),
+    ("half record", " or self.pending.len != 0);", ");"),
+    ("untold jump", "self.frame(.skip, 8);", ""),
+    ("jump beyond", "or place > self.delivered", ""),
     ("bad direction", "if (owner or data.len != 1)", "if (data.len != 1)"),
 ]
 

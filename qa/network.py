@@ -43,7 +43,7 @@ class Net:
         with tempfile.NamedTemporaryFile("w") as group:
             group.writelines(
                 line
-                for line in Path("/etc/group").open()
+                for line in Path("/etc/group").read_text().splitlines(True)
                 if not line.startswith("tty:")
             )
             group.flush()
@@ -56,11 +56,14 @@ class Net:
         # sshd refuses to run a user who could become someone else.
         ctypes.CDLL(None).prctl(47, 4, 0, 0, 0)  # drop ambient capabilities
         self.delay, self.loss = 0.02, 0.0
+        self.rate = None  # bytes per second, with a queue of 50 ms
+        self.line = {}  # when each direction is free again
         self.tcp = self.udp = self.moved = self.firewall = False
         self.tcp = self.udp = True
         self.opened = set()
         self.seen = []
         self.logins = 0
+        self.server = None
         self.random = random.Random(1)
         threading.Thread(target=self.run, daemon=True).start()
 
@@ -70,13 +73,24 @@ class Net:
             wait = max(0, queue[0][0] - time.monotonic()) if queue else 1
             if select.select([self.tun], [], [], wait)[0]:
                 packet = bytearray(os.read(self.tun, 2048))
-                if packet[0] >> 4 == 4 and self.passes(packet):
-                    count += 1
-                    heapq.heappush(
-                        queue, (time.monotonic() + self.delay, count, bytes(packet))
-                    )
+                if packet[0] >> 4 != 4 or not self.passes(packet):
+                    continue
+                at = time.monotonic()
+                if self.rate:
+                    # The server sends from its port, whoever its peer is.
+                    down = len(packet) > 28 and self.downwards(packet)
+                    at = max(at, self.line.get(down, 0)) + len(packet) / self.rate
+                    if at - time.monotonic() > 0.05:
+                        continue
+                    self.line[down] = at
+                count += 1
+                heapq.heappush(queue, (at + self.delay, count, bytes(packet)))
             while queue and queue[0][0] <= time.monotonic():
                 os.write(self.tun, heapq.heappop(queue)[2])
+
+    def downwards(self, p):
+        source = struct.unpack("!H", p[20:22])[0]
+        return source == (self.server if p[9] == 17 else 2222)
 
     def passes(self, p):
         # The server's ports are the ones it answers from: 2222, or UDP later.
@@ -136,6 +150,102 @@ def echoes(app, count=60, gap=0.11):
     return text, times[-1]
 
 
+def bulk(app, blob, during=None):
+    """How long the server's bytes take, and the longest silence among them."""
+    app.send(b"cat blob; echo do''ne\r")
+    start = last = time.monotonic()
+    got, longest = bytearray(app.pending), 0
+    app.pending = b""
+    while not got.endswith(b"done\n"):
+        assert select.select([app.fd], [], [], 20)[0], len(got)
+        got += os.read(app.fd, 65536)
+        longest, last = max(longest, time.monotonic() - last), time.monotonic()
+        if during and len(got) > len(blob) // 3:
+            during()
+            during = None
+    assert got.endswith(blob + b"done\n"), "output is not what the server sent"
+    return last - start, longest
+
+
+def output(net, d, login, ready):
+    """Much output: as fast as ssh, whole, and never stuck with a dead ssh."""
+    blob = d / "home/blob"
+    noise = random.Random(2).randbytes(4_000_000)
+    text = b"".join(b"%d: a line of text\n" % i for i in range(100_000))
+    quiet = {**os.environ, "ZZH_UDP": "no"}
+    ways = {"ssh": ("ssh", None), "zzh in ssh": (BIN, quiet), "zzh": (BIN, None)}
+
+    def prepare(app, name):
+        ready(app, name == "zzh")
+        # No line editor and no prompt between the bytes.
+        app.send(b"trap : INT; stty -opost -echo; echo GO; ")
+        app.send(b'while read -r x; do eval "$x"; done\r')
+        app.read(b"GO\n")
+
+    for rate in (None, 10_000_000):
+        line = f"{rate // 10**6} MB/s" if rate else "fast line"
+        for kind, data in (("noise", noise), ("text", text)):
+            blob.write_bytes(data)
+            took = {}
+            for name, (program, env) in ways.items():
+                with login(program, env) as app:
+                    prepare(app, name)
+                    net.rate = rate
+                    took[name] = statistics.median(bulk(app, data)[0] for _ in range(5))
+                    net.rate = None
+            times = ", ".join(f"{k} {v:.2f} s" for k, v in took.items())
+            print(f"{len(data) / 1e6:.1f} MB of {kind}, {line}: {times}", flush=True)
+            assert took["zzh"] < 1.25 * took["ssh"] + 0.1
+    blob.write_bytes(noise * 5)
+    took = {}
+    for name, (program, env) in ways.items():
+        with login(program, env) as app:
+            prepare(app, name)
+            net.rate = 4_000_000
+            waits = []
+            for i in range(3):
+                app.send(b"cat blob\r")
+                end = time.monotonic() + 1.5
+                while time.monotonic() < end:
+                    if select.select([app.fd], [], [], 0.1)[0]:
+                        os.read(app.fd, 65536)
+                start = time.monotonic()
+                app.send(b"\x03")
+                app.send(b"echo sto''pped%d\r" % i)
+                app.read(b"stopped%d" % i, timeout=20)
+                waits.append(time.monotonic() - start)
+            net.rate = None
+            took[name] = statistics.median(waits)
+    times = ", ".join(f"{k} {v:.2f} s" for k, v in took.items())
+    print(f"Ctrl-C in 20 MB of output, 4 MB/s: {times}", flush=True)
+    assert took["zzh"] < 1.25 * took["ssh"] + 0.1
+    blob.write_bytes(noise)
+
+    def block(_):
+        net.tcp = False
+
+    for name, stop in (
+        ("connection frozen", block),
+        ("ssh frozen", Session.freeze),
+        ("ssh killed", Session.cut),
+    ):
+        with login() as app:
+            prepare(app, "zzh")
+            net.rate = 10_000_000
+            logins = net.logins
+            took, silence = bulk(app, noise, lambda app=app, stop=stop: stop(app))
+            net.rate = None
+            print(
+                f"{name} amid 4 MB: {took:.2f} s, longest silence {silence:.2f} s",
+                flush=True,
+            )
+            assert silence < 1.5
+            assert net.logins == logins
+            app.send(b"exit 3\r")
+            app.finish(3)
+        net.tcp = True
+
+
 def main():
     net = Net()
     with lab() as d:
@@ -171,10 +281,9 @@ def main():
         )
         time.sleep(0.3)
 
-        def login(program=BIN):
-            return Session(
-                d, None, argv=[program, "-tt", "-F", d / "cfg", "lab", "exec sh"]
-            )
+        def login(program=BIN, env=None):
+            argv = [program, "-tt", "-F", d / "cfg", "lab", "exec sh"]
+            return Session(d, None, argv=argv, env=env)
 
         def ready(app, fast=True):
             app.send(b"echo re''ady\r")
@@ -198,20 +307,7 @@ def main():
                 assert worst["zzh"] < 250, (
                     "a lost key must come back within a few datagrams"
                 )
-            took = {}
-            for name, program in (("ssh", "ssh"), ("zzh", BIN)):
-                with login(program) as app:
-                    ready(app, name == "zzh")
-                    start = time.monotonic()
-                    app.send(b"seq 1000000; echo do''ne\r")
-                    app.read(b"done", timeout=30)
-                    took[name] = time.monotonic() - start
-            print(
-                "7 MB of output:",
-                ", ".join(f"{k} {v:.1f} s" for k, v in took.items()),
-                flush=True,
-            )
-            assert took["zzh"] < 3 * took["ssh"] + 1
+            output(net, d, login, ready)
             with login() as app:
                 app.send(b"while :; do echo tick; sleep .1; done\r")
                 app.read(b"tick\r\n", timeout=20)

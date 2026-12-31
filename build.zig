@@ -101,7 +101,7 @@ fn oracle(b: *std.Build, source: std.Build.LazyPath) *std.Build.Step.Compile {
 fn mutations(b: *std.Build, baseline: *std.Build.Step) void {
     const prepare = b.addSystemCommand(python);
     prepare.addFileArg2(b.path("qa/mutate.py"), .{});
-    const count = 12;
+    const count = 17;
     prepare.addArg(b.fmt("{d}", .{count}));
     const dir = prepare.addOutputDirectoryArg2("mutants", .{});
     for ([_][]const u8{ "wire", "block", "protocol" }) |name| prepare.addFileArg2(b.path(b.fmt("src/{s}.zig", .{name})), .{});

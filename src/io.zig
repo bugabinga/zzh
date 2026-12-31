@@ -160,6 +160,13 @@ pub const net = struct {
 pub const Link = struct { rx: i32, tx: i32 };
 pub const Event = enum { ok, lost, invalid, end, eof, failure, accept };
 
+// Beside datagrams a dead ssh is no news.
+pub fn gone(w: anytype, event: Event) Event {
+    if (!w.beside) return event;
+    w.leave();
+    return .ok;
+}
+
 // A reader can stall independently of the opposite direction. A full journal
 // disables only source reads: peer receipts and keypresses still flow.
 pub fn pump(w: anytype, udp: anytype, ssh: Link, src: i32, dst: i32, listener: i32, limit: i32) Event {
@@ -175,8 +182,7 @@ pub fn pump(w: anytype, udp: anytype, ssh: Link, src: i32, dst: i32, listener: i
         .end => return .end,
         .resize, .invalid => return .invalid,
     }
-    // It may have gone live just now. Never again read a half record from ssh.
-    const link: Link = if (udp.live()) .{ .rx = -1, .tx = -1 } else ssh;
+    const link: Link = if (udp.live() and !w.beside) .{ .rx = -1, .tx = -1 } else ssh;
     const sink = w.sinkBuf();
     const rx = w.receiveBuf();
     const tx: []const u8 = if (link.tx >= 0) w.pollTransmit(millis(), &timeout) else "";
@@ -190,7 +196,7 @@ pub fn pump(w: anytype, udp: anytype, ssh: Link, src: i32, dst: i32, listener: i
     };
     _ = poll(&fds, timeout) catch |err| return if (err == error.Interrupted) .ok else .failure;
     if (fds[4].revents != 0) return .accept;
-    if (rx.len == 0 and fds[2].revents != 0) return .lost;
+    if (rx.len == 0 and fds[2].revents != 0) return gone(w, .lost);
     if (fds[1].revents != 0) {
         if (check(sys.write(dst, sink.ptr, sink.len))) |n| {
             if (n == 0) return .failure;
@@ -203,21 +209,21 @@ pub fn pump(w: anytype, udp: anytype, ssh: Link, src: i32, dst: i32, listener: i
     }
     if (fds[3].revents != 0) {
         if (check(sys.write(link.tx, tx.ptr, tx.len))) |n| {
-            if (n == 0) return .lost;
+            if (n == 0) return gone(w, .lost);
             w.transmitted(n);
-        } else |err| if (!retry(err)) return .lost;
+        } else |err| if (!retry(err)) return gone(w, .lost);
     }
     if (fds[2].revents != 0) {
         if (check(sys.read(link.rx, rx.ptr, rx.len))) |n| {
-            if (n == 0) return .lost;
+            if (n == 0) return gone(w, .lost);
             var size: wire.Window = undefined;
             switch (w.received(n, &size)) {
                 .ok => {},
                 .resize => if (dst >= 0) ioctl(dst, set_window, @intFromPtr(&size)) catch {},
                 .end => return .end,
-                .invalid => return .invalid,
+                .invalid => return gone(w, .invalid),
             }
-        } else |err| if (!retry(err)) return .lost;
+        } else |err| if (!retry(err)) return gone(w, .lost);
     }
     if (fds[0].revents != 0) {
         // A PTY master yields at most 4 KiB per read. Gather a whole record:

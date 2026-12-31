@@ -283,6 +283,7 @@ fn session(id: *const [16]u8) ?u8 {
                     give_up = null;
                     retry.delay = 250;
                 } else helper = null; // it started but never spoke
+                peer.leave();
                 os.hangup();
                 attached = false;
                 if (give_up == null) {

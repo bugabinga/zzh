@@ -341,9 +341,7 @@ pub fn geometry() ?wire.Window {
 }
 pub fn pump(active: bool, timeout: i32) io.Event {
     if (active and @atomicLoad(bool, &resized, .monotonic)) if (geometry()) |size| peer.setSize(size);
-    // Whatever is still inside ssh arrives again by datagram.
-    const link = if (udp.live()) -1 else channel;
-    return io.pump(peer, &udp, .{ .rx = link, .tx = link }, if (active) 0 else -1, if (active) 1 else -1, -1, timeout);
+    return io.pump(peer, &udp, .{ .rx = channel, .tx = channel }, if (active) 0 else -1, if (active) 1 else -1, -1, timeout);
 }
 
 pub fn finish(drain: bool) void {

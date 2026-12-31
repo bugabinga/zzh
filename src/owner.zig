@@ -144,8 +144,8 @@ fn run(listener: i32, pty: i32, pid: i32) !void {
         const now = io.millis();
         udp.noted(&peer, undefined, now) catch {};
         if (udp.live()) {
-            // ssh stays open as long as it lives, but carries nothing more.
-            for ([_]*i32{ &link.rx, &link.tx }) |fd| io.close(fd);
+            // The attendant keeps ssh open, but it carries nothing more.
+            if (!peer.beside) for ([_]*i32{ &link.rx, &link.tx }) |fd| io.close(fd);
             left_at = null;
             const size = udp.state.?.their_size;
             if (size.rows != 0 and !std.meta.eql(size, window)) {

@@ -56,6 +56,8 @@ All integers are big-endian.
   Reject receipts below the previous receipt or beyond the last fully transmitted record.
 - On reconnect, discard partial records, exchange delivered offsets and replay the missing suffix.
   A lost receipt must not repeat a keystroke.
+- While connected, read at most 64 KiB more from the PTY than was sent.
+  Whatever waits here would still be printed after Ctrl-C.
 - After PTY closure, discard undeliverable type-ahead so the exit handshake can finish.
   The client reports the exit status only after writing the final receipt.
 
@@ -66,8 +68,8 @@ The retired Ghostty experiment is in Git at `c0b7088`.
 
 ## The fast path
 
-[Datagrams](src/fast.zig) replace the ssh stream once they have proved that they get through both ways.
-ssh stays the login, the introduction and the way back.
+[Datagrams](src/fast.zig) take over from the ssh stream once they have proved that they get through both ways.
+ssh stays the login, the introduction, the way back and, as long as it works, the road for much output.
 
 - Over ssh the owner names its address, from `SSH_CONNECTION`, and a UDP port.
   The client answers with its own port and a fresh 256-bit key.
@@ -83,6 +85,18 @@ ssh stays the login, the introduction and the way back.
 - While you type, datagrams of one size leave every 20 ms, and for 1 to 3 seconds after; the owner answers each.
   An observer sees that you type, not when you press a key.
 - Longer output is paced like TCP: slow start, then one more datagram per round trip, less after a loss.
+- From 16 KiB of unconfirmed output on, the owner hands all of it to ssh, because the kernel's TCP is better at bulk.
+  It returns to datagrams once the client has confirmed everything that ssh was given.
+  Keys and all receipts keep going by datagram.
+  Bytes on ssh have no offset of their own: they follow the last record, or a record that says where they go on.
+  Whatever datagrams delivered first is cut off.
+- A frozen ssh takes bytes without complaint.
+  After 0.6 seconds without a receipt the owner asks by datagram, and asks again every 0.2 seconds.
+  If the client answers that ssh brought nothing, not even a part of a record, the owner drops ssh and repeats the rest by datagram.
+  A paused terminal does not answer, so it does not cost the connection.
+  Only a new login brings ssh back.
+- Every datagram of the client says whether it still reads ssh.
+  Clients before 0.0.7 never say so, and get everything by datagram.
 - After 3 seconds without an answer to typing, or 12 while idle, the client logs in by ssh again.
   Meanwhile it keeps knocking, and the first path to answer wins.
 - The key lives in both processes as long as the session, up to 24 hours.
@@ -123,7 +137,7 @@ The fixtures supply disposable keys and private homes.
   It needs Bash and Nushell.
   Set `ZZH_CUTS` for more disconnects; process timing and packet loss are not deterministic.
 - `zig build network` puts client, sshd and server into a namespace behind a [device that loses, delays and readdresses packets](qa/network.py).
-  It compares echo times with ssh, blocks each path in turn and moves the client to another address.
+  It compares echo times, large output and Ctrl-C with ssh, blocks each path in turn, freezes and kills ssh in the middle of output, and moves the client to another address.
   It needs unprivileged user namespaces and `/dev/net/tun`.
 - `zig build hangup` exercises terminal loss over TCP; `zig build bench` reports byte-checked five-trial medians.
 
