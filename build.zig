@@ -55,12 +55,35 @@ pub fn build(b: *std.Build) void {
 fn simulation(b: *std.Build, test_step: *std.Build.Step) void {
     const step = b.step("sim", "Run both ends over an invented network and clock");
     if (b.graph.host.result.os.tag != .linux) return;
-    const root = b.createModule(.{ .root_source_file = b.path("src/sim.zig"), .target = b.graph.host, .optimize = .ReleaseSafe });
-    if (terminal(b, b.graph.host, .ReleaseSafe, true)) |vt| root.addImport("ghostty-vt", vt);
-    // Never uploaded here, only told apart.
+    const vt = terminal(b, b.graph.host, .ReleaseSafe, true) orelse return;
+    // Programs for the remotes that only have to arrive whole. The helper of the
+    // simulator asks for a companion that is packed with its words turned.
+    const asked = 8;
     const files = b.addWriteFiles();
-    for (0..targets.len) |i| root.addAnonymousImport(b.fmt("owner{d}.gz", .{i}), .{ .root_source_file = files.add(b.fmt("{d}", .{i}), b.fmt("{d}", .{i})) });
-    const run = b.addRunArtifact(b.addExecutable(.{ .name = "sim", .root_module = codec(b, root, b.path("src/block.zig")) }));
+    var dummies: [2 * targets.len]std.Build.LazyPath = undefined;
+    for (&dummies, 0..) |*file, i| {
+        const bytes = b.allocator.alloc(u8, if (i == targets.len + asked) 50_000 else 100) catch @panic("OOM");
+        var random = std.Random.DefaultPrng.init(i);
+        random.random().bytes(bytes);
+        file.* = files.add(b.fmt("program{d}", .{i}), bytes);
+    }
+    const images = pack(b, "pack", &dummies);
+    const root = b.createModule(.{ .root_source_file = b.path("src/sim.zig"), .target = b.graph.host, .optimize = .ReleaseSafe });
+    root.addAnonymousImport("companion.name", .{ .root_source_file = pack(b, "names", dummies[targets.len..]).path(b, b.fmt("{d}", .{asked})) });
+    root.addAnonymousImport("companion.expected", .{ .root_source_file = dummies[targets.len + asked] });
+    // The client that comes back is a copy, for globals of its own.
+    const copy = b.addWriteFiles();
+    _ = copy.addCopyDirectory(b.path("src"), "", .{ .exclude_extensions = &.{"memset.zig"} });
+    _ = copy.add("memset.zig", ""); // one program exports it once
+    const again = b.createModule(.{ .root_source_file = copy.getDirectory().path(b, "client.zig"), .target = b.graph.host, .optimize = .ReleaseSafe });
+    root.addImport("second", again);
+    for ([_]*std.Build.Module{ codec(b, root, b.path("src/block.zig")), again }) |m| {
+        if (m == again) m.addImport("block", root.import_table.get("block").?);
+        m.addImport("ghostty-vt", vt);
+        m.addAnonymousImport("programs", .{ .root_source_file = images.path(b, "stream") });
+        m.addAnonymousImport("programs.index", .{ .root_source_file = images.path(b, "index") });
+    }
+    const run = b.addRunArtifact(b.addExecutable(.{ .name = "sim", .use_llvm = true, .root_module = root }));
     run.addPassthruArgs(); // first seed, count, anything to tell its story
     step.dependOn(&run.step);
     test_step.dependOn(step);

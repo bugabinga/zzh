@@ -269,9 +269,9 @@ fn send(handle: ?HANDLE, data: []const u8) bool {
 pub fn output(data: []const u8) bool {
     return send(out, data);
 }
-pub fn show(data: []const u8) void {
+pub fn show(data: []const u8, _: bool) bool {
     var n: DWORD = 0;
-    _ = k.WriteFile(out, data.ptr, @intCast(data.len), &n, null);
+    return ok(k.WriteFile(out, data.ptr, @intCast(data.len), &n, null));
 }
 pub fn report(text: [:0]const u8, where: enum { always, terminal, log }) void {
     if (where != .always and isConsole(err) != (where == .terminal)) return;

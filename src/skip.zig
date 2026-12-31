@@ -336,7 +336,7 @@ pub const Toy = struct {
             skip.answered(w, n, now);
         }
     }
-    fn read(self: *Toy, c: u8, now: i64) !void {
+    pub fn read(self: *Toy, c: u8, now: i64) !void {
         if (self.left != 0 and (self.head[0] == 'o' or self.head[0] == 's')) {
             const place = if (self.head[0] == 'o') &self.newest else &self.shown;
             if (c != byte(place.*)) return error.WrongOutput;
