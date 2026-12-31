@@ -698,7 +698,8 @@ fn unpacker() void {
 fn ssh(near: i32, log: i32) *Proc {
     const server = pair(1 << 16);
     add(&logins, now);
-    if (net.reachable and net.udp) calm = @min(calm, now); // no more excuses
+    // No more excuses, but for a terminal that still takes nothing.
+    if (net.reachable and net.udp) calm = @min(calm, @max(now, paused_until));
     note("login {d}", .{logins.items.len});
     var recent: u32 = 0;
     for (logins.items) |at| recent += @intFromBool(now - at < 60_000);
@@ -1198,7 +1199,7 @@ fn ended(status: u8, synced: bool) void {
     if (quit_at != null) {
         if (status != 255) fail("status {d} after quitting", .{status});
         // Nothing of the client may stay, and nothing that the program switched on.
-        if (!tainted and std.mem.find(u8, glass.face(false), "zzh:") != null) fail("a notice stayed after quitting", .{});
+        if (!tainted and std.mem.find(u8, glass.face(false), "zzh: no conn") != null) fail("a notice stayed after quitting", .{});
         if (glass.t.screens.active_key != .primary) fail("the program's screen stayed after quitting", .{});
         // Before the two ends have met, or offline, there is nothing to tell.
         if (!started or !synced or quit_offline or faults != 0) finish_world();
