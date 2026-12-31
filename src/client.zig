@@ -23,7 +23,7 @@ var lost_at: ?i64 = null; // when it fell silent
 
 // The fast path works again although we were about to use ssh.
 pub fn back() bool {
-    return os.udp.recent(lost_at orelse return false);
+    return os.udp.recent((lost_at orelse return false) - 1);
 }
 
 pub fn run(args: []routing.Arg) u8 {
@@ -192,8 +192,14 @@ fn connected(prompted: bool) Event {
     var quiet = os.millis();
     const deadline = quiet + sync_ms;
     while (!os.stopped()) {
+        const before = os.millis();
         const event = os.pump(true, 500);
         const now = os.millis();
+        if (now - before > 2000) {
+            // The computer slept. Its silence says nothing about the line: ask first.
+            quiet = now;
+            if (os.udp.state) |*u| u.seen_at = now;
+        }
         if (peer.noted != null and datagrams) {
             var key: [32]u8 = undefined;
             if (os.random(&key)) os.udp.noted(&peer, key, os.reached(), now) catch {};

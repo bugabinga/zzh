@@ -72,6 +72,7 @@ pub fn Fast(comptime role: wire.Role) type {
         typing_until: i64 = 0,
         typed: u64 = 0,
         spoke_at: i64 = 0,
+        asked_at: ?i64 = null, // client: the first question without an answer since
         unreported: usize = 0,
         their_size: wire.Window = .{ .rows = 0, .cols = 0, .x = 0, .y = 0 },
         our_size: wire.Window = .{ .rows = 0, .cols = 0, .x = 0, .y = 0 },
@@ -121,6 +122,7 @@ pub fn Fast(comptime role: wire.Role) type {
             if (newest) {
                 self.seen = number;
                 self.seen_at = now;
+                self.asked_at = null;
                 self.reached = self.reached or seen != 0;
             }
             if (owner and flags.live and !self.live and newest) self.start(w, now);
@@ -300,7 +302,11 @@ pub fn Fast(comptime role: wire.Role) type {
             } else {
                 if (typing or news) due = self.tick_at;
                 if (!std.meta.eql(self.our_size, w.size)) due = first(due, now);
-                due = first(due, self.spoke_at + if (now - self.seen_at > wire.heartbeat_ms) @as(i64, 1000) else wire.heartbeat_ms);
+                // Without an answer ask again soon, but not all night.
+                due = first(due, self.spoke_at + if (self.asked_at) |at|
+                    @max(self.timeout, if (now - at < 60_000) @as(i64, 250) else 1000)
+                else
+                    wire.heartbeat_ms);
                 // The owner stays with ssh, which we no longer read, until it hears this.
                 if (!self.joined) due = first(due, if (self.told) self.spoke_at + 50 else now);
                 if (final) due = if (self.finals == 0) now else self.spoke_at + tick;
@@ -405,8 +411,9 @@ pub fn Fast(comptime role: wire.Role) type {
             mem.writeInt(u64, plain[22..30], from, .big);
             w.size.encode(plain[37..45]);
             self.our_size = w.size;
-            w.reported = w.delivered;
+            if (self.live) w.reported = w.delivered; // before, only ssh can tell
             self.spoke_at = now;
+            if (!owner and flags.ask) self.asked_at = self.asked_at orelse now;
             self.answer_at = null;
             if (w.ready.len == 0) {
                 self.ack_at = null;
@@ -878,6 +885,25 @@ test "the end of a program arrives promptly, also right behind its output" {
     std.mem.sort(i64, &times, {}, std.sort.asc(i64));
     try std.testing.expect(times[100] < 300);
     try std.testing.expect(times[190] < 1500);
+}
+
+test "output after typing goes on at once, also far away" {
+    for (0..20) |seed| {
+        const n = try Net.init(seed);
+        defer n.deinit();
+        n.delay = 300; // 30 answers are on their way whenever typing stops
+        for (0..3000) |_| try n.step();
+        for (0..30) |k| {
+            _ = Net.feed(n.a, "k");
+            _ = Net.feed(n.b, if (k % 7 == 0) &@as([3000]u8, @splat('s')) else "k");
+            for (0..200) |_| try n.step();
+        }
+        for (0..3500) |_| try n.step();
+        const want = n.got[0].items.len + 200;
+        _ = Net.feed(n.b, &@as([200]u8, @splat('o')));
+        const begin = n.now;
+        while (n.got[0].items.len < want) : (try n.step()) if (n.now - begin > 1000) return error.Frozen;
+    }
 }
 
 test "keys that arrive with the goodbye are delivered first" {

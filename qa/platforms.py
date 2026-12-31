@@ -5,6 +5,7 @@ import os
 import subprocess as sp
 import sys
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from live import ROOT
@@ -38,12 +39,15 @@ def exercise(binary, cpu, **env):
         "ZZH_OWNER_QEMU": emulator,
         **env,
     }
-    sp.run(
+    return sp.run(
         [sys.executable, "-ESB", "qa/live.py"],
         cwd=ROOT,
         env=env,
-        check=True,
-        timeout=90,
+        check=False,
+        timeout=180,
+        stdout=sp.PIPE,
+        stderr=sp.STDOUT,
+        text=True,
     )
 
 
@@ -55,18 +59,18 @@ if __name__ == "__main__":
     assert count == 26 and len({name for name, _ in clients}) == len(clients) == 28
     assert len({helpers(path, count) for _, path in clients}) == 1, "helper sets differ"
     print(f"{count} identical helper hashes across {len(clients)} clients", flush=True)
+    paths = dict(clients)
+    jobs = []
     for target, path in clients:
         cpu, system = target.split("-")
         if system == "linux":
-            print(target, "client + helper", flush=True)
-            exercise(path.resolve(), cpu)
+            jobs.append((target + " client + helper", path.resolve(), cpu, {}))
         else:
             print("linked only:", target, flush=True)
-    print("x86_64 client + big-endian s390x helper", flush=True)
-    paths = dict(clients)
-    exercise(
-        paths["x86_64-linux"].resolve(),
-        "x86_64",
-        ZZH_OWNER_QEMU="s390x",
-        ZZH_ABI=str(paths["s390x-linux"].resolve()),
-    )
+    jobs.append(("x86_64 client + big-endian s390x helper", paths["x86_64-linux"].resolve(), "x86_64",
+                 {"ZZH_OWNER_QEMU": "s390x", "ZZH_ABI": str(paths["s390x-linux"].resolve())}))
+    # Each run waits more than it works, and has its own lab.
+    with ThreadPoolExecutor(8) as pool:
+        for name, done in zip((j[0] for j in jobs), pool.map(lambda j: exercise(j[1], j[2], **j[3]), jobs)):
+            print(name, done.stdout, sep="\n", end="", flush=True)
+            done.check_returncode()

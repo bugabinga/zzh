@@ -150,8 +150,9 @@ pub fn random(buf: []u8) bool {
 pub fn setup(id: *[16]u8) u8 {
     if (!random(id)) return 1;
     for ([_]posix.SIG{ .WINCH, .INT, .TERM, .HUP }) |sig| io.signal(sig, onSignal);
-    inherited_pipe = undefined;
-    posix.sigaction(.PIPE, null, &inherited_pipe.?);
+    var action: posix.Sigaction = undefined;
+    posix.sigaction(.PIPE, null, &action);
+    inherited_pipe = action;
     io.signal(.PIPE, posix.SIG.IGN);
     return 0;
 }
@@ -251,7 +252,7 @@ pub fn wait(byte: ?*u8, timeout: i32) ?usize {
             .{ .fd = if (byte != null) channel else -1, .events = posix.POLL.IN, .revents = 0 },
             .{ .fd = if (raw_mode and buf.len != 0) 0 else -1, .events = posix.POLL.IN, .revents = 0 },
             .{ .fd = if (raw_mode) -1 else errors, .events = posix.POLL.IN, .revents = 0 },
-            .{ .fd = if (udp.live()) udp.fd else -1, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = if (raw_mode and udp.live()) udp.fd else -1, .events = posix.POLL.IN, .revents = 0 },
         };
         const before = millis();
         if (end <= before) return null;

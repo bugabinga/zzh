@@ -11,6 +11,7 @@ import os
 import random
 import select
 import shutil
+import signal
 import statistics
 import struct
 import subprocess as sp
@@ -24,7 +25,7 @@ if "--inside" not in sys.argv:
     here = ["unshare", "-Umn", "--map-current-user", "--keep-caps"]
     os.execvp(here[0], [*here, sys.executable, "-ESB", *sys.argv, "--inside"])
 
-from live import BIN, Session, lab
+from live import BIN, Session, lab, until
 
 US, THEM, MOVED = (bytes((10, 9, 0, n)) for n in (1, 2, 3))
 
@@ -362,6 +363,38 @@ def main():
                 "a program's end is prompt before, during and after the change",
                 flush=True,
             )
+            # Close the laptop. Its network comes back a moment after it wakes.
+            net.seen.clear()
+            with login() as app:
+                ready(app)
+                ssh = app.child()
+                for late in (0, 1.5):
+                    for pid in (app.app.pid, ssh):
+                        os.kill(pid, signal.SIGSTOP)
+                    time.sleep(14)
+                    net.udp = net.tcp = late == 0
+                    net.seen.clear()
+                    start = time.monotonic()
+                    for pid in (app.app.pid, ssh):
+                        os.kill(pid, signal.SIGCONT)
+                    time.sleep(late)
+                    net.udp = net.tcp = True
+                    up = time.monotonic()
+                    until(
+                        lambda up=up: any(
+                            at > up and source == net.server
+                            for at, source, *_ in net.seen
+                        )
+                    )
+                    took = time.monotonic() - up
+                    print(
+                        f"woken, network back after {late} s: in touch {took:.2f} s later",
+                        flush=True,
+                    )
+                    assert took < 0.6 and app.child() == ssh
+                app.send(b"exit\r")
+                app.finish()
+                assert b"reconnecting" not in app.app.stderr.read()
             # A cloud server knows only an inner address nobody can reach.
             outer = run.read_text()
             run.write_text(outer.replace("1 10.9.0.2 2222", "1 172.31.0.5 2222"))

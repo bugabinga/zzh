@@ -45,9 +45,11 @@ pub fn ioctl(fd: i32, request: u32, arg: usize) !void {
 // One value on macOS and every BSD; std omits both for macOS.
 pub const set_controlling: u32 = if (builtin.os.tag == .linux) posix.T.IOCSCTTY else 0x20007461;
 pub const set_window: u32 = if (builtin.os.tag == .linux) posix.T.IOCSWINSZ else 0x80087467;
+// Time asleep counts, too. macOS and FreeBSD include it in the monotonic clock.
+const clock: posix.clockid_t = if (builtin.os.tag == .linux) .BOOTTIME else .MONOTONIC;
 pub fn millis() i64 {
     var ts: sys.timespec = undefined;
-    _ = sys.clock_gettime(.MONOTONIC, &ts);
+    _ = sys.clock_gettime(clock, &ts);
     return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, 1000000);
 }
 pub fn poll(fds: []posix.pollfd, timeout: i32) !usize {
