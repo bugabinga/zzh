@@ -862,6 +862,8 @@ fn user() void {
                 paused_until = now + ms;
                 calm = @max(calm, paused_until);
                 sleep(ms / 2);
+                paused_until = now + ms - ms / 2; // the computer may have slept
+                calm = @max(calm, paused_until);
                 if (habits.typist != 0) type_keys("k"); // blind
                 sleep(ms - ms / 2);
             },
