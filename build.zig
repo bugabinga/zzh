@@ -32,6 +32,9 @@ pub fn build(b: *std.Build) void {
     if (b.graph.host.result.os.tag == .linux) test_step.dependOn(gate(b, "network", "Lose, delay and readdress packets in a private network namespace"));
     _ = gate(b, "hangup", "Check terminal closure over private TCP SSH");
     _ = gate(b, "bench", "Compare PTY streams with ssh and ssh -C");
+    const server = installed(b, "server");
+    server.addPassthruArgs();
+    b.step("server", "Before a release: log in, cut, crash and return on a real server (-- HOST)").dependOn(&server.step);
 
     for ([_][]const u8{ "route", "block", "wire", "fast", "udp" }) |unit| {
         const root = b.createModule(.{ .root_source_file = b.path(b.fmt("src/{s}.zig", .{unit})), .target = b.graph.host });
