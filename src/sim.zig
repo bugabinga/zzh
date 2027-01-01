@@ -290,6 +290,9 @@ const Fake = struct {
         if (std.mem.startsWith(u8, std.mem.span(path), "c-")) installed = false;
         return 0;
     }
+    pub fn symlink(_: [*:0]const u8, _: [*:0]const u8) usize {
+        return 0;
+    }
     pub fn execve(_: [*:0]const u8, _: [*:null]const ?[*:0]const u8, _: [*:null]const ?[*:0]const u8) usize {
         fail("execve", .{});
     }

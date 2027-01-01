@@ -36,8 +36,7 @@ zzh hands these logins to plain ssh and names the setting.
 
 | You use | Why zzh steps aside |
 |---|---|
-| Agent forwarding (`-A`, `ForwardAgent`) | Each connection gives the server a new address for your keys. Your old shell would keep the dead one. |
-| X11 forwarding (`-X`, `-Y`, `ForwardX11`) | The same, for windows. |
+| X11 forwarding (`-X`, `-Y`, `ForwardX11`) | Each connection gives the server a new address for your windows. Your old shell would keep the dead one. |
 | Kerberos ticket forwarding, `Tunnel` | The tickets or the tunnel belong to one connection. |
 | Remote port forwarding (`-R`, `RemoteForward`) | After a silent drop the server still holds the port, and the new connection cannot get it. |
 | `RemoteCommand`, `LocalCommand` | They would run again on every reconnect. |
@@ -48,7 +47,8 @@ zzh hands these logins to plain ssh and names the setting.
 | Your own escape character (`-e`, `EscapeChar`) | zzh only knows `~`. |
 
 Local and SOCKS forwards (`-L`, `-D`) come back with the connection; what was open inside them breaks.
-Such logins do without UDP.
+With agent forwarding (`-A`) the shell reaches the keys of whoever is connected, and none while nobody is.
+All these logins do without UDP.
 With connection sharing (`ControlPath`) zzh opens a connection of its own and leaves the shared one alone.
 
 ### Different, for security reasons

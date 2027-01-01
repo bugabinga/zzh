@@ -293,7 +293,7 @@ It is close to ssh, not identical: ssh asks the server for a shell, zzh asks it 
 
 `ssh host` and `ssh -t host vim notes.txt` request reconnecting sessions on a terminal.
 Ordinary remote commands, pipes, redirected output, forwarding switches and unknown options go straight to OpenSSH.
-On POSIX, zzh asks `ssh -G` about interactive candidates and defers to OpenSSH for settings such as agent forwarding, connection sharing or `RemoteCommand`.
+On POSIX, zzh asks `ssh -G` about interactive candidates and defers to OpenSSH for settings such as X11 forwarding, `RemoteForward` or `RemoteCommand`.
 This can evaluate `Match exec` twice.
 
 Without a shell, a server may refuse the script, hide its greeting or wait up to two minutes without showing a menu.
@@ -335,6 +335,10 @@ Update that list with every change to [routing](src/route.zig).
   Without a companion, programs redraw at the new size; press Enter if a shell shows no prompt.
   The client says something every 5 seconds; after 20 seconds of silence, or if it does not answer within a second when you log in, the helper counts it as gone.
   Anyone who logs in to the same account sees the question.
+- **Agent:** every connection with agent forwarding brings another socket, but a shell cannot learn a new `SSH_AUTH_SOCK`.
+  So it gets a link in the private cache, which the owner points to the socket of the client it has just accepted.
+  When a connection is lost the link goes, so that nobody can take the place of the agent behind it.
+  Such sessions do without datagrams: only ssh carries an agent.
 
 Resume requires the same host and account, a known host key and noninteractive authentication.
 Password or touch prompts can prevent recovery even after a successful login.
@@ -361,7 +365,7 @@ The first build downloads Ghostty for the companions; they are built again only 
 
 Builds share `zig-out/bin`; use `-p` for a separate prefix or rerun `zig build` to restore the default client.
 
-To release, set the version in `build.zig.zon`, push, then push an annotated tag with the release notes: `git tag -a v0.0.8 && git push origin v0.0.8`.
+To release, set the version in `build.zig.zon`, push, then push an annotated tag with the release notes: `git tag -a v0.0.9 && git push origin v0.0.9`.
 Before the tag, try exactly that version on a real server: `zig build server -- HOST`.
 CI repeats every other check and publishes only the binaries it tested.
 Native macOS runs alongside without holding the release, so run it on `trunk` first: `gh workflow run ci.yml`.

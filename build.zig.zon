@@ -1,6 +1,6 @@
 .{
     .name = .zzh,
-    .version = "0.0.8",
+    .version = "0.0.9",
     .dependencies = .{
         .ghostty = .{
             .url = "https://github.com/ghostty-org/ghostty/archive/58deb5fb92503433c9da25047f9e7932b0ef1a2c.tar.gz",

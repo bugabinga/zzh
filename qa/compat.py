@@ -76,7 +76,7 @@ def configured(d):
     dump = sp.check_output(["ssh", "-G", "-F", d / "cfg", "lab"], stderr=sp.DEVNULL)
     names = range((65536 + 200 - len(dump)) // len("sendenv V0000\n"))
     huge = "SendEnv=" + " ".join(f"V{i:04}" for i in names)
-    for option in ["ForwardAgent=yes", "EscapeChar=^]", "RemoteForward=1 h:1", huge]:
+    for option in ["ForwardX11=yes", "EscapeChar=^]", "RemoteForward=1 h:1", huge]:
         argv = [BIN, "-F", d / "cfg", "-tt", "-o", option, "lab", "echo delegated"]
         with Session(d, None, argv=argv) as app:
             app.read(b"delegated")

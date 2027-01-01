@@ -273,14 +273,14 @@ def main():
         again.finish(7)
         print("returned to the shell of a killed client · exit status 7", flush=True)
         with (d / "cfg").open("a") as f:
-            f.write(" ForwardAgent yes\n")
+            f.write(" ForwardX11 yes\n")
         plain = Console(f'"{client}" -F "{d / "cfg"}" lab')
-        plain.read("plain ssh, because of forwardagent yes. No reconnect.")
+        plain.read("plain ssh, because of forwardx11 yes. No reconnect.")
         plain.send(b"exit 5\r")
         plain.finish(5)
-        print("agent forwarding goes to plain ssh, and zzh says so", flush=True)
+        print("X11 forwarding goes to plain ssh, and zzh says so", flush=True)
         text = (d / "cfg").read_text()
-        (d / "cfg").write_text(text.replace(" ForwardAgent yes\n", ""))
+        (d / "cfg").write_text(text.replace(" ForwardX11 yes\n", ""))
         # Datagrams off, ssh frozen for good: the notice, and Ctrl-] in kitty form.
         os.environ["ZZH_UDP"] = "no"
         app = Console(f'"{client}" -F "{d / "cfg"}" lab')

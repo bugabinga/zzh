@@ -21,7 +21,6 @@ PINNED = {
 # A reconnect would break or repeat these: README, known limitations. zzh must
 # step aside for them, and for nothing else.
 UNSAFE = {
-    "forwardagent": lambda v: v != "no",
     "sessiontype": lambda v: v != "default",
     "channeltimeout": lambda v: v != "none",
     "updatehostkeys": lambda v: v == "ask",

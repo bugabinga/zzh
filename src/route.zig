@@ -82,9 +82,9 @@ pub fn parse(args: []const Arg, storage: *[65536]u8) ?Route {
         var p: usize = 1;
         while (arg[p] != 0) : (p += 1) {
             const c = arg[p];
-            if (mem.indexOfScalar(u8, "46aCkqx", c) != null) continue;
+            if (mem.indexOfScalar(u8, "46AaCkqx", c) != null) continue;
             if (mem.indexOfScalar(u8, "BbcDFIiJLlmopP", c) == null) {
-                if (mem.indexOfScalar(u8, "AKMRSXYevw", c) != null) because = mem.span(arg);
+                if (mem.indexOfScalar(u8, "KMRSXYevw", c) != null) because = mem.span(arg);
                 return null;
             }
             var value: Arg = arg + p + 1;
@@ -128,7 +128,7 @@ pub const Config = struct {
             because = line;
             const key, const value = mem.cutScalar(u8, line, ' ') orelse return null;
             if (mem.eql(u8, key, "requesttty")) config.tty = among(value, &.{ "auto", "true", "force", "yes" });
-            if (among(key, &.{ "localforward", "dynamicforward" })) config.forwards = true;
+            if (among(key, &.{ "localforward", "dynamicforward" }) or (mem.eql(u8, key, "forwardagent") and !mem.eql(u8, value, "no"))) config.forwards = true;
             if (mem.eql(u8, key, "loglevel")) config.chatty = mem.eql(u8, value, "INFO");
             if (mem.eql(u8, key, "escapechar")) {
                 config.escapes = mem.eql(u8, value, "~");
@@ -136,7 +136,6 @@ pub const Config = struct {
             }
             if (among(key, &.{ "remotecommand", "localcommand", "remoteforward" }) or
                 (mem.eql(u8, key, "sessiontype") and !mem.eql(u8, value, "default")) or
-                (mem.eql(u8, key, "forwardagent") and !mem.eql(u8, value, "no")) or
                 (mem.eql(u8, key, "channeltimeout") and !mem.eql(u8, value, "none")) or // an idle logout we would undo
                 (mem.eql(u8, key, "updatehostkeys") and mem.eql(u8, value, "ask")) or // it would ask in mid-session
                 (mem.eql(u8, key, "tunnel") and !among(value, &.{ "no", "false" })) or
@@ -182,7 +181,7 @@ test "delegation, quoting, option and command boundaries" {
         &.{ "host", "echo" }, &.{ "-tt", "host", "-N" }, &.{ "-F", "-", "host" },
         &.{"-p"},             &.{"--"},                  &.{""},
     }) |args| try testing.expect(parse(args, &storage) == null);
-    for ("AGKMNOQRSTVWXYfgnsvw") |c| {
+    for ("GKMNOQRSTVWXYfgnsvw") |c| {
         const opt: [2:0]u8 = .{ '-', c };
         try testing.expect(parse(&.{ &opt, "host" }, &storage) == null);
     }
@@ -271,6 +270,8 @@ test "config opts in only on an effective tty and owned escapes" {
     }
     try testing.expectEqual(Config{ .escapes = true, .forwards = true }, Config.parse(accepted ++ "requesttty no\n"));
     try testing.expect(Config.parse(accepted ++ "loglevel INFO\n").?.chatty);
+    try testing.expectEqual(Config{}, Config.parse("forwardagent no\n"));
+    try testing.expectEqual(Config{ .forwards = true }, Config.parse("forwardagent /run/agent\n"));
     try testing.expectEqual(Config{}, Config.parse(""));
     inline for (.{
         "requesttty", // no value
@@ -280,7 +281,6 @@ test "config opts in only on an effective tty and owned escapes" {
         "localcommand x",
         "remoteforward 8080 localhost:80",
         "sessiontype subprocess",
-        "forwardagent yes",
         "userknownhostsfile /dev/null",
         "userknownhostsfile none",
         "stdinnull yes",

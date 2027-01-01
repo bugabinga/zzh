@@ -1,8 +1,10 @@
 """Black-box gates for the installed program. No real host, port or user config."""
 
+import errno
 import os
 import pty
 import random
+import re
 import select
 import shlex
 import shutil
@@ -15,6 +17,7 @@ import termios
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
+from itertools import count
 from pathlib import Path
 
 
@@ -617,6 +620,82 @@ def return_to_abandoned(d):
     print("abandoned sessions: offered, adopted, declined, never stolen", flush=True)
 
 
+def forwarded(d):
+    """The keys of whoever is logged in stay within reach, always at one address."""
+    for name, old, new in (
+        ("server", "DisableForwarding yes", "DisableForwarding no"),
+        ("run", "env -i ", 'env -i SSH_AUTH_SOCK="$SSH_AUTH_SOCK" '),
+    ):
+        text = (d / name).read_text()
+        assert old in text
+        (d / name).write_text(text.replace(old, new))
+    cache = d / "home/.cache/zzh"
+    agents = []
+    # An sshd that is not root puts its sockets here, and leaves some behind.
+    real = Path.home() / ".ssh/agent"
+    before = set(real.glob("s.*.sshd.*"))
+
+    def login(owner, option="-A"):
+        argv = [BIN, "-F", d / "cfg", "-oIdentityAgent=SSH_AUTH_SOCK", option, "lab"]
+        return Session(d, None, argv=argv, env=environ(owner))
+
+    def environ(owner):
+        return {**os.environ, "SSH_AUTH_SOCK": str(d / owner)}
+
+    asked = count(1)
+
+    def sees(app, name):
+        """Ask until it answers: ssh may still be on its way."""
+        n = next(asked)
+        ask = f"echo fr''om{n} $SSH_AUTH_SOCK; until ssh-add -l; do sleep .1; done; echo li''sted{n}\r"
+        app.send(ask.encode())
+        app.read(b"from%d " % n)  # a restored screen shows older answers
+        text = app.read(b"listed%d" % n, timeout=15)
+        assert b"key-" + name in text and text.count(b"key-") == 1, text
+        return re.match(rb"/[\w/.-]+/a-[0-9a-f]{16}", text)[0]
+
+    try:
+        for name in ("one", "two"):
+            sock = ["-a", d / name]
+            agents.append(sp.Popen(["ssh-agent", "-D", *sock], stdout=sp.DEVNULL))
+            until((d / name).exists)
+            key = ["ssh-keygen", "-q", "-N", "", "-t", "ed25519", "-C", f"key-{name}"]
+            sp.run([*key, "-f", d / f"key-{name}"], check=True)
+            add = ["ssh-add", "-q", d / f"key-{name}"]
+            sp.run(add, env=environ(name), check=True)
+        with login("one") as app:
+            address = sees(app, b"one")
+            for _ in range(3):
+                app.cut()
+                assert sees(app, b"one") == address
+            app.app.kill()
+            app.app.wait()
+        time.sleep(0.5 if sys.platform == "linux" else 25)
+        assert not list(cache.glob("a-*")), "an agent that is gone"
+        with login("two") as app:
+            app.read(b"[Y/n] ")
+            app.send(b"\r")
+            time.sleep(1)
+            assert sees(app, b"two") == address
+            app.send(b"exit 4\r")
+            app.finish(4)
+        until(lambda: not list(cache.glob("a-*")))
+        with login("one", "-a") as app:  # asked for none: gets none
+            app.send(b'echo "<$SSH_AUTH_SOCK>"\r')
+            app.read(b"<>")
+            app.send(b"exit\r")
+            app.finish()
+    finally:
+        for agent in agents:
+            agent.terminate()
+            agent.wait()
+        for path in set(real.glob("s.*.sshd.*")) - before:
+            with socket.socket(socket.AF_UNIX) as probe:
+                if probe.connect_ex(str(path)) == errno.ECONNREFUSED:
+                    path.unlink(missing_ok=True)
+    print("agent: same address after cuts, a crash and a return", flush=True)
+
+
 def screens(d):
     import pictures
 
@@ -639,6 +718,8 @@ if __name__ == "__main__":
         gate(directory, int(os.environ.get("ZZH_CUTS", "8")))
     with lab() as directory:
         return_to_abandoned(directory)
+    with lab() as directory:
+        forwarded(directory)
     import notice  # uses this module
 
     with lab() as directory:

@@ -18,8 +18,12 @@ pub var udp: Udp(.owner) = .{};
 var attachment: i32 = -1;
 // SSH_CONNECTION of the current client, as whoever brought it read it.
 var connection: []const u8 = "";
-var brought: [192]u8 = undefined;
+var brought: [384]u8 = undefined;
 var chatty = true; // the client speaks every few seconds, since 0.0.6
+// Every connection brings another address for the user's agent. The shell gets
+// one that stays: this link beside our socket. Empty if it had none to begin with.
+var agent: [:0]const u8 = "";
+var agent_name: [19]u8 = undefined;
 var command: [65537]u8 = undefined;
 var address: posix.sockaddr.un = .{ .path = @splat(0) };
 var left_at: ?i64 = null; // when the last client went away
@@ -128,7 +132,8 @@ pub var mate: Mate = .{};
 
 // Pass the new SSH pipes to the existing owner. The attendant waits on the
 // control socket so sshd keeps this channel alive. No relay in the data path.
-// The payload names the client, then says where it is (SSH_CONNECTION).
+// The payload names the client, then says where it is (SSH_CONNECTION) and, on a
+// second line, where its agent is.
 // The socket carries the name of its current one.
 fn pipes(socket: i32, comptime sending: bool, fds: *[2]i32, payload: []u8) !usize {
     const start = comptime mem.alignForward(usize, @sizeOf(sys.cmsghdr), sys.cmsg_align);
@@ -153,7 +158,15 @@ fn pipes(socket: i32, comptime sending: bool, fds: *[2]i32, payload: []u8) !usiz
     }
 }
 
+fn lend(socket: []const u8) void {
+    if (agent.len == 0) return;
+    var path: [posix.PATH_MAX]u8 = undefined;
+    _ = sys.unlink(agent);
+    if (socket.len != 0) _ = sys.symlink(std.fmt.bufPrintSentinel(&path, "{s}", .{socket}, 0) catch return, agent);
+}
+
 fn drop() void {
+    lend(""); // nobody else may take the place of an agent that is gone
     for ([_]*i32{ &link.rx, &link.tx, &attachment }) |fd| io.close(fd);
     left_at = left_at orelse io.millis();
     if (udp.state) |*s| { // until the client speaks again
@@ -171,7 +184,7 @@ fn attach(listener: i32, master: i32) !void {
     var ready = [_]posix.pollfd{.{ .fd = client, .events = posix.POLL.IN, .revents = 0 }};
     if (try io.poll(&ready, 2000) == 0) return error.Failed;
     var fds: [2]i32 = undefined;
-    var payload: [192]u8 = undefined;
+    var payload: [384]u8 = undefined;
     const length = pipes(client, false, &fds, &payload) catch |err| {
         // Someone only asks whether this session waits, and since when. The client
         // may be gone; its ssh can outlive it, and says nothing about it.
@@ -206,7 +219,8 @@ fn attach(listener: i32, master: i32) !void {
             redraw(master);
         }
     }
-    const ends = payload[name.len..length];
+    const ends, const socket = mem.cutScalar(u8, payload[name.len..length], '\n') orelse .{ payload[name.len..length], "" };
+    lend(socket);
     chatty = ends.len != 0;
     @memcpy(brought[0..ends.len], ends);
     connection = brought[0..ends.len];
@@ -326,7 +340,7 @@ fn openPty(name: *[64:0]u8) !struct { i32, i32 } {
 // What the bootstrap exported, edited for the one shell we start.
 const Environment = struct {
     list: [4096:null]?[*:0]const u8 = @splat(null),
-    text: [512]u8 = undefined, // SSH_TTY, TERM and COLORTERM, all bounded
+    text: [640]u8 = undefined, // SSH_TTY, TERM, COLORTERM and SSH_AUTH_SOCK, all bounded
     used: usize = 0,
 
     fn find(self: *const Environment, key: []const u8) usize {
@@ -438,9 +452,10 @@ fn serve(init: std.process.Init.Minimal) !void {
         if (!io.ok(sys.connect(socket, @ptrCast(&address), @sizeOf(posix.sockaddr.un))))
             return if (adopting) error.Failed else io.writeAll(1, "ZZH1:gone\n");
         var fds = [_]i32{ 0, 1 };
-        var payload: [192]u8 = undefined;
+        var payload: [384]u8 = undefined;
         const ends = init.environ.getPosix("SSH_CONNECTION") orelse "";
-        const text = try std.fmt.bufPrint(&payload, "{s} {s}", .{ mem.span(args[args.len - 1]), ends[0..@min(ends.len, 128)] });
+        const lent = init.environ.getPosix("SSH_AUTH_SOCK") orelse "";
+        const text = try std.fmt.bufPrint(&payload, "{s} {s}\n{s}", .{ mem.span(args[args.len - 1]), ends[0..@min(ends.len, 128)], if (lent.len < 200) lent else "" });
         _ = try pipes(socket, true, &fds, text);
         // The owner itself says live. It hangs up at once if it refuses.
         var byte: [1]u8 = undefined;
@@ -462,6 +477,15 @@ fn serve(init: std.process.Init.Minimal) !void {
     umask(0o77);
     _ = try io.check(sys.bind(socket, @ptrCast(&address), @sizeOf(posix.sockaddr.un)));
     errdefer _ = sys.unlink(@ptrCast(&address.path));
+    const lent = environment.get("SSH_AUTH_SOCK") orelse "";
+    if (lent.len != 0) if (environment.get("TMPDIR")) |here| {
+        var path: [104]u8 = undefined; // no longer one fits into an address
+        if (std.fmt.bufPrintSentinel(&path, "{s}/a-{s}", .{ here, id[0..16] }, 0) catch null) |stable| {
+            agent = try std.fmt.bufPrintSentinel(&agent_name, "a-{s}", .{id[0..16]}, 0);
+            lend(lent);
+            try environment.set("SSH_AUTH_SOCK", stable);
+        }
+    };
     _ = try io.check(sys.listen(socket, 2));
     const worker = try io.fork();
     if (worker == 0) {
