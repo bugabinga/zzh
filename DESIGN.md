@@ -337,6 +337,7 @@ Update that list with every change to [routing](src/route.zig).
   Anyone who logs in to the same account sees the question.
 - **Agent:** every connection with agent forwarding brings another socket, but a shell cannot learn a new `SSH_AUTH_SOCK`.
   So it gets a link in the private cache, which the owner points to the socket of the client it has just accepted.
+  The client says whether it forwards one: an address that the server itself has set stays as it is.
   When a connection is lost the link goes, so that nobody can take the place of the agent behind it.
   Such sessions do without datagrams: only ssh carries an agent.
   Where the cache has a path too long for a socket address, over 84 bytes, the shell keeps the first one.

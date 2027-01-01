@@ -463,7 +463,8 @@ fn serve(init: std.process.Init.Minimal) !void {
         io.readAll(socket, &byte) catch {}; // until the owner drops us
         return;
     }
-    if (!mem.eql(u8, mode, "start")) return error.Failed;
+    const sharing = mem.eql(u8, mode, "share"); // the client brings its agent
+    if (!sharing and !mem.eql(u8, mode, "start")) return error.Failed;
     try io.writeAll(1, "ZZH1:init\n");
     // Command contents never pass through the bootstrap shell.
     var start: wire.Startup = undefined;
@@ -478,7 +479,7 @@ fn serve(init: std.process.Init.Minimal) !void {
     _ = try io.check(sys.bind(socket, @ptrCast(&address), @sizeOf(posix.sockaddr.un)));
     errdefer _ = sys.unlink(@ptrCast(&address.path));
     const lent = environment.get("SSH_AUTH_SOCK") orelse "";
-    if (lent.len != 0) if (environment.get("TMPDIR")) |here| {
+    if (sharing and lent.len != 0) if (environment.get("TMPDIR")) |here| {
         var path: [104]u8 = undefined; // no longer one fits into an address
         if (std.fmt.bufPrintSentinel(&path, "{s}/a-{s}", .{ here, id[0..16] }, 0) catch null) |stable| {
             agent = try std.fmt.bufPrintSentinel(&agent_name, "a-{s}", .{id[0..16]}, 0);

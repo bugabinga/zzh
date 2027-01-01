@@ -685,6 +685,14 @@ def forwarded(d):
             app.read(b"<>")
             app.send(b"exit\r")
             app.finish()
+        run = d / "run"  # a server with an agent of its own
+        text = run.read_text()
+        run.write_text(text.replace('"$SSH_AUTH_SOCK"', "/its/own"))
+        with login("one", "-a") as app:
+            app.send(b'echo "<$SSH_AUTH_SOCK>"\r')
+            app.read(b"</its/own>")
+            app.send(b"exit\r")
+            app.finish()
     finally:
         for agent in agents:
             agent.terminate()

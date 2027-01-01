@@ -27,6 +27,7 @@ pub var peer: wire.Wire(.client) = .{ .buffers = &buffers };
 var command: [65536]u8 = undefined;
 pub var route: routing.Route = undefined;
 var datagrams = false; // may this session try the fast path?
+var agent = false; // does ssh bring one?
 pub var lost_at: ?i64 = null; // when it fell silent
 
 // The fast path works again although we were about to use ssh.
@@ -42,6 +43,7 @@ pub fn run(args: []routing.Arg) u8 {
     peer.escapes = config.escapes;
     // On Windows ssh writes to the console itself, where nothing can be left out.
     route.verbose = config.chatty and @import("builtin").os.tag != .windows;
+    agent = config.agent;
     datagrams = !config.forwards and !std.mem.eql(u8, os.getenv("ZZH_UDP") orelse "", "no");
     peer.setSize(.{ .rows = 24, .cols = 80, .x = 0, .y = 0 });
     var id: [16]u8 = undefined;
@@ -262,7 +264,7 @@ fn session(id: *const [16]u8) ?u8 {
         if (back()) {
             attached = false;
         } else {
-            const script = bundle.script(&buf, &name, resuming, helper, offer) catch break;
+            const script = bundle.script(&buf, &name, if (resuming) .@"resume" else if (agent) .share else .start, helper, offer) catch break;
             if (!os.connect(&route, script.ptr, silent)) break;
             attached = true;
             const reply = handshake(resuming, silent, offer, &helper);

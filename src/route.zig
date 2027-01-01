@@ -118,6 +118,7 @@ pub const Config = struct {
     tty: bool = false,
     escapes: bool = false,
     forwards: bool = false, // they live and die with ssh
+    agent: bool = false, // one of these
     chatty: bool = false, // the usual log level: nobody asked for more or less
 
     // Null: something only stock ssh should handle.
@@ -128,7 +129,8 @@ pub const Config = struct {
             because = line;
             const key, const value = mem.cutScalar(u8, line, ' ') orelse return null;
             if (mem.eql(u8, key, "requesttty")) config.tty = among(value, &.{ "auto", "true", "force", "yes" });
-            if (among(key, &.{ "localforward", "dynamicforward" }) or (mem.eql(u8, key, "forwardagent") and !mem.eql(u8, value, "no"))) config.forwards = true;
+            if (mem.eql(u8, key, "forwardagent")) config.agent = !mem.eql(u8, value, "no");
+            if (config.agent or among(key, &.{ "localforward", "dynamicforward" })) config.forwards = true;
             if (mem.eql(u8, key, "loglevel")) config.chatty = mem.eql(u8, value, "INFO");
             if (mem.eql(u8, key, "escapechar")) {
                 config.escapes = mem.eql(u8, value, "~");
@@ -271,7 +273,7 @@ test "config opts in only on an effective tty and owned escapes" {
     try testing.expectEqual(Config{ .escapes = true, .forwards = true }, Config.parse(accepted ++ "requesttty no\n"));
     try testing.expect(Config.parse(accepted ++ "loglevel INFO\n").?.chatty);
     try testing.expectEqual(Config{}, Config.parse("forwardagent no\n"));
-    try testing.expectEqual(Config{ .forwards = true }, Config.parse("forwardagent /run/agent\n"));
+    try testing.expectEqual(Config{ .forwards = true, .agent = true }, Config.parse("forwardagent /run/agent\n"));
     try testing.expectEqual(Config{}, Config.parse(""));
     inline for (.{
         "requesttty", // no value
