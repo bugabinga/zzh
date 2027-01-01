@@ -207,6 +207,9 @@ fn connected() Event {
         view.tick(&wait);
         const shown = peer.delivered;
         const event = os.pump(true, wait);
+        // Before we look at the line: a loss must not swallow the wish to quit.
+        if (peer.completion() != null) return .end;
+        if (peer.closing) return .eof;
         // The server lacks its companion. Everything else comes first.
         if (peer.lack) |want| if (peer.delivered == shown) if (pack.piece(want)) |piece| {
             peer.lack = null;
@@ -237,8 +240,6 @@ fn connected() Event {
             suspected = peer.base;
             return .lost;
         }
-        if (peer.completion() != null) return .end;
-        if (peer.closing) return .eof;
         if (event != .ok) return event;
     }
     return .eof;

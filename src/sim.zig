@@ -976,7 +976,7 @@ fn misfortune() void {
             // It freezes until ssh's keepalives give up on it.
             2 => if (c) |p| {
                 p.frozen = true;
-                calm = @max(calm, if (live) now else now + 13_000);
+                calm = @max(calm, if (live) now else now + 23_000); // and a pause before the next login
                 sleep(10_000);
                 time_out(p);
             },
