@@ -229,8 +229,8 @@ def reason(args, settings):
     at = next((i for i, arg in enumerate(args) if "target" in arg), None)
     if at is None:
         return "no host"
-    # Not worth telling "-A" from "-A -a", or "-e ^B" from "-e none -e ^B".
-    if switches := {"-A", "-R", "-N", "-T", "-v", "^B"} & {*args[:at]}:
+    # Not worth telling "-e ^B" from "-e none -e ^B".
+    if switches := {"-R", "-N", "-T", "-v", "^B"} & {*args[:at]}:
         return min(switches)
     command = args[at + 1 :]
     if command and (command[0].startswith("-") or not {"-t", "-tt"} & {*args[:at]}):

@@ -339,6 +339,7 @@ Update that list with every change to [routing](src/route.zig).
   So it gets a link in the private cache, which the owner points to the socket of the client it has just accepted.
   When a connection is lost the link goes, so that nobody can take the place of the agent behind it.
   Such sessions do without datagrams: only ssh carries an agent.
+  Where the cache has a path too long for a socket address, over 84 bytes, the shell keeps the first one.
 
 Resume requires the same host and account, a known host key and noninteractive authentication.
 Password or touch prompts can prevent recovery even after a successful login.
