@@ -19,7 +19,8 @@
   code,pre { font:1em/1.6 monospace }
   code { overflow-wrap:anywhere }
   section a { font-weight:700; color:var(--nugu-content-accent) }
-  img { width:100%; height:auto }
+  img,video { width:100%; height:auto }
+  video { display:block; margin-bottom:3rem }
   figure { margin:0 }
   figure p { margin:0 0 .6em }
   .term { border:2px solid; font:1rem/1.5 monospace }
@@ -68,6 +69,9 @@ Bread
     <button type="button">Cut the connection</button>
   </figure>
 </section>
+<video controls muted playsinline preload="none" poster="slow.webp" width="1512" height="580" aria-label="Paging through a file in nvim on a slow line. After PageDown is released, ssh keeps scrolling for 3.4 seconds, zzh stops at once.">
+  <source src="slow.mp4" type="video/mp4">
+</video>
 <div class="cases">
   <article>
     <h2>For bad networks</h2>
